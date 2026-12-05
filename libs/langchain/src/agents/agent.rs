@@ -4,10 +4,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::stream::BoxStream;
+use langchain_core::callbacks::{EventFilter, StreamEvent};
 use langchain_core::{ChatModel, Error, Message, Result};
 use langgraph::{Answers, Graph, Input, RunConfig, RunOutput, Status, StreamItem, StreamMode};
 
-use super::{AgentBuilder, AgentOutcome, AgentState, AgentUpdate, Decision, Finish};
+use serde::Serialize;
+
+use super::{AgentBuilder, AgentOutcome, AgentState, AgentUpdate, Decision, Finish, StateSchema};
 
 /// A model that calls tools until it can answer. Cloning it is cheap.
 ///
@@ -17,10 +20,40 @@ use super::{AgentBuilder, AgentOutcome, AgentState, AgentUpdate, Decision, Finis
 pub struct Agent {
     pub(super) graph: Graph<AgentState>,
     pub(super) max_parallel_tools: usize,
+    pub(super) state_schema: Arc<StateSchema>,
+}
+
+/// Starts describing an agent around a chat model, LangChain's `createAgent`
+/// (Python `create_agent`). The same as [`Agent::builder`].
+///
+/// ```
+/// use std::sync::Arc;
+/// use langchain::agents::create_agent;
+/// use langchain::testing::FakeChatModel;
+/// use langchain::AiMessage;
+///
+/// # async fn demo() -> langchain::Result<()> {
+/// let model = Arc::new(FakeChatModel::new([Ok(AiMessage::new("Hi!"))]));
+/// let agent = create_agent(model).system("Answer briefly.").build()?;
+/// let outcome = agent.run("Hello").await?;
+/// assert_eq!(outcome.text(), "Hi!");
+/// # Ok(())
+/// # }
+/// ```
+pub fn create_agent(model: Arc<dyn ChatModel>) -> AgentBuilder {
+    AgentBuilder::new(model)
+}
+
+/// Like [`create_agent`], with the model chosen by name through
+/// [`init_chat_model`](crate::init_chat_model), such as
+/// `"anthropic:claude-sonnet-5-5"` or `"openai:gpt-5"`. Fails when the name is
+/// unclear or the provider's feature is not compiled in.
+pub fn create_agent_from(model: &str) -> Result<AgentBuilder> {
+    crate::chat_models::init_chat_model(model).map(create_agent)
 }
 
 impl Agent {
-    /// Starts describing an agent.
+    /// Starts describing an agent; see [`create_agent`].
     pub fn builder(model: Arc<dyn ChatModel>) -> AgentBuilder {
         AgentBuilder::new(model)
     }
@@ -33,6 +66,17 @@ impl Agent {
     /// Adds messages to the conversation and runs.
     pub async fn invoke(&self, messages: Vec<Message>, config: &RunConfig) -> Result<AgentOutcome> {
         self.resume(Self::input(messages), config).await
+    }
+
+    /// Like [`invoke`](Self::invoke), also setting fields of the typed extra
+    /// state (see [`AgentBuilder::state_schema`]) before the run starts.
+    pub async fn invoke_with_state<S: Serialize>(
+        &self,
+        messages: Vec<Message>,
+        state: &S,
+        config: &RunConfig,
+    ) -> Result<AgentOutcome> {
+        self.resume(Self::input_with_state(messages, state)?, config).await
     }
 
     /// Starts or continues a run, for example after an error or an interrupt.
@@ -86,14 +130,48 @@ impl Agent {
         self.graph.stream(input, self.config(config), modes)
     }
 
+    /// Starts or continues a run and reports LangChain-style events
+    /// (`on_chat_model_stream`, `on_tool_start`, …), like `streamEvents`.
+    pub fn stream_events(
+        &self,
+        input: Input<AgentUpdate>,
+        config: &RunConfig,
+    ) -> BoxStream<'static, Result<StreamEvent>> {
+        self.stream_events_with(input, config, EventFilter::default())
+    }
+
+    /// Like [`stream_events`](Self::stream_events), yielding only the events
+    /// that pass `filter`. Callback handlers of the config still see all.
+    pub fn stream_events_with(
+        &self,
+        input: Input<AgentUpdate>,
+        config: &RunConfig,
+        filter: EventFilter,
+    ) -> BoxStream<'static, Result<StreamEvent>> {
+        self.graph.stream_events_with(input, self.config(config), filter)
+    }
+
     /// Input that adds messages to the conversation.
     pub fn input(messages: Vec<Message>) -> Input<AgentUpdate> {
         Input::New(Self::new_run(messages))
     }
 
+    /// Input that adds messages and sets the fields of a typed extra state.
+    pub fn input_with_state<S: Serialize>(
+        messages: Vec<Message>,
+        state: &S,
+    ) -> Result<Input<AgentUpdate>> {
+        Ok(Input::New(Self::new_run(messages).set_state(state)?))
+    }
+
     /// Update that starts a run, for using [`graph`](Self::graph) inside a node.
     pub fn new_run(messages: Vec<Message>) -> AgentUpdate {
         AgentUpdate { begin: true, ..AgentUpdate::messages(messages) }
+    }
+
+    /// The extra state declared by the agent and its middleware.
+    pub fn state_schema(&self) -> &StateSchema {
+        &self.state_schema
     }
 
     /// The graph behind the agent, for state, history, and nesting.

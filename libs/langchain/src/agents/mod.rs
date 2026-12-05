@@ -1,5 +1,6 @@
 //! Agents: a model that calls tools until it can answer.
 //!
+//! [`create_agent`] starts describing one, like LangChain's `createAgent`.
 //! An [`Agent`] is a graph, so with a checkpointer its conversations can be
 //! saved, interrupted for approval, and resumed. [`middleware`] changes what
 //! happens around model and tool calls.
@@ -14,8 +15,9 @@ mod outcome;
 mod state;
 mod structured;
 mod tool;
+mod typed_state;
 
-pub use agent::Agent;
+pub use agent::{Agent, create_agent, create_agent_from};
 pub use approval::{
     Approval, ApprovalCall, ApprovalRequest, Decision, DecisionKind, InterruptMode, ToolApprover,
 };
@@ -27,3 +29,4 @@ pub use outcome::{AgentOutcome, Finish};
 pub use state::{AgentState, AgentUpdate, Counters};
 pub use structured::{ResponseFormat, ResponseSchema, StructuredOutputError, ToolStrategy};
 pub use tool::{AgentTool, FnAgentTool, PlainTool, ToolOutput, ToolRuntime};
+pub use typed_state::{RESERVED_STATE_KEYS, StateSchema};

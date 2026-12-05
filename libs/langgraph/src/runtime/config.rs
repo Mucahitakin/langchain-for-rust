@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use langchain_core::Result;
+use langchain_core::callbacks::CallbackHandler;
 use langgraph_checkpoint::ThreadKey;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use super::Durability;
+use super::{Durability, Rewrite};
 
 /// What to run.
 #[derive(Debug, Clone)]
@@ -39,6 +40,11 @@ pub struct RunConfig {
     pub(crate) max_concurrency: usize,
     pub(crate) context: Option<Arc<dyn Any + Send + Sync>>,
     pub(crate) durability: Durability,
+    pub(crate) callbacks: Vec<Arc<dyn CallbackHandler>>,
+    pub(crate) tags: Vec<String>,
+    pub(crate) metadata: Map<String, Value>,
+    pub(crate) run_name: Option<String>,
+    pub(crate) rewrite: Option<Rewrite>,
 }
 
 impl Default for RunConfig {
@@ -50,6 +56,11 @@ impl Default for RunConfig {
             max_concurrency: 64,
             context: None,
             durability: Durability::Sync,
+            callbacks: Vec::new(),
+            tags: Vec::new(),
+            metadata: Map::new(),
+            run_name: None,
+            rewrite: None,
         }
     }
 }
@@ -97,5 +108,51 @@ impl RunConfig {
     pub fn with_durability(mut self, durability: Durability) -> Self {
         self.durability = durability;
         self
+    }
+
+    /// Adds a handler that receives the events of the run, the same ones
+    /// `stream_events` yields, like `callbacks` in a LangChain config. It
+    /// also receives the events of nested graphs and tasks.
+    #[must_use]
+    pub fn with_callback(mut self, handler: Arc<dyn CallbackHandler>) -> Self {
+        self.callbacks.push(handler);
+        self
+    }
+
+    /// Adds several handlers; see [`with_callback`](Self::with_callback).
+    #[must_use]
+    pub fn with_callbacks(
+        mut self,
+        handlers: impl IntoIterator<Item = Arc<dyn CallbackHandler>>,
+    ) -> Self {
+        self.callbacks.extend(handlers);
+        self
+    }
+
+    /// Adds tags to the events of the run and of everything in it.
+    #[must_use]
+    pub fn with_tags<S: Into<String>>(mut self, tags: impl IntoIterator<Item = S>) -> Self {
+        self.tags.extend(tags.into_iter().map(Into::into));
+        self
+    }
+
+    /// Adds metadata to the events of the run and of everything in it.
+    #[must_use]
+    pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.metadata.insert(key.into(), value.into());
+        self
+    }
+
+    /// Names the run in its events; `LangGraph` by default, or the name of
+    /// an entrypoint.
+    #[must_use]
+    pub fn with_run_name(mut self, name: impl Into<String>) -> Self {
+        self.run_name = Some(name.into());
+        self
+    }
+
+    /// Whether anyone receives events of the run besides a stream.
+    pub(crate) fn has_callbacks(&self) -> bool {
+        !self.callbacks.is_empty()
     }
 }

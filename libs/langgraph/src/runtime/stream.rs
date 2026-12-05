@@ -32,8 +32,9 @@ pub enum StreamMode {
 }
 
 impl StreamMode {
-    /// Every mode, for one stream of everything that happens, like
-    /// `astream_events` in Python.
+    /// Every mode, for one stream of everything that happens. For events in
+    /// the format of LangChain's `astream_events`, use
+    /// [`Graph::stream_events`](crate::Graph::stream_events).
     pub const ALL: [Self; 7] = [
         Self::Values,
         Self::Updates,

@@ -2,11 +2,14 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use super::{AiMessage, ContentBlock, StopReason, Usage};
 use crate::{Error, Result};
 
 /// One increment of a streamed content block. `index` orders blocks.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ContentDelta {
     /// More text.
@@ -37,17 +40,22 @@ pub enum ContentDelta {
 }
 
 /// One streamed increment of an [`AiMessage`].
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AiMessageChunk {
     /// Content increments.
+    #[serde(default)]
     pub deltas: Vec<ContentDelta>,
     /// Message identifier, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// Model name, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Stop reason, near the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<StopReason>,
     /// Cumulative token counts; a later value replaces an earlier one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
 }
 

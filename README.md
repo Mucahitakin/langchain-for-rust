@@ -74,8 +74,8 @@ libs/
 `deepagents`, `langchain` agent'ını kurar; o da bir `langgraph` grafıdır.
 
 ```rust
-// langchain
-let agent = Agent::builder(model).system("Kısa yanıt ver.").tool(search).build()?;
+// langchain (LangChain v1 `createAgent`; `Agent::builder` de çalışır)
+let agent = create_agent(model).system("Kısa yanıt ver.").tool(search).build()?;
 let outcome = agent.run("Merhaba").await?;
 
 // langgraph
@@ -91,6 +91,27 @@ let agent = create_deep_agent(model)
     .backend(Arc::new(FilesystemBackend::new("./proje")?))
     .subagent(SubAgent::new("reviewer", "Kodu inceler.", "Hataları bul."))
     .build()?;
+```
+
+Agent'ın tipli ek durumu (`stateSchema`): alanlar `AgentState.data` içinde üst düzey
+anahtarlardır. Middleware kendi şemasını `Middleware::state_schema` ile bildirir; ayrılmış
+adlar ve farklı şemalı aynı alan `build()` sırasında hata verir.
+
+```rust
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+struct Oturum { kullanici: String, ziyaret: u32 }
+
+let agent = create_agent_from("openai:gpt-5")?           // veya create_agent(model)
+    .state_schema::<Oturum>()
+    .middleware(FileSearch::new("./proje")?)              // glob_search, grep_search
+    .middleware(Shell::new().working_dir("./proje"))      // kalıcı `shell`, onay ister
+    .approve_by_interrupt()
+    .checkpointer(saver)
+    .build()?;
+let sonuc = agent.invoke_with_state(mesajlar, &Oturum::default(), &thread).await?;
+let oturum: Oturum = sonuc.extra()?;
+// Middleware/araçlarda: state.extra::<Oturum>()?, Hook::default().set_state(&oturum)?,
+// AgentUpdate::default().set("ziyaret", 2)?
 ```
 
 Sağlayıcılar `langchain` özellikleriyle açılır: `openai`, `anthropic`, `ollama`,
@@ -164,6 +185,37 @@ while let Some(öğe) = akış.next().await {
 }
 ```
 
+LangChain'in `streamEvents` biçiminde olaylar (`on_chat_model_stream`, `on_tool_start`,
+`on_chain_end`…) ve aynı olayları alan callback'ler (`CallbackHandler`):
+
+```rust
+let mut olaylar = agent.stream_events_with(
+    Agent::input(mesajlar),
+    &RunConfig::default().with_callback(Arc::new(izleyici)),
+    EventFilter::new().include_types(["chat_model", "tool"]),
+);
+while let Some(olay) = olaylar.next().await {
+    let olay = olay?;
+    if olay.event == "on_chat_model_stream" { /* olay.data.chunk */ }
+}
+```
+
+Kendi grafını kuranlar için LangGraph'ın hazır parçaları: `ToolNode` ve `tools_condition`.
+
+```rust
+StateGraph::<MessagesState>::new()
+    .add_node("agent", model_düğümü)
+    .add_node("tools", ToolNode::new([ara])?.node())
+    .add_edge(START, "agent")
+    .add_conditional_edges("agent", tools_condition, ["tools", END])
+    .add_edge("tools", "agent")
+    .compile()?;
+```
+
+Hazır middleware'lere ek olarak `FileSearch` (bir klasörde `glob_search` / `grep_search`,
+klasör dışına çıkamaz) ve `Shell` (kalıcı kabuk oturumu; her komut varsayılan olarak onay ister,
+ortam değişkenleri aktarılmaz).
+
 Çoklu agent: bir agent'ı araç yapmak, yönetici (supervisor) ve sürü (swarm). Takımlar da birer
 `Agent`'tır; onay soruları ve kaldığı yerden devam ekip içinde de çalışır.
 
@@ -228,8 +280,10 @@ cargo run --release -p langchain --example speed
   çağrı sayısıyla eşleşmezse hiçbiri çalışmaz.
 - Cevaplanmış bir onay ikinci kez kullanılamaz; yutulan bir `interrupt` yine de durdurur.
 - Dosya araçları verilen klasörün dışına çıkamaz; `..`, sürücü adları ve linkler reddedilir.
-- Komut çalıştırma kapalıdır. Açılırsa her komut onay ister. `UnsandboxedShell` sandbox
-  değildir: onaylanan komut, kullanıcının yapabildiği her şeyi yapabilir.
+- Komut çalıştırma kapalıdır. Açılırsa (`UnsandboxedShell`, `Shell` middleware'i) her komut
+  onay ister; `Shell` varsayılan olarak ortam değişkenlerinden yalnızca güvenli birkaçını
+  aktarır. İkisi de sandbox değildir: onaylanan komut, kullanıcının yapabildiği her şeyi
+  yapabilir.
 - Agent'ın tur, token ve paralellik sınırları vardır. Yarım kalan yanıttaki araçlar çalışmaz.
 
 Sizin sağlamanız gerekenler:
@@ -334,7 +388,9 @@ Bunlar da yalnızca sahte sunucuyla test edildi.
 
 - **langgraph:** Düğüm önbelleği yalnızca bellekte tutulur. Postgres crate'i gerçek bir
   veritabanına karşı henüz test edilmedi (`LANGGRAPH_TEST_POSTGRES_URL` ile çalışır). Store filtreleri yalnızca eşitlik destekler; süresi dolanlar `sweep()` ile silinir.
-- **langchain:** LangSmith'e gönderim (izleme `tracing` ile yapılır).
+- **langchain:** LangSmith'e gönderim (izleme `tracing` ve `CallbackHandler` ile yapılır).
+  Araçlar durum güncellemesi (`Command`) yalnızca `AgentTool` ile döndürebilir; düz `Tool`
+  sadece metin döndürür. `Shell` yalnızca bilgisayarın kendisinde çalışır (Docker yok).
 - **langchain-community:** JS paketinde olup burada olmayanlar var (Apify, Figma, GitBook, Google
   Places/Scholar/Trends, SearchApi vb.); tarayıcı gerektiren yükleyiciler eklenmeyecek.
 - **deepagents:** hazır sandbox sağlayıcıları (Modal, Daytona, E2B vb.); `SandboxBackend` ve

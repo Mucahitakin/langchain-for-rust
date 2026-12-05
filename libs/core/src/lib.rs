@@ -5,6 +5,7 @@
 //! `libs/partners` and implement the traits defined here.
 
 pub mod caches;
+pub mod callbacks;
 pub mod chat_history;
 pub mod document_loaders;
 pub mod documents;
@@ -25,6 +26,7 @@ pub mod utils;
 pub mod vectorstores;
 
 pub use caches::{Cached, ChatCache, InMemoryCache};
+pub use callbacks::{CallbackHandler, EventData, EventFilter, EventType, StreamEvent};
 pub use chat_history::{ChatMessageHistory, InMemoryChatMessageHistory, WithMessageHistory};
 pub use document_loaders::BaseLoader;
 pub use documents::{Document, DocumentCompressor, Reranker};

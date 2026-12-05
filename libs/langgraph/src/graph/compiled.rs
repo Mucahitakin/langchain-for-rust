@@ -6,16 +6,22 @@ use std::task::Poll;
 
 use futures::FutureExt;
 use futures::stream::{self, BoxStream, StreamExt};
+use langchain_core::callbacks::{EventData, EventFilter, EventType, StreamEvent};
 use langchain_core::{Error, Result};
 use langgraph_checkpoint::{ThreadKey, now_ms};
+use serde_json::Value;
 use tokio::sync::mpsc;
 use tracing::Instrument;
 
 use super::{CompileOptions, Edge, Handlers, Join, Node, State};
 use crate::pregel;
 use crate::runtime::{
-    Durability, Input, RunConfig, RunOutput, Scope, Sink, Snapshot, StreamItem, StreamMode, Writer,
+    Answers, Durability, Hub, Input, Output, RunConfig, RunOutput, Scope, Sink, Snapshot,
+    StreamItem, StreamMode, Trace, Writer, json,
 };
+
+/// Name of a graph run in its events unless the config names it.
+const DEFAULT_RUN_NAME: &str = "LangGraph";
 
 pub(crate) struct Inner<S: State> {
     pub nodes: HashMap<String, Node<S>>,
@@ -91,7 +97,7 @@ impl<S: State> Graph<S> {
 
     /// Starts or continues a run and waits.
     pub async fn run(&self, input: Input<S::Update>, config: &RunConfig) -> Result<RunOutput<S>> {
-        self.execute(input, config, None).await
+        self.execute(input, config, None, None).await
     }
 
     /// Starts or continues a run and reports events. Dropping the stream stops
@@ -105,7 +111,7 @@ impl<S: State> Graph<S> {
         let (sender, mut events) = mpsc::unbounded_channel();
         let sink = Sink { sender, modes: modes.into() };
         let graph = self.clone();
-        let mut run = async move { graph.execute(input, &config, Some(sink)).await }.boxed();
+        let mut run = async move { graph.execute(input, &config, Some(sink), None).await }.boxed();
         let mut output = None;
         let mut ended = false;
         stream::poll_fn(move |cx| {
@@ -131,6 +137,45 @@ impl<S: State> Graph<S> {
             }
         })
         .boxed()
+    }
+
+    /// Starts or continues a run and yields its events in the format of
+    /// LangChain's `streamEvents` v2: `on_chain_start`, `on_chain_stream`
+    /// (the state after each step) and `on_chain_end` for the graph,
+    /// `on_chain_start` and `on_chain_end` (or `on_chain_error`) for each node
+    /// and subgraph, and the model, tool, retriever, and custom events that
+    /// nodes report through their [`Context`](crate::Context). If the run
+    /// fails, the last item is the error. Dropping the stream stops the run.
+    ///
+    /// ```ignore
+    /// let mut events = graph.stream_events(Input::New(update), RunConfig::default());
+    /// while let Some(event) = events.next().await {
+    ///     let event = event?;
+    ///     if event.event == "on_chat_model_stream" { /* event.data.chunk */ }
+    /// }
+    /// ```
+    pub fn stream_events(
+        &self,
+        input: Input<S::Update>,
+        config: RunConfig,
+    ) -> BoxStream<'static, Result<StreamEvent>> {
+        self.stream_events_with(input, config, EventFilter::default())
+    }
+
+    /// Like [`stream_events`](Self::stream_events), yielding only the events
+    /// that pass `filter`. Callback handlers of the config still see all.
+    pub fn stream_events_with(
+        &self,
+        input: Input<S::Update>,
+        config: RunConfig,
+        filter: EventFilter,
+    ) -> BoxStream<'static, Result<StreamEvent>> {
+        let (sender, events) = mpsc::unbounded_channel();
+        let graph = self.clone();
+        let run = async move {
+            graph.execute(input, &config, None, Some((sender, filter))).await.map(drop)
+        };
+        event_stream(run.boxed(), events)
     }
 
     /// Returns the saved state of a thread.
@@ -175,10 +220,39 @@ impl<S: State> Graph<S> {
         input: Input<S::Update>,
         config: &RunConfig,
         sink: Option<Sink>,
+        output: Option<Output>,
     ) -> Result<RunOutput<S>> {
         let thread = config.thread.as_ref().map(|key| key.thread_id.as_str()).unwrap_or("");
         let span = tracing::info_span!("langgraph.run", thread_id = %thread);
-        self.execute_inner(input, config, sink).instrument(span).await
+        let Some((hub, dispatcher)) = Hub::open(&config.callbacks, output, config.rewrite.clone())
+        else {
+            return self.execute_inner(input, config, sink, None).instrument(span).await;
+        };
+        let mut metadata = config.metadata.clone();
+        if !thread.is_empty() {
+            metadata.insert("thread_id".into(), thread.into());
+        }
+        let name = config.run_name.as_deref().unwrap_or(DEFAULT_RUN_NAME);
+        let root = Trace::root(Arc::clone(&hub), name, &config.tags, metadata);
+        let run = async {
+            root.emit(EventType::OnChainStart, EventData::input(input_json(&input)));
+            let result = self.execute_inner(input, config, sink, Some(root.clone())).await;
+            match &result {
+                Ok(output) => {
+                    root.emit(EventType::OnChainEnd, EventData::output(json(&output.state)))
+                }
+                Err(error) => {
+                    root.emit(EventType::OnChainError, EventData::error(error.to_string()))
+                }
+            }
+            hub.close();
+            result
+        };
+        let (result, dispatched) =
+            async { futures::join!(run, dispatcher.drain()) }.instrument(span).await;
+        let output = result?;
+        dispatched?;
+        Ok(output)
     }
 
     async fn execute_inner(
@@ -186,8 +260,10 @@ impl<S: State> Graph<S> {
         input: Input<S::Update>,
         config: &RunConfig,
         sink: Option<Sink>,
+        trace: Option<Trace>,
     ) -> Result<RunOutput<S>> {
-        let scope = self.scope(config, sink, config.durability)?;
+        let mut scope = self.scope(config, sink, config.durability)?;
+        scope.trace = trace;
         let _lease = self.lease(&scope)?;
         let Some(writer) = scope.writer.clone() else {
             return self.begin(input, config, scope).await;
@@ -272,6 +348,7 @@ impl<S: State> Graph<S> {
                 .checkpointer
                 .clone()
                 .map(|saver| Arc::new(Writer::new(saver, durability))),
+            trace: None,
         })
     }
 
@@ -283,6 +360,50 @@ impl<S: State> Graph<S> {
         }
         Ok(Some(Lease { running, key }))
     }
+}
+
+/// The input of a run as its start event shows it.
+fn input_json<U: serde::Serialize>(input: &Input<U>) -> Value {
+    match input {
+        Input::New(update) => json(update),
+        Input::Continue => Value::Null,
+        Input::Resume(Answers::One(answer)) => serde_json::json!({ "resume": answer }),
+        Input::Resume(Answers::ById(answers)) => serde_json::json!({ "resume": answers }),
+    }
+}
+
+/// Yields events while `run` goes on, then its error if it failed.
+fn event_stream(
+    mut run: futures::future::BoxFuture<'static, Result<()>>,
+    mut events: mpsc::UnboundedReceiver<StreamEvent>,
+) -> BoxStream<'static, Result<StreamEvent>> {
+    let mut result = None;
+    let mut ended = false;
+    stream::poll_fn(move |cx| {
+        if result.is_none()
+            && !ended
+            && let Poll::Ready(done) = run.poll_unpin(cx)
+        {
+            result = Some(done);
+        }
+        // Every event is delivered before the run future completes.
+        match events.poll_recv(cx) {
+            Poll::Ready(Some(event)) => Poll::Ready(Some(Ok(event))),
+            _ if ended => Poll::Ready(None),
+            _ => match result.take() {
+                Some(done) => {
+                    ended = true;
+                    events.close();
+                    match done {
+                        Ok(()) => Poll::Ready(None),
+                        Err(error) => Poll::Ready(Some(Err(error))),
+                    }
+                }
+                None => Poll::Pending,
+            },
+        }
+    })
+    .boxed()
 }
 
 fn persistence(scope: &Scope) -> Result<(&dyn langgraph_checkpoint::CheckpointSaver, &ThreadKey)> {

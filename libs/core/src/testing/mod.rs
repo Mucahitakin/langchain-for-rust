@@ -4,22 +4,42 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
+use futures::StreamExt;
+use futures::stream;
 
-use crate::language_models::{ChatModel, ChatRequest};
-use crate::messages::AiMessage;
+use crate::language_models::{ChatModel, ChatRequest, ChunkStream};
+use crate::messages::{AiMessage, AiMessageChunk, ContentBlock, ContentDelta};
 use crate::{Embeddings, Error, Result};
 
 /// A chat model that returns scripted replies and records requests.
+///
+/// By default [`stream`](ChatModel::stream) yields each reply as one chunk;
+/// [`with_chunk_chars`](Self::with_chunk_chars) splits the text into pieces,
+/// to test streaming.
 #[derive(Default)]
 pub struct FakeChatModel {
     replies: Mutex<VecDeque<Result<AiMessage>>>,
     requests: Mutex<Vec<ChatRequest>>,
+    chunk_chars: Option<usize>,
 }
 
 impl FakeChatModel {
     /// Creates a model that gives these replies in order, then fails.
     pub fn new(replies: impl IntoIterator<Item = Result<AiMessage>>) -> Self {
-        Self { replies: Mutex::new(replies.into_iter().collect()), requests: Mutex::default() }
+        Self {
+            replies: Mutex::new(replies.into_iter().collect()),
+            requests: Mutex::default(),
+            chunk_chars: None,
+        }
+    }
+
+    /// Streams text in pieces of at most `chars` characters (at least 1).
+    /// Other content blocks arrive whole; the last chunk carries the
+    /// identifier, stop reason, and usage.
+    #[must_use]
+    pub fn with_chunk_chars(mut self, chars: usize) -> Self {
+        self.chunk_chars = Some(chars.max(1));
+        self
     }
 
     /// Requests received so far.
@@ -46,6 +66,49 @@ impl ChatModel for FakeChatModel {
             .pop_front()
             .unwrap_or_else(|| Err(Error::Config("the fake model has no replies left".into())))
     }
+
+    async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
+        let message = self.generate(request).await?;
+        let chunks = match self.chunk_chars {
+            Some(chars) => split_reply(message, chars),
+            None => vec![message.into()],
+        };
+        Ok(stream::iter(chunks.into_iter().map(Ok)).boxed())
+    }
+}
+
+/// Splits a reply into chunks with text pieces of at most `chars` characters.
+fn split_reply(message: AiMessage, chars: usize) -> Vec<AiMessageChunk> {
+    let AiMessage { content, id, model, stop_reason, usage } = message;
+    let mut chunks = Vec::new();
+    for (index, block) in (0..).zip(content) {
+        match block {
+            ContentBlock::Text { text } => {
+                let letters: Vec<char> = text.chars().collect();
+                for piece in letters.chunks(chars) {
+                    let text = piece.iter().collect();
+                    chunks.push(AiMessageChunk {
+                        deltas: vec![ContentDelta::Text { index, text }],
+                        ..AiMessageChunk::default()
+                    });
+                }
+            }
+            block => chunks.push(AiMessageChunk {
+                deltas: vec![ContentDelta::Block { index, block }],
+                ..AiMessageChunk::default()
+            }),
+        }
+    }
+    if chunks.is_empty() {
+        chunks.push(AiMessageChunk::default());
+    }
+    if let Some(last) = chunks.last_mut() {
+        last.id = id;
+        last.model = model;
+        last.stop_reason = stop_reason;
+        last.usage = usage;
+    }
+    chunks
 }
 
 /// Bag-of-words embeddings by feature hashing. Texts sharing words are close;

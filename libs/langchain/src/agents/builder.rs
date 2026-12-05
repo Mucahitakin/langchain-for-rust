@@ -7,12 +7,16 @@ use langchain_core::tools::{Tool, ToolLimits};
 use langchain_core::utils::OutputSchema;
 use langchain_core::{ChatModel, Error, Result};
 use langgraph::{CheckpointSaver, CompileOptions, Store};
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use super::approval::{ApprovalMode, DecisionKind, InterruptMode};
 use super::middleware::Middleware;
 use super::nodes::{self, Parts};
 use super::structured::{ResponseFormat, Structured};
-use super::{Agent, AgentTool, PlainTool, ToolApprover};
+use super::typed_state;
+use super::{Agent, AgentTool, PlainTool, StateSchema, ToolApprover};
 
 /// Bounds on a run.
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +48,8 @@ pub struct AgentBuilder {
     approve_tools: BTreeMap<String, Vec<DecisionKind>>,
     limits: AgentLimits,
     response_format: Option<ResponseFormat>,
+    /// The declared extra state, or why it cannot be one.
+    state_schema: Option<std::result::Result<StateSchema, String>>,
     options: CompileOptions,
 }
 
@@ -59,6 +65,7 @@ impl AgentBuilder {
             approve_tools: BTreeMap::new(),
             limits: AgentLimits::default(),
             response_format: None,
+            state_schema: None,
             options: CompileOptions::default(),
         }
     }
@@ -168,6 +175,35 @@ impl AgentBuilder {
         self
     }
 
+    /// Declares the agent's extra state, LangChain's `stateSchema`. The fields
+    /// of `S` are top-level entries of [`AgentState::data`](super::AgentState::data):
+    /// start a run with them through
+    /// [`Agent::invoke_with_state`](super::Agent::invoke_with_state), change
+    /// them with [`AgentUpdate::set_state`](super::AgentUpdate::set_state) from
+    /// middleware and tools, and read them with
+    /// [`AgentState::extra`](super::AgentState::extra) or
+    /// [`AgentOutcome::extra`](super::AgentOutcome::extra). Missing fields
+    /// read as in `S::default()`.
+    ///
+    /// [`build`](Self::build) fails when `S` is not a struct with named fields,
+    /// declares a [reserved](super::RESERVED_STATE_KEYS) field, or declares a
+    /// field that middleware also declares with a different schema.
+    pub fn state_schema<S>(mut self) -> Self
+    where
+        S: Serialize + DeserializeOwned + JsonSchema + Default + Send + Sync + 'static,
+    {
+        let schema = StateSchema::of::<S>().and_then(|schema| {
+            // The default has to be an object too, or nothing could be stored.
+            typed_state::fields(&S::default())?;
+            Ok(schema)
+        });
+        self.state_schema = Some(schema.map_err(|e| match e {
+            Error::Config(message) | Error::InvalidInput(message) => message,
+            other => other.to_string(),
+        }));
+        self
+    }
+
     /// Saves conversations.
     pub fn checkpointer(mut self, saver: Arc<dyn CheckpointSaver>) -> Self {
         self.options.checkpointer = Some(saver);
@@ -182,6 +218,21 @@ impl AgentBuilder {
 
     /// Checks the settings and creates the agent.
     pub fn build(self) -> Result<Agent> {
+        let mut state_schema = StateSchema::default();
+        let mut owners = BTreeMap::new();
+        if let Some(declared) = &self.state_schema {
+            let declared = declared.clone().map_err(Error::Config)?;
+            state_schema.merge(&declared, "the agent", &mut owners)?;
+        }
+        for (index, middleware) in self.middleware.iter().enumerate() {
+            if let Some(declared) = middleware.state_schema()? {
+                state_schema.merge(
+                    &declared,
+                    &format!("middleware #{}", index + 1),
+                    &mut owners,
+                )?;
+            }
+        }
         let mut all = self.tools;
         for middleware in &self.middleware {
             all.extend(middleware.tools()?);
@@ -214,6 +265,10 @@ impl AgentBuilder {
             structured,
         };
         let graph = nodes::build(parts, self.options)?;
-        Ok(Agent { graph, max_parallel_tools: self.limits.max_parallel_tools })
+        Ok(Agent {
+            graph,
+            max_parallel_tools: self.limits.max_parallel_tools,
+            state_schema: Arc::new(state_schema),
+        })
     }
 }

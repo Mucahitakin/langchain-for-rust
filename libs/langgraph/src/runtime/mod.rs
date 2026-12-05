@@ -6,6 +6,7 @@ mod context;
 mod durability;
 mod output;
 mod stream;
+mod trace;
 
 pub use command::{Command, Goto, Route};
 pub use config::{Answers, Input, RunConfig};
@@ -19,3 +20,4 @@ pub use stream::{
 pub(crate) use context::{Handoff, Scope, TaskCell};
 pub(crate) use durability::{Write, Writer};
 pub(crate) use stream::{Sink, to_json};
+pub(crate) use trace::{Hub, Output, Rewrite, Trace, json};

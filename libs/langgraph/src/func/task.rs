@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::graph::{END, Graph, NodeOptions, START, State, StateGraph};
-use crate::runtime::{Context, Scope, Sink, Status, StreamMode, to_json};
+use crate::runtime::{Context, Scope, Sink, Status, StreamMode, Trace, to_json};
 
 /// Marks the names of task calls among the calls of a node. Names of graph
 /// calls never contain it, because [`Context::invoke`] escapes `%`.
@@ -182,6 +182,8 @@ where
             nested: true,
             sink,
             handoff: Arc::new(Mutex::new(None)),
+            // The task is reported as a run of its node, not of its graph.
+            trace: ctx.trace.as_ref().map(Trace::quiet),
             ..Scope::clone(scope)
         };
         Ok((Arc::new(child), input))

@@ -10,7 +10,8 @@ use super::plan::Planner;
 use super::start::Start;
 use super::task::{Outcome, run_task};
 use crate::graph::{Inner, State};
-use crate::runtime::{EventKind, RunOutput, Scope, Status, StreamMode, to_json};
+use crate::runtime::{EventKind, RunOutput, Scope, Status, StreamMode, json, to_json};
+use langchain_core::callbacks::{EventData, EventType};
 
 /// Runs until nothing is scheduled or somebody has to step in.
 pub(crate) async fn run<S: State>(
@@ -95,6 +96,9 @@ pub(crate) async fn run<S: State>(
         current.step += 1;
         current.advance(&scope, Source::Loop).await?;
         scope.emit(StreamMode::Values, "", || Ok(EventKind::State(to_json(&*current.state)?)))?;
+        if let Some(trace) = scope.trace.as_ref().filter(|trace| !trace.quiet) {
+            trace.emit(EventType::OnChainStream, EventData::chunk(json(&*current.state)));
+        }
         if pause && !current.tasks.is_empty() {
             return Ok(output(current, Status::Paused));
         }

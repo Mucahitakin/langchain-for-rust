@@ -8,9 +8,10 @@ use langchain_core::language_models::ToolChoice;
 use langchain_core::tools::ToolDefinition;
 use langchain_core::{AiMessage, ChatModel, ChatRequest, Message, Result, ToolCall};
 use langgraph::Context;
+use serde::Serialize;
 
 use crate::agents::nodes::Parts;
-use crate::agents::{AgentState, AgentTool, AgentUpdate, ToolOutput};
+use crate::agents::{AgentState, AgentTool, AgentUpdate, StateSchema, ToolOutput};
 
 /// Where a hook sends the agent instead of the usual next step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +35,20 @@ pub struct Hook {
     pub deny: BTreeMap<String, String>,
 }
 
+impl Hook {
+    /// Replaces one field of the typed state; see [`AgentUpdate::set`].
+    pub fn set(mut self, key: impl Into<String>, value: impl Serialize) -> Result<Self> {
+        self.update = self.update.set(key, value)?;
+        Ok(self)
+    }
+
+    /// Replaces every field of a typed state; see [`AgentUpdate::set_state`].
+    pub fn set_state<S: Serialize>(mut self, state: &S) -> Result<Self> {
+        self.update = self.update.set_state(state)?;
+        Ok(self)
+    }
+}
+
 impl From<AgentUpdate> for Hook {
     fn from(update: AgentUpdate) -> Self {
         Self { update, ..Self::default() }
@@ -50,6 +65,14 @@ pub trait Middleware: Send + Sync {
     /// Tools this middleware adds.
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         Ok(Vec::new())
+    }
+
+    /// Fields this middleware keeps in the state, LangChain's
+    /// `createMiddleware({ stateSchema })`. They are checked against the
+    /// agent's own and those of other middleware when the agent is built.
+    /// Read and write them with [`AgentState::extra`] and [`Hook::set_state`].
+    fn state_schema(&self) -> Result<Option<StateSchema>> {
+        Ok(None)
     }
 
     /// Runs once per user input.

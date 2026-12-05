@@ -1,0 +1,321 @@
+//! Running the tool calls of a model, like `ToolNode` and `tools_condition`
+//! of LangGraph.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use futures::future::{BoxFuture, Either, ready};
+use futures::stream::{self, StreamExt, TryStreamExt};
+use langchain_core::messages::ToolMessage;
+use langchain_core::tools::{ToolLimits, ToolRegistry, visible_error};
+use langchain_core::{ContentBlock, Error, Message, Result, Tool, ToolCall};
+
+use super::MessagesState;
+use crate::graph::{END, State};
+use crate::runtime::Context;
+
+/// A state that holds a conversation, so that [`ToolNode`] and
+/// [`tools_condition`] can work with it.
+pub trait HasMessages: State {
+    /// The conversation, oldest first.
+    fn messages(&self) -> &[Message];
+
+    /// An update that appends `messages` to the conversation.
+    fn append_messages(messages: Vec<Message>) -> Self::Update;
+}
+
+impl HasMessages for MessagesState {
+    fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    fn append_messages(messages: Vec<Message>) -> Vec<Message> {
+        messages
+    }
+}
+
+/// Makes the message for a failed tool call, for [`ToolErrors::With`].
+pub type ErrorMessage = Arc<dyn Fn(&ToolCall, &Error) -> String + Send + Sync>;
+
+/// What [`ToolNode`] does when a tool fails, like `handle_tool_errors` in
+/// LangGraph. Interrupts and hand-overs always pass through.
+#[derive(Clone, Default)]
+pub enum ToolErrors {
+    /// Tells the model what went wrong in an error [`ToolMessage`], so that it
+    /// can try again: `Error: {text}\n Please fix your mistakes.` Only the
+    /// text of [`Error::Tool`] and [`Error::InvalidInput`] is shown; other
+    /// errors become a generic message, as with
+    /// [`visible_error`](langchain_core::tools::visible_error).
+    #[default]
+    Message,
+    /// Answers every failure with this text, as an error message.
+    Text(String),
+    /// Makes the error message with a function of the call and the error.
+    With(ErrorMessage),
+    /// Fails the node with the error.
+    Raise,
+}
+
+impl fmt::Debug for ToolErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message => f.write_str("Message"),
+            Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
+            Self::With(_) => f.write_str("With(..)"),
+            Self::Raise => f.write_str("Raise"),
+        }
+    }
+}
+
+/// A graph node that runs the tool calls of the last model reply and answers
+/// each with a [`ToolMessage`], in the order of the calls.
+///
+/// Calls run at the same time, at most
+/// [`with_max_concurrency`](Self::with_max_concurrency) of them (by default
+/// as many as the run allows nodes, see
+/// [`RunConfig::with_max_concurrency`](crate::RunConfig::with_max_concurrency)),
+/// each within its [`ToolLimits`]. A call of an unknown tool, or with
+/// arguments that are not a JSON object, gets an error message; a failing
+/// tool is handled by [`ToolErrors`]. Each call is reported for
+/// [`StreamMode::Tools`](crate::StreamMode::Tools) and as `on_tool_start` and
+/// `on_tool_end` or `on_tool_error` for run events, see
+/// [`Context::call_tool`].
+///
+/// Started with [`Goto::send`](crate::Goto::send) and a [`ToolCall`] as
+/// argument, the node runs only that call, for one task per call.
+///
+/// Tools of [`langchain_core`] return text only, so a tool cannot update
+/// other parts of the state or pick the next node; write a node of your own
+/// for that.
+///
+/// The classic agent loop, a model that calls tools until it answers:
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use langchain_core::testing::FakeChatModel;
+/// # use langchain_core::tools::FnTool;
+/// # use langchain_core::{AiMessage, ChatModel, ChatRequest, ContentBlock, Message, Tool, ToolCall};
+/// use langgraph::prebuilt::{MessagesState, ToolNode, tools_condition};
+/// use langgraph::{Context, END, RunConfig, START, StateGraph};
+/// # use serde_json::{Map, Value};
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> langchain_core::Result<()> {
+/// let add: Arc<dyn Tool> = Arc::new(FnTool::new("add", "Adds a and b", |x: Map<String, Value>| async move {
+///     let sum: i64 = ["a", "b"].iter().filter_map(|key| x.get(*key)?.as_i64()).sum();
+///     Ok(sum.to_string())
+/// })?);
+/// let call = ToolCall { id: "1".into(), name: "add".into(), args: serde_json::json!({"a": 2, "b": 3}) };
+/// let model = Arc::new(FakeChatModel::new([
+///     Ok(AiMessage { content: vec![ContentBlock::ToolCall(call)], ..AiMessage::default() }),
+///     Ok(AiMessage::new("5")),
+/// ]));
+/// let tools = ToolNode::new([Arc::clone(&add)])?;
+/// let definitions = vec![add.definition().clone()];
+///
+/// let graph = StateGraph::<MessagesState>::new()
+///     .add_node("agent", move |state: Arc<MessagesState>, ctx: Context| {
+///         let (model, definitions) = (Arc::clone(&model), definitions.clone());
+///         async move {
+///             let request = ChatRequest::new(state.messages.clone()).with_tools(definitions);
+///             Ok(vec![Message::Ai(ctx.generate(&*model, &request).await?)])
+///         }
+///     })
+///     .add_node("tools", tools.node())
+///     .add_edge(START, "agent")
+///     .add_conditional_edges("agent", tools_condition, ["tools", END])
+///     .add_edge("tools", "agent")
+///     .compile()?;
+///
+/// let output = graph.invoke(vec![Message::human("2 + 3?")], &RunConfig::default()).await?;
+/// assert_eq!(output.state.messages.len(), 4);
+/// assert_eq!(output.state.messages[2].text(), "5");
+/// assert_eq!(output.state.messages[3].text(), "5");
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct ToolNode {
+    tools: Arc<BTreeMap<String, Arc<dyn Tool>>>,
+    limits: ToolLimits,
+    errors: ToolErrors,
+    max_concurrency: Option<usize>,
+}
+
+impl fmt::Debug for ToolNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToolNode")
+            .field("tools", &self.tools.keys().collect::<Vec<_>>())
+            .field("limits", &self.limits)
+            .field("errors", &self.errors)
+            .field("max_concurrency", &self.max_concurrency)
+            .finish()
+    }
+}
+
+impl ToolNode {
+    /// Runs these tools with default [`ToolLimits`]. Fails on an invalid or
+    /// repeated name.
+    pub fn new(tools: impl IntoIterator<Item = Arc<dyn Tool>>) -> Result<Self> {
+        let mut registry = ToolRegistry::new(ToolLimits::default());
+        for tool in tools {
+            registry.register(tool)?;
+        }
+        Ok(Self::from_registry(&registry))
+    }
+
+    /// Runs the tools of a registry, with its limits.
+    pub fn from_registry(registry: &ToolRegistry) -> Self {
+        let tools = registry
+            .tools()
+            .map(|tool| (tool.definition().name.clone(), Arc::clone(tool)))
+            .collect();
+        Self {
+            tools: Arc::new(tools),
+            limits: registry.limits(),
+            errors: ToolErrors::default(),
+            max_concurrency: None,
+        }
+    }
+
+    /// Sets the bounds of each call.
+    #[must_use]
+    pub fn with_limits(mut self, limits: ToolLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Sets what happens when a tool fails.
+    #[must_use]
+    pub fn with_tool_errors(mut self, errors: ToolErrors) -> Self {
+        self.errors = errors;
+        self
+    }
+
+    /// Sets how many calls may run at once (at least 1).
+    #[must_use]
+    pub fn with_max_concurrency(mut self, calls: usize) -> Self {
+        self.max_concurrency = Some(calls.max(1));
+        self
+    }
+
+    /// Names of the tools, in order.
+    pub fn tool_names(&self) -> impl Iterator<Item = &str> {
+        self.tools.keys().map(String::as_str)
+    }
+
+    /// Answers the tool calls of the last message, which must be a model
+    /// reply, or the call given as argument of the task. A reply without
+    /// calls gets no answers.
+    pub async fn run<S: HasMessages>(&self, state: &S, ctx: &Context) -> Result<Vec<ToolMessage>> {
+        if ctx.task.arg.is_some() {
+            let call: ToolCall = ctx.arg()?;
+            return self.run_blocks(vec![ContentBlock::ToolCall(call)], ctx).await;
+        }
+        let Some(Message::Ai(reply)) = state.messages().last() else {
+            return Err(Error::InvalidInput(
+                "the tool node needs a model reply as the last message".into(),
+            ));
+        };
+        self.run_blocks(reply.content.clone(), ctx).await
+    }
+
+    /// Answers these calls, in their order.
+    pub async fn run_calls(&self, calls: Vec<ToolCall>, ctx: &Context) -> Result<Vec<ToolMessage>> {
+        self.run_blocks(calls.into_iter().map(ContentBlock::ToolCall).collect(), ctx).await
+    }
+
+    async fn run_blocks(
+        &self,
+        blocks: Vec<ContentBlock>,
+        ctx: &Context,
+    ) -> Result<Vec<ToolMessage>> {
+        let limit = self.max_concurrency.unwrap_or(ctx.scope.max_concurrency).max(1);
+        let answers = blocks.into_iter().filter_map(|block| match block {
+            ContentBlock::ToolCall(call) => Some(Either::Left(self.answer(call, ctx))),
+            ContentBlock::InvalidToolCall { id, name, error, .. } => {
+                let text = format!("Error: the arguments were not valid JSON: {error}");
+                Some(Either::Right(ready(Ok(failure(id, name, text)))))
+            }
+            _ => None,
+        });
+        stream::iter(answers).buffered(limit).try_collect().await
+    }
+
+    async fn answer(&self, call: ToolCall, ctx: &Context) -> Result<ToolMessage> {
+        let Some(tool) = self.tools.get(&call.name) else {
+            let known: Vec<&str> = self.tool_names().collect();
+            let text = format!(
+                "Error: {} is not a valid tool, try one of [{}].",
+                call.name,
+                known.join(", ")
+            );
+            return Ok(failure(call.id, call.name, text));
+        };
+        match ctx.call_tool(&**tool, &call, &self.limits).await {
+            Ok(content) => {
+                Ok(ToolMessage { tool_call_id: call.id, name: call.name, content, is_error: false })
+            }
+            Err(error @ (Error::Interrupted | Error::Handoff)) => Err(error),
+            Err(error) => {
+                let text = match &self.errors {
+                    ToolErrors::Raise => return Err(error),
+                    ToolErrors::Message => {
+                        format!("Error: {}\n Please fix your mistakes.", visible_error(error))
+                    }
+                    ToolErrors::Text(text) => text.clone(),
+                    ToolErrors::With(make) => make(&call, &error),
+                };
+                Ok(failure(call.id, call.name, self.limits.truncate(text)))
+            }
+        }
+    }
+
+    /// The node for [`StateGraph::add_node`](crate::StateGraph::add_node),
+    /// which appends the answers to the conversation.
+    pub fn node<S: HasMessages>(
+        self,
+    ) -> impl Fn(Arc<S>, Context) -> BoxFuture<'static, Result<S::Update>> + Send + Sync + 'static
+    {
+        let node = Arc::new(self);
+        move |state: Arc<S>, ctx: Context| {
+            let node = Arc::clone(&node);
+            Box::pin(async move {
+                let answers = node.run(&*state, &ctx).await?;
+                Ok(S::append_messages(answers.into_iter().map(Message::Tool).collect()))
+            })
+        }
+    }
+}
+
+fn failure(id: String, name: String, content: String) -> ToolMessage {
+    ToolMessage { tool_call_id: id, name, content, is_error: true }
+}
+
+/// Whether the last message is a model reply with tool calls.
+pub fn has_tool_calls<S: HasMessages>(state: &S) -> bool {
+    matches!(state.messages().last(), Some(Message::Ai(reply)) if reply.content.iter().any(|block| {
+        matches!(block, ContentBlock::ToolCall(_) | ContentBlock::InvalidToolCall { .. })
+    }))
+}
+
+/// Routes to the node named `tools` if the last message is a model reply
+/// with tool calls, and otherwise to [`END`], like `tools_condition` in
+/// LangGraph:
+///
+/// ```ignore
+/// graph.add_conditional_edges("agent", tools_condition, ["tools", END])
+/// ```
+pub fn tools_condition<S: HasMessages>(state: &S) -> &'static str {
+    if has_tool_calls(state) { "tools" } else { END }
+}
+
+/// Like [`tools_condition`], for a tool node with another name, or another
+/// node to go to when there are no calls.
+pub fn route_tool_calls<S: HasMessages>(
+    tools: impl Into<String>,
+    otherwise: impl Into<String>,
+) -> impl Fn(&S) -> String + Send + Sync + 'static {
+    let (tools, otherwise) = (tools.into(), otherwise.into());
+    move |state| if has_tool_calls(state) { tools.clone() } else { otherwise.clone() }
+}

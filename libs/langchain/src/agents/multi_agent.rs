@@ -37,7 +37,7 @@ use super::{
 };
 
 /// Data key of the team: the active member and the names of all members.
-const KEY: &str = "multi_agent";
+pub(crate) const KEY: &str = "multi_agent";
 /// Node name of the lead agent of a [`Supervisor`].
 const SUPERVISOR: &str = "supervisor";
 const BACK: &str = "transfer_back_to_supervisor";
@@ -325,7 +325,11 @@ fn team_agent(
 ) -> Result<Agent> {
     let options = CompileOptions { checkpointer, ..CompileOptions::default() };
     let graph = graph.compile_with(options)?;
-    Ok(Agent { graph, max_parallel_tools: AgentLimits::default().max_parallel_tools })
+    Ok(Agent {
+        graph,
+        max_parallel_tools: AgentLimits::default().max_parallel_tools,
+        state_schema: Arc::default(),
+    })
 }
 
 /// A lead agent that hands work to worker agents, which hand back when done.

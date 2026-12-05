@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt};
+use langchain_core::callbacks::{EventFilter, StreamEvent};
 use langchain_core::{Error, Result};
 use langgraph_checkpoint::{CheckpointSaver, Store};
 use serde::de::DeserializeOwned;
@@ -266,8 +267,56 @@ where
     /// replay starts the function from its beginning; finished tasks return
     /// their saved results.
     pub async fn run(&self, input: Input<I>, config: &RunConfig) -> Result<RunOutput<Option<O>>> {
+        let traced;
+        let config = if config.has_callbacks() {
+            traced = self.traced(config.clone());
+            &traced
+        } else {
+            config
+        };
         let output = self.graph.run(convert_input(input)?, config).await?;
         convert_output(output)
+    }
+
+    /// Like [`run`](Self::run), yielding events in the format of LangChain's
+    /// `streamEvents` v2, as [`Graph::stream_events`] does. The run is named
+    /// after the entrypoint; the events of the entrypoint and its node show
+    /// its input and return value, and each task call is a run of its own
+    /// inside the node.
+    pub fn stream_events(
+        &self,
+        input: Input<I>,
+        config: RunConfig,
+    ) -> BoxStream<'static, Result<StreamEvent>> {
+        self.stream_events_with(input, config, EventFilter::default())
+    }
+
+    /// Like [`stream_events`](Self::stream_events), yielding only the events
+    /// that pass `filter`.
+    pub fn stream_events_with(
+        &self,
+        input: Input<I>,
+        config: RunConfig,
+        filter: EventFilter,
+    ) -> BoxStream<'static, Result<StreamEvent>> {
+        match convert_input(input) {
+            Ok(input) => self.graph.stream_events_with(input, self.traced(config), filter),
+            Err(error) => stream::once(async { Err(error) }).boxed(),
+        }
+    }
+
+    /// Names the run after the entrypoint and shows its values in events.
+    fn traced(&self, mut config: RunConfig) -> RunConfig {
+        config.run_name.get_or_insert_with(|| self.name.clone());
+        let name = self.name.clone();
+        config.rewrite = Some(Arc::new(move |event: &mut StreamEvent| {
+            if event.name == name && event.parent_ids.len() <= 1 {
+                present(&mut event.data.input, &["Input", "input"]);
+                present(&mut event.data.output, &["Return", "output"]);
+                present(&mut event.data.chunk, &["output"]);
+            }
+        }));
+        config
     }
 
     /// Like [`run`](Self::run), reporting events as they happen.
@@ -288,6 +337,7 @@ where
             Err(error) => return stream::once(async { Err(error) }).boxed(),
         };
         let name = self.name.clone();
+        let config = if config.has_callbacks() { self.traced(config) } else { config };
         self.graph
             .stream(input, config, modes)
             .map(move |item| match item? {
@@ -337,6 +387,21 @@ fn convert_output<O: DeserializeOwned>(
         Status::Interrupted(_) | Status::Paused => None,
     };
     Ok(RunOutput { state, status: output.status })
+}
+
+/// Replaces the internal state or update of an entrypoint in an event by the
+/// value under the first of `keys` it has; the return value of an update.
+fn present(value: &mut Option<Value>, keys: &[&str]) {
+    let Some(Value::Object(map)) = value else { return };
+    let Some(key) = keys.iter().find(|key| map.contains_key(**key)) else { return };
+    let Some(mut found) = map.remove(*key) else { return };
+    if let Value::Object(update) = &mut found
+        && update.contains_key("save")
+        && let Some(inner) = update.remove("value")
+    {
+        found = inner;
+    }
+    *value = Some(found);
 }
 
 /// Shows the return value instead of the internal state of the entrypoint.

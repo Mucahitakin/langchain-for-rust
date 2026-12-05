@@ -18,6 +18,9 @@ pub use graph::{
     CachePolicy, Change, CompileOptions, END, Graph, NodeOptions, START, State, StateGraph,
     Untracked,
 };
+pub use langchain_core::callbacks::{
+    CallbackHandler, EventData, EventFilter, EventType, StreamEvent,
+};
 pub use langgraph_checkpoint as checkpoint;
 pub use langgraph_checkpoint::{
     CheckpointSaver, InMemorySaver, InMemoryStore, Interrupt, Item, Store,

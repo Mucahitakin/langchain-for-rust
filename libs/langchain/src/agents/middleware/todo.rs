@@ -8,7 +8,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Middleware, ModelRequest, NextModel};
-use crate::agents::{AgentState, AgentTool, AgentUpdate, FnAgentTool, ToolOutput, ToolRuntime};
+use crate::agents::{
+    AgentState, AgentTool, AgentUpdate, FnAgentTool, StateSchema, ToolOutput, ToolRuntime,
+};
 
 const KEY: &str = "todos";
 const PROMPT: &str = "Use `write_todos` to plan work with three or more steps. Send the whole \
@@ -42,6 +44,13 @@ struct WriteTodos {
     todos: Vec<Todo>,
 }
 
+/// The state this middleware keeps.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+struct TodoState {
+    /// The list.
+    todos: Vec<Todo>,
+}
+
 /// Gives the agent a to-do list, saved with the conversation.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TodoList;
@@ -65,6 +74,10 @@ impl Middleware for TodoList {
         };
         let tool = FnAgentTool::new("write_todos", "Creates or replaces your to-do list.", write)?;
         Ok(vec![Arc::new(tool)])
+    }
+
+    fn state_schema(&self) -> Result<Option<StateSchema>> {
+        StateSchema::of::<TodoState>().map(Some)
     }
 
     async fn wrap_model_call(

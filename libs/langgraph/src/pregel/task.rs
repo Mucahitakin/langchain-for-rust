@@ -4,6 +4,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::FutureExt;
+use langchain_core::callbacks::{EventData, EventType};
 use langchain_core::{Error, Result};
 use langgraph_checkpoint::{Interrupt, Task, TaskProgress};
 use serde::Deserialize;
@@ -15,7 +16,7 @@ use super::start::Start;
 use crate::graph::{Inner, Node, State};
 use crate::runtime::{
     Command, Context, DebugTask, DebugTaskResult, EventKind, Goto, Handoff, Scope, StreamMode,
-    TaskCell, Write, to_json,
+    TaskCell, Trace, Write, json, to_json,
 };
 
 pub(super) enum Outcome<S: State> {
@@ -54,6 +55,7 @@ pub(super) async fn run_task<S: State>(
     }
 
     scope.emit(StreamMode::Tasks, &task.node, || Ok(EventKind::Started))?;
+    let trace = scope.trace.as_ref().map(|trace| start_run(trace, task, current));
     scope.emit(StreamMode::Debug, &task.node, || {
         Ok(EventKind::TaskStart(DebugTask {
             task_id: task.id.clone(),
@@ -98,6 +100,7 @@ pub(super) async fn run_task<S: State>(
                             answers: progress.answers.clone(),
                             ..TaskCell::default()
                         })),
+                        trace: trace.clone(),
                     };
                     let span = tracing::info_span!(
                         "langgraph.node",
@@ -116,6 +119,9 @@ pub(super) async fn run_task<S: State>(
         (&result, cache_key, node.options.cache, reusable)
     {
         graph.cache().put(key, policy.ttl, to_json(command)?);
+    }
+    if let Some(trace) = &trace {
+        end_run(trace, &result);
     }
     if let (Err(error), Some(handler)) = (&result, graph.handlers.get(&task.node))
         && !matches!(error, Error::Interrupted)
@@ -175,6 +181,38 @@ pub(super) async fn run_task<S: State>(
         }
     }
     result
+}
+
+/// Reports the start of a node as a run inside the run of its graph.
+fn start_run<S: State>(trace: &Trace, task: &Task, current: &Start<S>) -> Trace {
+    let metadata = [
+        ("langgraph_node", task.node.clone().into()),
+        ("langgraph_step", (current.step + 1).into()),
+        ("langgraph_task_id", task.id.clone().into()),
+    ];
+    let run = trace.child(&task.node, metadata);
+    let input = match &task.arg {
+        Some(arg) => arg.clone(),
+        None => json(&*current.state),
+    };
+    run.emit(EventType::OnChainStart, EventData::input(input));
+    run
+}
+
+/// Reports how a node ended.
+fn end_run<S: State>(trace: &Trace, result: &Result<Outcome<S>>) {
+    match result {
+        Ok(Outcome::Finished(command) | Outcome::Recovered(command)) => {
+            trace.emit(EventType::OnChainEnd, EventData::output(json(&command.update)));
+        }
+        Ok(Outcome::Handoff(_)) => {
+            trace.emit(EventType::OnChainEnd, EventData::output(Value::Null))
+        }
+        Ok(Outcome::Interrupted(..)) => {
+            trace.emit(EventType::OnChainError, EventData::error(Error::Interrupted.to_string()));
+        }
+        Err(error) => trace.emit(EventType::OnChainError, EventData::error(error.to_string())),
+    }
 }
 
 async fn attempt<S: State>(node: &Node<S>, state: Arc<S>, context: Context) -> Result<Outcome<S>> {

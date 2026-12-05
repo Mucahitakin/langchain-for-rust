@@ -27,6 +27,7 @@ pub mod retrievers;
 
 pub mod trim;
 
+pub use agents::{create_agent, create_agent_from};
 pub use chat_models::init_chat_model;
 pub use retrievers::MultiQueryRetriever;
 #[cfg(feature = "text-splitters")]

@@ -60,7 +60,7 @@ regex = { version = "1", default-features = false, features = ["std", "perf", "u
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync"] }
 tracing.workspace = true
 
 [dev-dependencies]

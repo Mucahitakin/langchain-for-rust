@@ -2,6 +2,7 @@
 
 use langchain_core::{Error, Message, Result, Usage};
 use langgraph::Interrupt;
+use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -67,6 +68,14 @@ impl AgentOutcome {
             Some(value) => T::deserialize(value).map_err(|e| Error::Parse(e.to_string())),
             None => serde_json::from_str(&self.text()).map_err(|e| Error::Parse(e.to_string())),
         }
+    }
+
+    /// The typed extra state at the end of the run; see [`AgentState::extra`].
+    pub fn extra<S>(&self) -> Result<S>
+    where
+        S: DeserializeOwned + Serialize + JsonSchema + Default,
+    {
+        self.state.extra()
     }
 
     /// The structured answer of this run, if it gave one.

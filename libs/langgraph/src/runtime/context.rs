@@ -1,19 +1,21 @@
 //! What a node can do besides reading the state.
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures::StreamExt;
+use langchain_core::callbacks::{EventData, EventType};
 use langchain_core::language_models::collect_stream;
 use langchain_core::messages::{ToolCall, ToolMessage};
-use langchain_core::{AiMessage, ChatModel, ChatRequest, Error, Result};
+use langchain_core::tools::ToolLimits;
+use langchain_core::{AiMessage, ChatModel, ChatRequest, Document, Error, Result, Retriever, Tool};
 use langgraph_checkpoint::{CheckpointSaver, Interrupt, Store, Task, ThreadKey};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::{EventKind, Route, Sink, Status, StreamMode, Writer, to_json};
+use super::{EventKind, Route, Sink, Status, StreamMode, Trace, Writer, json, to_json};
 use crate::graph::{Graph, State};
 
 /// Settings shared by all nodes of one graph run.
@@ -35,6 +37,8 @@ pub(crate) struct Scope {
     pub handoff: Arc<Mutex<Option<Handoff>>>,
     /// Present if there is a saver; shared with nested graphs.
     pub writer: Option<Arc<Writer>>,
+    /// The run of this graph, if anyone receives run events.
+    pub trace: Option<Trace>,
 }
 
 /// What a subgraph asks of the node that runs it.
@@ -54,9 +58,10 @@ impl Scope {
         Some((self.writer.as_deref()?, self.key.as_ref()?))
     }
 
-    /// Fails if a write in the background failed.
+    /// Fails if a write in the background or a strict callback handler failed.
     pub fn check_writes(&self) -> Result<()> {
-        self.writer.as_ref().map_or(Ok(()), |writer| writer.check())
+        self.writer.as_ref().map_or(Ok(()), |writer| writer.check())?;
+        self.trace.as_ref().map_or(Ok(()), Trace::check)
     }
 
     /// Waits for writes in the background, before reading.
@@ -97,6 +102,8 @@ pub(crate) struct TaskCell {
     pub from_child: Option<Handoff>,
     /// The tool call this task runs, between its start and its end.
     pub tool_call: Option<String>,
+    /// Runs of tool calls between their start and their end, for run events.
+    pub tool_runs: HashMap<String, Trace>,
 }
 
 /// Handle given to each run of a node. Cloning it is cheap.
@@ -108,6 +115,8 @@ pub struct Context {
     pub(crate) attempt: u32,
     pub(crate) remaining_steps: usize,
     pub(crate) cell: Arc<Mutex<TaskCell>>,
+    /// The run of this node, if anyone receives run events.
+    pub(crate) trace: Option<Trace>,
 }
 
 impl Context {
@@ -166,26 +175,137 @@ impl Context {
         self.scope.emit(StreamMode::Custom, self.node(), || Ok(EventKind::Custom(to_json(&value)?)))
     }
 
-    /// Reports that a tool call started, for [`StreamMode::Tools`]. Until it
-    /// ends, it is the call that [`tool_progress`](Self::tool_progress) reports on.
+    /// Reports that a tool call started, for [`StreamMode::Tools`] and as
+    /// `on_tool_start` for run events. Until it ends, it is the call that
+    /// [`tool_progress`](Self::tool_progress) reports on.
     pub fn tool_started(&self, call: &ToolCall) {
-        self.cell().tool_call = Some(call.id.clone());
+        let trace = self.trace.as_ref().map(|trace| {
+            let trace = trace.child(&call.name, [("tool_call_id", call.id.clone().into())]);
+            trace.emit(EventType::OnToolStart, EventData::input(call.args.clone()));
+            trace
+        });
+        {
+            let mut cell = self.cell();
+            cell.tool_call = Some(call.id.clone());
+            if let Some(trace) = trace {
+                cell.tool_runs.insert(call.id.clone(), trace);
+            }
+        }
         let _ = self
             .scope
             .emit(StreamMode::Tools, self.node(), || Ok(EventKind::ToolStarted(call.clone())));
     }
 
-    /// Reports that a tool call ended, for [`StreamMode::Tools`].
+    /// Reports that a tool call ended, for [`StreamMode::Tools`], and as
+    /// `on_tool_end`, or `on_tool_error` if the message is an error, for run
+    /// events.
     pub fn tool_ended(&self, result: &ToolMessage) {
-        {
-            let mut cell = self.cell();
-            if cell.tool_call.as_ref() == Some(&result.tool_call_id) {
-                cell.tool_call = None;
-            }
+        if let Some(trace) = self.end_tool_run(&result.tool_call_id) {
+            let data = if result.is_error {
+                EventData { output: Some(json(result)), ..EventData::error(result.content.clone()) }
+            } else {
+                EventData::output(json(result))
+            };
+            let event = if result.is_error { EventType::OnToolError } else { EventType::OnToolEnd };
+            trace.emit(event, data);
         }
         let _ = self
             .scope
             .emit(StreamMode::Tools, self.node(), || Ok(EventKind::ToolEnded(result.clone())));
+    }
+
+    /// Reports that a tool call failed with an error, as `on_tool_error` for
+    /// run events (with the whole error text, which is not shown to the
+    /// model), and as an ended call with an error message for
+    /// [`StreamMode::Tools`].
+    pub fn tool_failed(&self, call: &ToolCall, error: &Error) {
+        let message = ToolMessage {
+            tool_call_id: call.id.clone(),
+            name: call.name.clone(),
+            content: visible_text(error),
+            is_error: true,
+        };
+        if let Some(trace) = self.end_tool_run(&call.id) {
+            let data =
+                EventData { output: Some(json(&message)), ..EventData::error(error.to_string()) };
+            trace.emit(EventType::OnToolError, data);
+        }
+        let _ =
+            self.scope.emit(StreamMode::Tools, self.node(), || Ok(EventKind::ToolEnded(message)));
+    }
+
+    fn end_tool_run(&self, call_id: &str) -> Option<Trace> {
+        let mut cell = self.cell();
+        if cell.tool_call.as_deref() == Some(call_id) {
+            cell.tool_call = None;
+        }
+        cell.tool_runs.remove(call_id)
+    }
+
+    /// Runs a tool call within `limits` and reports it like
+    /// [`tool_started`](Self::tool_started) and
+    /// [`tool_ended`](Self::tool_ended) or [`tool_failed`](Self::tool_failed).
+    /// Returns the output, shortened to the limit, or the error of the tool,
+    /// a panic, or a timeout.
+    pub async fn call_tool(
+        &self,
+        tool: &dyn Tool,
+        call: &ToolCall,
+        limits: &ToolLimits,
+    ) -> Result<String> {
+        self.tool_started(call);
+        let result =
+            limits.guard(tool.call(call.args.clone())).await.map(|text| limits.truncate(text));
+        match &result {
+            Ok(text) => self.tool_ended(&ToolMessage {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: text.clone(),
+                is_error: false,
+            }),
+            Err(error) => self.tool_failed(call, error),
+        }
+        result
+    }
+
+    /// Calls a retriever, reported as `on_retriever_start` and
+    /// `on_retriever_end` or `on_retriever_error` for run events.
+    pub async fn retrieve(&self, retriever: &dyn Retriever, query: &str) -> Result<Vec<Document>> {
+        let Some(trace) = self.trace.as_ref().map(|trace| trace.child("retriever", [])) else {
+            return retriever.retrieve(query).await;
+        };
+        trace.emit(
+            EventType::OnRetrieverStart,
+            EventData::input(serde_json::json!({ "query": query })),
+        );
+        let result = retriever.retrieve(query).await;
+        match &result {
+            Ok(documents) => {
+                trace.emit(EventType::OnRetrieverEnd, EventData::output(json(documents)))
+            }
+            Err(error) => {
+                trace.emit(EventType::OnRetrieverError, EventData::error(error.to_string()))
+            }
+        }
+        result
+    }
+
+    /// Sends a named event to run event listeners: `stream_events` and
+    /// callback handlers receive it as `on_custom_event`, with `data` in
+    /// `data.chunk` and the run of this node as its run, like
+    /// `dispatchCustomEvent` in LangChain. Does nothing if nobody listens.
+    pub fn dispatch_custom_event(&self, name: &str, data: impl Serialize) -> Result<()> {
+        if let Some(trace) = &self.trace {
+            trace.emit_as(EventType::OnCustomEvent, name, EventData::chunk(to_json(&data)?));
+        }
+        Ok(())
+    }
+
+    /// Whether anyone receives run events, for nodes that would otherwise
+    /// prepare data for [`dispatch_custom_event`](Self::dispatch_custom_event)
+    /// in vain.
+    pub fn has_event_listeners(&self) -> bool {
+        self.trace.is_some()
     }
 
     /// Reports progress of the tool call this task runs, as
@@ -298,22 +418,42 @@ impl Context {
         let name = name.replace('%', "%25").replace('|', "%7C");
         let scope = &self.scope;
         let namespace = format!("{}|{}:{name}", scope.namespace, self.task.id);
-        if !self.cell().children.insert(name) {
+        if !self.cell().children.insert(name.clone()) {
             return Err(Error::InvalidInput("two graph calls share a name".into()));
         }
         let key =
             scope.key.as_ref().map(|key| ThreadKey { namespace: namespace.clone(), ..key.clone() });
         let handoff = Arc::new(Mutex::new(None));
+        let trace = self.trace.as_ref().map(|trace| trace.child(&name, []));
+        if let Some(trace) = &trace {
+            trace.emit(EventType::OnChainStart, EventData::input(json(&input)));
+        }
         let child = Scope {
             key,
             namespace,
             nested: true,
             handoff: Arc::clone(&handoff),
             store: graph.0.options.store.clone().or_else(|| scope.store.clone()),
+            trace: trace.clone(),
             ..Scope::clone(scope)
         };
         // Boxed because graphs can nest to any depth.
-        let output = Box::pin(graph.run_nested(input, Arc::new(child))).await?;
+        let output = Box::pin(graph.run_nested(input, Arc::new(child))).await;
+        if let Some(trace) = &trace {
+            match &output {
+                Ok(output) if output.status == Status::Done => {
+                    trace.emit(EventType::OnChainEnd, EventData::output(json(&output.state)));
+                }
+                Ok(_) => trace.emit(
+                    EventType::OnChainError,
+                    EventData::error(Error::Interrupted.to_string()),
+                ),
+                Err(error) => {
+                    trace.emit(EventType::OnChainError, EventData::error(error.to_string()))
+                }
+            }
+        }
+        let output = output?;
         if let Some(handoff) = handoff.lock().unwrap_or_else(PoisonError::into_inner).take() {
             self.cell().from_child = Some(handoff);
             return Err(Error::Handoff);
@@ -328,26 +468,70 @@ impl Context {
         }
     }
 
-    /// Calls a model, forwarding the reply as it arrives if someone listens.
+    /// Calls a model, forwarding the reply as it arrives if someone listens:
+    /// as [`EventKind::Message`] for [`StreamMode::Messages`], and as
+    /// `on_chat_model_start`, `on_chat_model_stream`, and `on_chat_model_end`
+    /// (or `on_chat_model_error`) for run events. Without listeners it calls
+    /// [`ChatModel::generate`] and adds nothing.
     pub async fn generate(
         &self,
         model: &dyn ChatModel,
         request: &ChatRequest,
     ) -> Result<AiMessage> {
-        if !self.scope.wants(StreamMode::Messages) {
+        let messages = self.scope.wants(StreamMode::Messages);
+        if !messages && self.trace.is_none() {
             return model.generate(request).await;
         }
-        let context = self.clone();
-        let stream = model.stream(request).await?.inspect(move |chunk| {
-            if let (Ok(chunk), Some(sink)) = (chunk, &context.scope.sink) {
-                let kind = EventKind::Message(chunk.clone());
-                sink.send(&context.scope.namespace, context.node(), kind);
-            }
+        let trace = self.trace.as_ref().map(|trace| {
+            let trace = trace.child(
+                model.model_name(),
+                [
+                    ("ls_provider", model.provider().into()),
+                    ("ls_model_name", model.model_name().into()),
+                ],
+            );
+            let tools: Vec<&str> = request.tools.iter().map(|tool| tool.name.as_str()).collect();
+            let input = serde_json::json!({ "messages": json(&request.messages), "tools": tools });
+            trace.emit(EventType::OnChatModelStart, EventData::input(input));
+            trace
         });
-        collect_stream(stream.boxed()).await
+        let context = self.clone();
+        let chunks = trace.clone();
+        let reply = async move {
+            let stream = model.stream(request).await?.inspect(move |chunk| {
+                let Ok(chunk) = chunk else { return };
+                if let (true, Some(sink)) = (messages, &context.scope.sink) {
+                    let kind = EventKind::Message(chunk.clone());
+                    sink.send(&context.scope.namespace, context.node(), kind);
+                }
+                if let Some(trace) = &chunks {
+                    trace.emit(EventType::OnChatModelStream, EventData::chunk(json(chunk)));
+                }
+            });
+            collect_stream(stream.boxed()).await
+        }
+        .await;
+        if let Some(trace) = &trace {
+            match &reply {
+                Ok(reply) => trace.emit(EventType::OnChatModelEnd, EventData::output(json(reply))),
+                Err(error) => {
+                    trace.emit(EventType::OnChatModelError, EventData::error(error.to_string()));
+                }
+            }
+        }
+        reply
     }
 
     pub(crate) fn cell(&self) -> MutexGuard<'_, TaskCell> {
         self.cell.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Text of an error that is safe to show to a model, as
+/// [`visible_error`](langchain_core::tools::visible_error) has it.
+fn visible_text(error: &Error) -> String {
+    match error {
+        Error::Tool(text) | Error::InvalidInput(text) => text.clone(),
+        _ => "the tool failed".to_owned(),
     }
 }

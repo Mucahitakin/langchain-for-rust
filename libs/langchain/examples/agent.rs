@@ -4,7 +4,7 @@
 
 mod common;
 
-use langchain::agents::Agent;
+use langchain::agents::create_agent;
 use langchain::tools::FnTool;
 use langchain::{Error, Result};
 use schemars::JsonSchema;
@@ -24,7 +24,7 @@ async fn main() -> Result<()> {
         let product = x.a.checked_mul(x.b).ok_or_else(|| Error::Tool("overflow".into()))?;
         Ok(product.to_string())
     })?;
-    let agent = Agent::builder(common::model_from_args()?)
+    let agent = create_agent(common::model_from_args()?)
         .system("Hesaplamalar için her zaman araçları kullan.")
         .tool(multiply)
         .build()?;

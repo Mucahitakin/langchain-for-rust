@@ -75,6 +75,16 @@ impl ToolRegistry {
         self.tools.get(name)
     }
 
+    /// The registered tools, by name.
+    pub fn tools(&self) -> impl Iterator<Item = &Arc<dyn Tool>> {
+        self.tools.values()
+    }
+
+    /// Bounds applied to each call.
+    pub fn limits(&self) -> ToolLimits {
+        self.limits
+    }
+
     /// Definitions in a stable order, which keeps provider prompt caches valid.
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         self.tools.values().map(|t| t.definition().clone()).collect()

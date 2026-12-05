@@ -4,10 +4,12 @@ use std::collections::{BTreeMap, HashSet};
 
 use langchain_core::{AiMessage, ContentBlock, Message, Result, ToolMessage, Usage};
 use langgraph::State;
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use super::Finish;
+use super::{Finish, typed_state};
 
 /// Work done so far.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -68,6 +70,22 @@ impl AgentState {
         self.data.get(super::structured::RESPONSE_KEY)?.get("name")?.as_str()
     }
 
+    /// Reads the typed extra state, whose fields are top-level entries of
+    /// [`data`](Self::data) (see
+    /// [`AgentBuilder::state_schema`](super::AgentBuilder::state_schema)).
+    ///
+    /// Fields that are missing or `null` take their value from
+    /// `S::default()`; other entries of the data are ignored. A field whose
+    /// value does not fit its type is an
+    /// [`Error::InvalidInput`](langchain_core::Error::InvalidInput) that names
+    /// it.
+    pub fn extra<S>(&self) -> Result<S>
+    where
+        S: DeserializeOwned + Serialize + JsonSchema + Default,
+    {
+        typed_state::read(&self.data)
+    }
+
     /// Providers reject a call without a result. Calls can be left open when a
     /// user writes something else instead of approving them.
     fn close_open_calls(&mut self) {
@@ -124,6 +142,11 @@ pub struct AgentUpdate {
     /// different fields. Anything else replaces the old value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub data: BTreeMap<String, Value>,
+    /// Replaces entries of the data whole, after `data` was merged; `null`
+    /// removes one. Typed state is written this way (see
+    /// [`set`](Self::set)).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub replace_data: BTreeMap<String, Value>,
     /// Added to the counters.
     #[serde(default)]
     pub work: Counters,
@@ -141,11 +164,30 @@ impl AgentUpdate {
         Self { messages, ..Self::default() }
     }
 
-    /// Changes one entry of the data.
+    /// Changes one entry of the data. An object is merged into the old one
+    /// (see [`data`](Self::data)); [`set`](Self::set) replaces it instead.
     #[must_use]
     pub fn with_data(mut self, key: impl Into<String>, value: Value) -> Self {
         self.data.insert(key.into(), value);
         self
+    }
+
+    /// Replaces one field of the typed state, a top-level entry of the data,
+    /// with `value`; `None` removes it, so that reading it gives the default.
+    pub fn set(mut self, key: impl Into<String>, value: impl Serialize) -> Result<Self> {
+        let key = key.into();
+        self.data.remove(&key);
+        self.replace_data.insert(key, typed_state::to_value(&value)?);
+        Ok(self)
+    }
+
+    /// Replaces every field of a typed state, such as the type given to
+    /// [`AgentBuilder::state_schema`](super::AgentBuilder::state_schema) or
+    /// one middleware declares. Other entries of the data stay.
+    pub fn set_state<S: Serialize>(self, state: &S) -> Result<Self> {
+        typed_state::fields(state)?
+            .into_iter()
+            .try_fold(self, |update, (key, value)| update.set(key, value))
     }
 
     /// Combines two updates into one with the same effect.
@@ -156,12 +198,20 @@ impl AgentUpdate {
         }
         self.messages.extend(next.messages);
         for (key, value) in next.data {
+            if let Some(replaced) = self.replace_data.get_mut(&key) {
+                merge_into(replaced, value);
+                continue;
+            }
             match (self.data.get_mut(&key), value) {
                 (Some(Value::Object(old)), Value::Object(new)) => old.extend(new),
                 (_, value) => {
                     self.data.insert(key, value);
                 }
             }
+        }
+        for (key, value) in next.replace_data {
+            self.data.remove(&key);
+            self.replace_data.insert(key, value);
         }
         self.work.add(&next.work);
         self.finish = next.finish.or(self.finish);
@@ -182,27 +232,43 @@ impl State for AgentState {
         }
         self.messages.extend(update.messages);
         for (key, value) in update.data {
-            let Value::Object(fields) = value else {
+            if !value.is_object() {
                 self.data.insert(key, value);
                 continue;
-            };
-            let entry = self.data.entry(key).or_insert_with(|| Value::Object(Default::default()));
-            if !entry.is_object() {
-                *entry = Value::Object(Default::default());
             }
-            if let Value::Object(old) = entry {
-                for (field, value) in fields {
-                    if value.is_null() {
-                        old.remove(&field);
-                    } else {
-                        old.insert(field, value);
-                    }
-                }
+            merge_into(self.data.entry(key).or_insert(Value::Null), value);
+        }
+        for (key, value) in update.replace_data {
+            if value.is_null() {
+                self.data.remove(&key);
+            } else {
+                self.data.insert(key, value);
             }
         }
         self.run.add(&update.work);
         self.thread.add(&update.work);
         self.finish = update.finish.or(self.finish);
         Ok(())
+    }
+}
+
+/// Merges `value` into `entry` the way [`AgentUpdate::data`] is applied: an
+/// object field by field, with `null` removing a field; anything else replaces.
+fn merge_into(entry: &mut Value, value: Value) {
+    let Value::Object(fields) = value else {
+        *entry = value;
+        return;
+    };
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    if let Value::Object(old) = entry {
+        for (field, value) in fields {
+            if value.is_null() {
+                old.remove(&field);
+            } else {
+                old.insert(field, value);
+            }
+        }
     }
 }

@@ -33,6 +33,16 @@ impl ToolRuntime {
     pub fn progress(&self, data: impl Serialize) -> Result<()> {
         self.context.tool_progress_for(&self.call_id, data)
     }
+
+    /// Reads the typed extra state; see [`AgentState::extra`]. To change it,
+    /// return an update made with [`AgentUpdate::set_state`] through
+    /// [`ToolOutput::with_update`].
+    pub fn extra<S>(&self) -> Result<S>
+    where
+        S: DeserializeOwned + Serialize + JsonSchema + Default,
+    {
+        self.state.extra()
+    }
 }
 
 /// Result of a tool.
