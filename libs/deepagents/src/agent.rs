@@ -18,7 +18,7 @@ use langgraph::{CheckpointSaver, Store};
 use crate::backends::{Backend, StateBackend};
 use crate::middleware::{
     Completion, CompletionCallback, FILE_TOOLS, FileTools, Filesystem, Memory, Offload,
-    PatchToolCalls, Skills, SubAgent, SubAgents, UnsupportedContent,
+    PatchToolCalls, RubricMiddleware, Skills, SubAgent, SubAgents, UnsupportedContent,
 };
 use crate::permissions::Permissions;
 use crate::profiles::{ExcludedTools, HarnessProfile, SystemSuffix, harness_profile_for};
@@ -59,6 +59,7 @@ pub fn create_deep_agent(model: Arc<dyn ChatModel>) -> DeepAgentBuilder {
         prebuilt: Vec::new(),
         profile: HarnessProfile::default(),
         offload_binary: false,
+        rubric: None,
     }
 }
 
@@ -87,6 +88,7 @@ pub struct DeepAgentBuilder {
     /// Put over the registered profiles.
     profile: HarnessProfile,
     offload_binary: bool,
+    rubric: Option<Arc<RubricMiddleware>>,
 }
 
 /// Tools that need approval, with the decisions a reviewer may make.
@@ -193,6 +195,16 @@ impl DeepAgentBuilder {
         Fut: Future<Output = ()> + Send + 'static,
     {
         self.middleware(CompletionCallback::new(callback))
+    }
+
+    /// Grades the main agent's answers against the rubric given with each
+    /// input and sends it back with feedback until they pass. See
+    /// [`RubricMiddleware`]. It comes after the middleware you add, so the
+    /// `after_agent` hooks of those, such as [`on_complete`](Self::on_complete),
+    /// only see the end of the last revision.
+    pub fn rubric(mut self, rubric: RubricMiddleware) -> Self {
+        self.rubric = Some(Arc::new(rubric));
+        self
     }
 
     /// Applies a profile over the registered ones, for this agent and its
@@ -322,6 +334,9 @@ impl DeepAgentBuilder {
             main.middleware.push(Arc::new(TodoList));
         }
         main.middleware.extend(self.middleware.iter().cloned());
+        if let Some(rubric) = &self.rubric {
+            main.middleware.push(Arc::clone(rubric) as Arc<dyn Middleware>);
+        }
         approve(self.assemble(main, &self.memory)?, &self.approve, |_| true).build()
     }
 

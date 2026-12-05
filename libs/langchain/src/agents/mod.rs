@@ -12,6 +12,7 @@ pub mod middleware;
 mod multi_agent;
 mod nodes;
 mod outcome;
+mod router;
 mod state;
 mod structured;
 mod tool;
@@ -26,6 +27,7 @@ pub use multi_agent::{
     OutputMode, Supervisor, Swarm, active_agent, agent_as_tool, create_handoff_tool,
 };
 pub use outcome::{AgentOutcome, Finish};
+pub use router::{Classification, RouteResult, Router, router_classifications, router_results};
 pub use state::{AgentState, AgentUpdate, Counters};
 pub use structured::{ResponseFormat, ResponseSchema, StructuredOutputError, ToolStrategy};
 pub use tool::{AgentTool, FnAgentTool, PlainTool, ToolOutput, ToolRuntime};

@@ -6,6 +6,8 @@
 //!   another agent of the same team.
 //! - [`Supervisor`]: a lead agent hands work to workers, which hand back
 //!   when done.
+//! - [`Router`](super::Router): a classifier picks agents for the input, they run
+//!   in parallel, and their answers are combined (module `router`).
 //! - [`Swarm`]: agents hand over to each other; the next user message goes to
 //!   the agent that was active last.
 //!
@@ -311,7 +313,7 @@ fn hand_back(worker: &str, finish: Option<Finish>, task_id: &str) -> [Message; 2
     [Message::Ai(reply), Message::Tool(result)]
 }
 
-fn unique(names: &[String]) -> Result<()> {
+pub(super) fn unique(names: &[String]) -> Result<()> {
     let mut seen = BTreeSet::new();
     match names.iter().find(|name| !seen.insert(name.as_str())) {
         Some(name) => Err(Error::Config(format!("two agents are named `{name}`"))),
@@ -319,7 +321,7 @@ fn unique(names: &[String]) -> Result<()> {
     }
 }
 
-fn team_agent(
+pub(super) fn team_agent(
     graph: StateGraph<AgentState>,
     checkpointer: Option<Arc<dyn CheckpointSaver>>,
 ) -> Result<Agent> {

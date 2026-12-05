@@ -181,6 +181,13 @@ impl Shell {
         self.change(|config| config.approval = false)
     }
 
+    /// The shell tool under another name, for wrappers such as
+    /// [`ClaudeBash`](super::ClaudeBash).
+    pub(super) fn tool_named(&self, name: &str, description: &str) -> Result<Arc<dyn AgentTool>> {
+        let definition = ToolDefinition::of::<ShellArgs>(name, description)?;
+        Ok(Arc::new(ShellTool { shell: self.clone(), definition }))
+    }
+
     fn slot(&self, thread: &str) -> Slot {
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(sessions.entry(thread.to_owned()).or_default())
@@ -190,12 +197,11 @@ impl Shell {
 #[async_trait]
 impl Middleware for Shell {
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
-        let definition = ToolDefinition::of::<ShellArgs>(
+        Ok(vec![self.tool_named(
             "shell",
             "Runs a command in a persistent shell session; the working directory and \
              variables carry over between calls. Set `restart` to start a fresh session.",
-        )?;
-        Ok(vec![Arc::new(ShellTool { shell: self.clone(), definition })])
+        )?])
     }
 
     async fn after_agent(&self, _: &AgentState, context: &Context) -> Result<Hook> {

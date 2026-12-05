@@ -22,7 +22,7 @@ pub mod profiles;
 
 pub use agent::{DeepAgentBuilder, create_deep_agent};
 pub use backends::Backend;
-pub use middleware::{AsyncSubAgents, SubAgent};
+pub use middleware::{AsyncSubAgents, RubricInput, RubricMiddleware, SubAgent};
 pub use path::VirtualPath;
 pub use permissions::{Access, Operation, Permission, Permissions};
 pub use profiles::{GeneralPurposeSubAgent, HarnessProfile, register_harness_profile};

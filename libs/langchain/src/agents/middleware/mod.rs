@@ -2,6 +2,8 @@
 
 mod anthropic_pause_turn;
 mod anthropic_prompt_caching;
+mod anthropic_tools;
+mod auto_mode;
 mod base;
 mod content_filter;
 mod context_editing;
@@ -30,6 +32,13 @@ mod tool_selection;
 
 pub use anthropic_pause_turn::AnthropicPauseTurn;
 pub use anthropic_prompt_caching::{AnthropicPromptCaching, CacheTtl, UnsupportedModel};
+pub use anthropic_tools::{
+    BASH_TOOL_NAME, BASH_TOOL_TYPE, ClaudeBash, ClaudeFile, FilesystemClaudeMemory,
+    FilesystemClaudeTextEditor, MEMORY_FILES_KEY, MEMORY_ROOT, MEMORY_SYSTEM_PROMPT,
+    MEMORY_TOOL_NAME, MEMORY_TOOL_TYPE, StateClaudeMemory, StateClaudeTextEditor, StateFileSearch,
+    TEXT_EDITOR_FILES_KEY, TEXT_EDITOR_TOOL_NAME, TEXT_EDITOR_TOOL_TYPE,
+};
+pub use auto_mode::{AUTO_MODE_INSTRUCTIONS, AutoMode, AutoModeFailure};
 pub use base::{Hook, Jump, Middleware, ModelRequest, NextModel, NextTool, ToolRequest};
 pub use content_filter::ContentFilter;
 pub use context_editing::ContextEditing;

@@ -216,8 +216,26 @@ Hazır middleware'lere ek olarak `FileSearch` (bir klasörde `glob_search` / `gr
 klasör dışına çıkamaz) ve `Shell` (kalıcı kabuk oturumu; her komut varsayılan olarak onay ister,
 ortam değişkenleri aktarılmaz).
 
-Çoklu agent: bir agent'ı araç yapmak, yönetici (supervisor) ve sürü (swarm). Takımlar da birer
-`Agent`'tır; onay soruları ve kaldığı yerden devam ekip içinde de çalışır.
+`AutoMode`, seçilen araçların her çağrısını çalışmadan önce ayrı bir hakem modele sorar; riskli
+bulunan çağrı çalışmaz, model nedenini araç sonucu olarak görür. Hakem hata verirse çalıştırma
+varsayılan olarak durur (`AutoModeFailure` ile engelle/izin ver seçilebilir).
+
+```rust
+let agent = create_agent(model.clone())
+    .middleware(AutoMode::new(hakem, ["delete_file", "send_email"])?.with_threshold(0.5))
+    .build()?;
+```
+
+Claude'un kendi araçları: `StateClaudeTextEditor` / `FilesystemClaudeTextEditor`
+(`text_editor_20250728`), `StateClaudeMemory` / `FilesystemClaudeMemory` (`memory_20250818`,
+`/memories` dışına çıkamaz), `ClaudeBash` (`bash_20250124`, `Shell` üzerine; onay ister) ve
+`StateFileSearch`. Anthropic modellerine yerel araç türü olarak, diğer sağlayıcılara normal
+JSON şemalı araç olarak gönderilir. Dosya sistemi sürümleri kök klasörün dışına (`..`, sembolik
+bağlantı, sürücü harfi) çıkamaz ve boyut sınırlıdır.
+
+Çoklu agent: bir agent'ı araç yapmak, yönetici (supervisor), sürü (swarm) ve yönlendirici
+(router). Takımlar da birer `Agent`'tır; onay soruları ve kaldığı yerden devam ekip içinde de
+çalışır.
 
 ```rust
 let ekip = Supervisor::new(model, [("weather", "Hava durumunu bilir.", hava_agent)])
@@ -225,6 +243,19 @@ let ekip = Supervisor::new(model, [("weather", "Hava durumunu bilir.", hava_agen
     .build()?;
 let sürü = Swarm::new([("alice", alice), ("bob", bob)]).build()?; // `transfer_to_bob` ile devreder
 let araç = agent_as_tool("research", "Bir konuyu araştırır.", araştırmacı)?;
+// Soruyu sınıflandırır, uygun agent'ları paralel çalıştırır ve cevapları birleştirir.
+let yönlendirici = Router::new(model)
+    .agent("github", "Kod ve issue'lar.", github_agent)
+    .agent("notion", "Şirket dokümanları.", notion_agent)
+    .build()?;
+```
+
+`deepagents` içinde `RubricMiddleware`: cevap bir ölçüt listesine (rubric) göre ayrı bir modelle
+puanlanır; geçmezse geri bildirimle tekrar denenir (varsayılan en fazla 3 kez).
+
+```rust
+let agent = create_deep_agent(model).rubric(RubricMiddleware::new(hakem)).build()?;
+let sonuç = agent.invoke_with_state(mesajlar, &RubricInput::new("- Kaynak verildi\n- Türkçe"), &config).await?;
 ```
 
 MCP sunucularının araçları (`mcp` özelliği):

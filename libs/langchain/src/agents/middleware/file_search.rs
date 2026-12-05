@@ -15,9 +15,9 @@ use super::Middleware;
 use crate::agents::{AgentTool, FnAgentTool, ToolRuntime};
 
 /// Longest regular expression or glob accepted.
-const MAX_PATTERN_CHARS: usize = 1_000;
+pub(super) const MAX_PATTERN_CHARS: usize = 1_000;
 /// Memory a compiled pattern may use.
-const REGEX_SIZE_LIMIT: usize = 1 << 20;
+pub(super) const REGEX_SIZE_LIMIT: usize = 1 << 20;
 /// Files looked at in one search at most, which bounds the work.
 const MAX_FILES_VISITED: usize = 100_000;
 /// Bytes looked at to tell binary files apart.
@@ -319,7 +319,7 @@ fn slashed(path: &Path) -> String {
     parts.join("/")
 }
 
-fn shortened(line: &str) -> String {
+pub(super) fn shortened(line: &str) -> String {
     let line = line.trim_end_matches('\r');
     match line.char_indices().nth(MAX_LINE_CHARS) {
         Some((end, _)) => format!("{}...", &line[..end]),
@@ -327,7 +327,7 @@ fn shortened(line: &str) -> String {
     }
 }
 
-fn capped(mut lines: Vec<String>, max: usize) -> String {
+pub(super) fn capped(mut lines: Vec<String>, max: usize) -> String {
     let more = lines.len().saturating_sub(max);
     lines.truncate(max);
     let mut text = lines.join("\n");
