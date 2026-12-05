@@ -1,0 +1,36 @@
+//! OpenRouter chat models.
+//!
+//! OpenRouter serves OpenAI's Chat Completions API at
+//! `https://openrouter.ai/api/v1` and routes each request to a model of
+//! another provider, named like `anthropic/claude-sonnet-4.5`. The wire
+//! format comes from `langchain-openai` with a [`Compatibility`] that
+//! describes the differences:
+//!
+//! - Reasoning text arrives in a `reasoning` field. It becomes the reasoning
+//!   block described in [`Compatibility`]. It is not sent back, and neither
+//!   are `reasoning_details`.
+//! - Whether a `json_schema` response format is enforced depends on the
+//!   routed model, so structured output is not native.
+//! - App attribution goes in the `HTTP-Referer` and `X-OpenRouter-Title`
+//!   (also sent as `X-Title`) headers; see [`ChatOpenRouter::with_app`].
+//! - Provider routing and model fallbacks are request body fields; see
+//!   [`ProviderPreferences`] and [`ChatOpenRouter::with_fallback_models`].
+//! - Errors may arrive inside the stream, or as `finish_reason: error`; both
+//!   end the stream with an error.
+
+mod chat_models;
+
+pub use chat_models::{ChatOpenRouter, ProviderPreferences};
+pub use langchain_openai::{HttpConfig, reasoning_text};
+
+use langchain_openai::Compatibility;
+
+const API_KEY_VARIABLE: &str = "OPENROUTER_API_KEY";
+const BASE_URL: &str = "https://openrouter.ai/api/v1";
+
+const COMPAT: Compatibility = Compatibility {
+    provider: "openrouter",
+    native_structured_output: false,
+    reasoning_field: Some("reasoning"),
+    ..Compatibility::openai()
+};

@@ -1,0 +1,22 @@
+[package]
+name = "langgraph-checkpoint-sqlite"
+description = "Durable checkpoints in a SQLite file."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+langchain-core.workspace = true
+langgraph-checkpoint.workspace = true
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,107 @@
+//! The loop over steps.
+
+use std::sync::{Arc, PoisonError};
+
+use futures::stream::{self, StreamExt};
+use langchain_core::{Error, Result};
+use langgraph_checkpoint::{Source, Task};
+
+use super::plan::Planner;
+use super::start::Start;
+use super::task::{Outcome, run_task};
+use crate::graph::{Inner, State};
+use crate::runtime::{EventKind, RunOutput, Scope, Status, StreamMode, to_json};
+
+/// Runs until nothing is scheduled or somebody has to step in.
+pub(crate) async fn run<S: State>(
+    graph: &Inner<S>,
+    mut current: Start<S>,
+    scope: Arc<Scope>,
+) -> Result<RunOutput<S>> {
+    let pauses = |names: &[String], current: &Start<S>| {
+        !scope.nested && current.tasks.iter().any(|task| names.contains(&task.node))
+    };
+    let mut steps = 0;
+    while !current.tasks.is_empty() {
+        if !current.continued && pauses(&graph.options.interrupt_before, &current) {
+            return Ok(output(current, Status::Paused));
+        }
+        current.continued = false;
+        // Writes in the background may have failed meanwhile.
+        scope.check_writes()?;
+        if steps == scope.step_limit {
+            return Err(Error::LimitExceeded(format!("the graph ran for {steps} steps")));
+        }
+        let remaining = scope.step_limit - steps;
+        steps += 1;
+
+        // Deferred nodes wait while anything else is scheduled.
+        let deferred = |task: &Task| graph.node(&task.node).is_ok_and(|node| node.options.defer);
+        let held: Vec<Task> = if current.tasks.iter().all(deferred) {
+            Vec::new()
+        } else {
+            current.tasks.iter().filter(|task| deferred(task)).cloned().collect()
+        };
+        let running: Vec<&Task> =
+            current.tasks.iter().filter(|task| !held.contains(task)).collect();
+
+        // Tasks already started are allowed to finish when another one fails,
+        // so that their work is kept.
+        let runs = running.iter().map(|task| run_task(graph, &current, task, &scope, remaining));
+        let outcomes: Vec<Result<Outcome<S>>> =
+            stream::iter(runs.collect::<Vec<_>>()).buffered(scope.max_concurrency).collect().await;
+        let mut commands = Vec::with_capacity(outcomes.len());
+        let mut open = Vec::new();
+        let mut handoff = None;
+        for outcome in outcomes {
+            match outcome? {
+                Outcome::Handoff(asked) => {
+                    handoff.get_or_insert(asked);
+                }
+                Outcome::Finished(command) => commands.push((command, true)),
+                Outcome::Recovered(command) => commands.push((command, false)),
+                Outcome::Interrupted(interrupts, _) => open.extend(interrupts),
+            }
+        }
+        if !open.is_empty() {
+            return Ok(output(current, Status::Interrupted(open)));
+        }
+        // Not saved as a step: if the parent node runs again, so does this one.
+        if let Some(handoff) = handoff {
+            *scope.handoff.lock().unwrap_or_else(PoisonError::into_inner) = Some(handoff);
+            return Ok(output(current, Status::Done));
+        }
+
+        let pause = !scope.nested
+            && running.iter().any(|task| graph.options.interrupt_after.contains(&task.node));
+        // No copy is made unless a node kept the state.
+        let state = Arc::make_mut(&mut current.state);
+        let mut routes = Vec::with_capacity(commands.len());
+        for (command, follow_edges) in commands {
+            if let Some(update) = command.update {
+                state.apply(update)?;
+            }
+            routes.push((command.goto, follow_edges));
+        }
+        let mut planner = Planner::new(graph, state);
+        for (task, (route, follow_edges)) in running.iter().zip(routes) {
+            planner.follow(route)?;
+            if follow_edges {
+                planner.leave(&task.node, &mut current.joins)?;
+            }
+        }
+        planner.keep(held);
+        current.tasks = planner.finish();
+        current.step += 1;
+        current.advance(&scope, Source::Loop).await?;
+        scope.emit(StreamMode::Values, "", || Ok(EventKind::State(to_json(&*current.state)?)))?;
+        if pause && !current.tasks.is_empty() {
+            return Ok(output(current, Status::Paused));
+        }
+    }
+    Ok(output(current, Status::Done))
+}
+
+fn output<S: State>(current: Start<S>, status: Status) -> RunOutput<S> {
+    RunOutput { state: Arc::unwrap_or_clone(current.state), status }
+}

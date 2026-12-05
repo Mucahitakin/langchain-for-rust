@@ -1,0 +1,24 @@
+[package]
+name = "langchain-cohere"
+description = "Cohere chat models, embeddings and reranking."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+futures.workspace = true
+langchain-core.workspace = true
+langchain-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+schemars.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,35 @@
+[package]
+name = "langchain-http"
+description = "Hardened HTTP client and stream decoding shared by the provider crates."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# AWS Signature Version 4 request signing (`aws_sigv4`).
+aws-sigv4 = ["dep:hmac", "dep:sha2", "dep:zeroize"]
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+# HMAC-SHA256 of the RustCrypto project, already in the dependency tree.
+hmac = { version = "0.13", optional = true }
+langchain-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+url.workspace = true
+sha2 = { version = "0.11", optional = true }
+zeroize = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,148 @@
+//! Shared code of the integrations that wrap `langchain-openai`.
+
+/// Declares `pub struct $name(ChatOpenAi)` with `with_body_field` and
+/// `with_header`. Constructors are written by each integration.
+macro_rules! openai_chat_model {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Clone)]
+        pub struct $name(langchain_openai::ChatOpenAi);
+
+        impl $name {
+            /// Sends a body field with every request, for server options this
+            /// crate does not model. Fields the request sets itself (`model`,
+            /// `messages`, `tools`, `max_tokens`, ...) are refused with
+            /// [`Error::Config`](langchain_core::Error::Config).
+            pub fn with_body_field(
+                self,
+                name: impl Into<String>,
+                value: serde_json::Value,
+            ) -> langchain_core::Result<Self> {
+                self.0.with_body_field(name, value).map(Self)
+            }
+
+            /// Sends a header with every request. `name` must be lowercase
+            /// ASCII letters, digits and `-`.
+            pub fn with_header(self, name: &'static str, value: &str) -> langchain_core::Result<Self> {
+                self.0.with_header(name, value).map(Self)
+            }
+        }
+    };
+}
+
+/// Implements `ChatModel` for a wrapper made by [`openai_chat_model`] by
+/// delegating to the inner model. `media = f` replaces the inner
+/// `supports_media` with `f(media_type)`.
+#[cfg(any(
+    feature = "baseten",
+    feature = "deepinfra",
+    feature = "fireworks",
+    feature = "huggingface",
+    feature = "ibm",
+    feature = "llamacpp",
+    feature = "moonshot",
+    feature = "novita",
+    feature = "together",
+    feature = "writer"
+))]
+macro_rules! delegate_chat_model {
+    ($name:ident) => {
+        $crate::compat::delegate_chat_model!(@impl $name, |inner: &langchain_openai::ChatOpenAi, media_type: &str| {
+            langchain_core::ChatModel::supports_media(inner, media_type)
+        });
+    };
+    ($name:ident, media = $media:path) => {
+        $crate::compat::delegate_chat_model!(@impl $name, |_inner: &langchain_openai::ChatOpenAi, media_type: &str| {
+            $media(media_type)
+        });
+    };
+    (@impl $name:ident, $media:expr) => {
+        #[async_trait::async_trait]
+        impl langchain_core::ChatModel for $name {
+            fn provider(&self) -> &str {
+                langchain_core::ChatModel::provider(&self.0)
+            }
+
+            fn model_name(&self) -> &str {
+                langchain_core::ChatModel::model_name(&self.0)
+            }
+
+            fn supports_native_structured_output(&self) -> bool {
+                langchain_core::ChatModel::supports_native_structured_output(&self.0)
+            }
+
+            fn supports_media(&self, media_type: &str) -> bool {
+                let media = $media;
+                media(&self.0, media_type)
+            }
+
+            async fn generate(
+                &self,
+                request: &langchain_core::ChatRequest,
+            ) -> langchain_core::Result<langchain_core::AiMessage> {
+                langchain_core::ChatModel::generate(&self.0, request).await
+            }
+
+            async fn stream(
+                &self,
+                request: &langchain_core::ChatRequest,
+            ) -> langchain_core::Result<langchain_core::ChunkStream> {
+                langchain_core::ChatModel::stream(&self.0, request).await
+            }
+        }
+    };
+}
+
+/// Declares `pub struct $name(OpenAiEmbeddings)` and implements `Embeddings`
+/// for it. Constructors are written by each integration.
+#[cfg(any(
+    feature = "deepinfra",
+    feature = "fireworks",
+    feature = "llamacpp",
+    feature = "together"
+))]
+macro_rules! openai_embeddings {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(Clone)]
+        pub struct $name(langchain_openai::OpenAiEmbeddings);
+
+        #[async_trait::async_trait]
+        impl langchain_core::Embeddings for $name {
+            async fn embed_documents(
+                &self,
+                texts: &[String],
+            ) -> langchain_core::Result<Vec<Vec<f32>>> {
+                langchain_core::Embeddings::embed_documents(&self.0, texts).await
+            }
+
+            async fn embed_query(&self, text: &str) -> langchain_core::Result<Vec<f32>> {
+                langchain_core::Embeddings::embed_query(&self.0, text).await
+            }
+        }
+    };
+}
+
+pub(crate) use openai_chat_model;
+
+#[cfg(any(
+    feature = "baseten",
+    feature = "deepinfra",
+    feature = "fireworks",
+    feature = "huggingface",
+    feature = "ibm",
+    feature = "llamacpp",
+    feature = "moonshot",
+    feature = "novita",
+    feature = "together",
+    feature = "writer"
+))]
+pub(crate) use delegate_chat_model;
+
+#[cfg(any(
+    feature = "deepinfra",
+    feature = "fireworks",
+    feature = "llamacpp",
+    feature = "together"
+))]
+pub(crate) use openai_embeddings;

@@ -1,0 +1,33 @@
+[package]
+name = "langchain-redis"
+description = "Redis vector store (RediSearch), chat message history, byte store and model cache."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+fastrand.workspace = true
+futures.workspace = true
+langchain-core.workspace = true
+# Async connections with automatic reconnects; TLS (`rediss://`) through
+# rustls with the operating system's roots, or Mozilla's when it has none.
+redis = { version = "1.8", default-features = false, features = [
+    "connection-manager",
+    "tokio-comp",
+    "tokio-rustls-comp",
+    "tls-rustls-webpki-roots",
+] }
+# Only to choose the same crypto provider as the rest of the workspace.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,344 @@
+# LangChain for Rust
+
+LangChain'in Rust ile, performans ve güvenlik odaklı olarak yeniden yazımı. Klasör düzeni
+Python deposunu izler.
+
+```text
+libs/
+├── core/             langchain-core: ortak arayüzler, ağ erişimi yok
+│   └── src/
+│       ├── messages/          mesajlar, streaming parçaları
+│       ├── prompts/           metin ve sohbet şablonları
+│       ├── language_models/   ChatModel arayüzü, yapılandırılmış çıktı
+│       ├── runnables/         pipe, join, batch, retry, timeout, fallback
+│       ├── output_parsers/    metin, JSON, liste
+│       ├── tools/             araç tanımı ve korumalı çalıştırma
+│       ├── embeddings/  documents/  vectorstores/  retrievers/
+│       ├── testing/           sahte model ve embedding
+│       └── utils/             gizli anahtar, retry, JSON Schema
+├── text-splitters/   langchain-text-splitters
+├── document-loaders/ langchain-document-loaders: metin, Markdown, CSV, JSON, HTML, PDF, dizin
+├── http/             langchain-http: sağlayıcıların ortak HTTP katmanı
+├── checkpoint/         langgraph-checkpoint: kayıt ve uzun süreli hafıza (anlamsal arama, TTL)
+├── checkpoint-sqlite/  langgraph-checkpoint-sqlite: kalıcı kayıt ve kalıcı Store
+├── checkpoint-postgres/ langgraph-checkpoint-postgres: Postgres kaydı ve Store (pgvector varsa onu kullanır)
+├── langgraph/          langgraph: durumlu graf motoru
+│   └── src/
+│       ├── graph/             StateGraph, kenarlar, doğrulama, Mermaid çizimi
+│       ├── pregel/            adımların çalıştırılması, devam etme, geçmişe dönme
+│       ├── runtime/           Context, Command, interrupt, streaming
+│       └── prebuilt/          hazır mesaj durumu
+├── langchain/          langchain: agent ve tek noktadan erişim
+│   └── src/agents/
+│       └── middleware/        özetleme, PII, araç ve model limiti, retry, yedek model, korumalar,
+│                              yapılacaklar, LLM ile araç seçimi, araç emülatörü
+├── mcp-adapters/       langchain-mcp-adapters: MCP sunucularının araçları (stdio, HTTP)
+├── deepagents/         deepagents: uzun ve açık uçlu işler için agent
+│   └── src/
+│       ├── backends/          dosyalar: konuşma içinde, diskte, Store'da, karışık
+│       ├── middleware/        dosya araçları, alt agent, arka plan alt agent, skill, hafıza, taşıma
+│       ├── js.rs              alt agent başlatan betikler için Boa sandbox'ı (isteğe bağlı)
+│       ├── permissions.rs     dosya izinleri
+│       └── execute.rs         komut çalıştırma (isteğe bağlı)
+├── community/        langchain-community: her entegrasyon ayrı özellik (Fireworks, Together,
+│                     Perplexity, DeepInfra, Moonshot, Novita, Baseten, llama.cpp, Hugging Face,
+│                     IBM watsonx, Writer, Replicate, Voyage, Jina; vektör depoları pgvector,
+│                     Chroma, Milvus, Elasticsearch, OpenSearch, Supabase, Upstash,
+│                     Azure AI Search, Astra DB, Cassandra (scylla sürücüsü), ClickHouse,
+│                     turbopuffer; sohbet geçmişleri dosya, Postgres, Upstash Redis, DynamoDB,
+│                     Firestore; Upstash Redis depo ve önbellek; arXiv, Tavily, Vespa retriever'ları)
+└── partners/         sağlayıcılar, her biri ayrı crate
+    ├── openai/       sohbet, embedding, Azure OpenAI, moderasyon
+    ├── anthropic/    sohbet
+    ├── ollama/       sohbet, embedding
+    ├── google-genai/ Gemini: sohbet, embedding
+    ├── google-vertexai/ Vertex AI: sohbet, embedding (servis hesabı, ADC, metadata sunucusu)
+    ├── mistralai/    Mistral: sohbet, embedding
+    ├── cohere/       sohbet, embedding, rerank
+    ├── groq/  xai/  deepseek/  openrouter/   OpenAI uyumlu sohbet
+    ├── pinecone/     Pinecone vektör veritabanı
+    ├── qdrant/       Qdrant vektör veritabanı (REST)
+    ├── redis/        Redis vektör deposu (RediSearch), sohbet geçmişi, ByteStore, model önbelleği
+    ├── weaviate/     Weaviate vektör veritabanı (REST + GraphQL)
+    └── mongodb/      MongoDB Atlas Vector Search (resmi sürücü, rustls)
+```
+
+## Hangisi ne zaman?
+
+| Kütüphane | Ne için |
+| --- | --- |
+| `langchain` | Araç kullanan bir agent'ı hızlıca kurmak |
+| `langgraph` | Adımları kendiniz belirlemek: dallanma, paralellik, onay, kaldığı yerden devam |
+| `deepagents` | Dosyalarla çalışan, işi alt agent'lara bölen, uzun süren agent'lar |
+
+`deepagents`, `langchain` agent'ını kurar; o da bir `langgraph` grafıdır.
+
+```rust
+// langchain
+let agent = Agent::builder(model).system("Kısa yanıt ver.").tool(search).build()?;
+let outcome = agent.run("Merhaba").await?;
+
+// langgraph
+let graph = StateGraph::<MyState>::new()
+    .add_node("draft", draft)
+    .add_node("review", review)
+    .add_edge(START, "draft")
+    .add_edge("draft", "review")
+    .compile_with(CompileOptions { checkpointer: Some(saver), ..Default::default() })?;
+
+// deepagents
+let agent = create_deep_agent(model)
+    .backend(Arc::new(FilesystemBackend::new("./proje")?))
+    .subagent(SubAgent::new("reviewer", "Kodu inceler.", "Hataları bul."))
+    .build()?;
+```
+
+Sağlayıcılar `langchain` özellikleriyle açılır: `openai`, `anthropic`, `ollama`,
+`google-genai`, `mistralai`, `pinecone`, `qdrant`, `redis`, `weaviate`, `mongodb`, `mcp`.
+
+Sohbet geçmişi: `core::chat_history` (`ChatMessageHistory`, `InMemoryChatMessageHistory`,
+`WithMessageHistory`); community özellikleri `file-history`, `postgres-history`,
+`upstash-redis`, `dynamodb` (AWS SigV4, `langchain-http`'in `aws-sigv4` özelliği), `firestore`;
+retriever özellikleri `arxiv`, `tavily`, `vespa`. Agent'lar için checkpointer tercih edilir.
+
+Düğüm seçenekleri ve graf çizimi:
+
+```rust
+let graph = StateGraph::<MyState>::new()
+    .add_node_with("fetch", NodeOptions::new().retry(RetryPolicy::default()).cache(CachePolicy::default()), fetch)
+    .add_node_with("sum", NodeOptions::new().defer(), sum) // diğer dallar bitince çalışır
+    .add_node("recover", recover)
+    .on_error("fetch", "recover") // denemeler bitince hata buraya gider
+    .compile()?;
+println!("{}", graph.draw_mermaid());
+```
+
+Dinamik alt agent'lar (`deepagents` crate'inde `dynamic-subagents` özelliği): model, alt
+agent'ları döngüyle ve paralel başlatan JavaScript yazar; betik Boa motorunda çalışır.
+
+```rust
+let agent = create_deep_agent(model)
+    .subagent(SubAgent::new("researcher", "Bir konuyu araştırır.", ""))
+    .dynamic_subagents() // `eval` aracını ekler
+    .build()?;
+// Modelin yazabileceği betik:
+// const konular = ["a", "b", "c"];
+// const sonuçlar = await Promise.all(konular.map((k) => task("researcher", k)));
+// return sonuçlar.join(", ");
+```
+
+Betikte dosya, ağ, `Date` ve `Math.random` yoktur; tek dış bağlantı `task`'tır. Betik boyutu,
+`task` sayısı (64), döngü, özyineleme ve süre (10 dk) sınırlıdır. Boa belleği sınırlayamaz ve
+`map` gibi yerleşik fonksiyonların içindeki kod dışarıdan durdurulamaz; süre dolunca araç hata
+döner, ama betiğin thread'i döngü ve özyineleme sınırları onu durdurana kadar çalışabilir.
+Güvenmediğiniz modellerle süreç düzeyinde bellek ve CPU sınırı kullanın.
+
+Bir agent'ın `finish` alanına bakmadan yanıtını kullanmayın; yarıda kalmış olabilir.
+
+Model seçme, geçmişi kısaltma ve doküman arama:
+
+```rust
+let model = init_chat_model("anthropic:claude-sonnet-5-5")?; // anahtar ortam değişkeninden
+let kısa = Trim::last(4_000).apply(&mesajlar); // sistem mesajı kalır, araç çağrısı bölünmez
+let ara = create_retriever_tool(
+    Arc::new(VectorStoreRetriever::new(store).with_k(4)),
+    "search_docs",
+    "Proje dokümanlarında arar.",
+)?;
+```
+
+Tek akışta her şey (Python'daki `astream_events` karşılığı): düğüm başlangıç/bitişleri,
+araç çağrıları, model token'ları, güncellemeler ve durum.
+
+```rust
+let mut akış = agent.stream(Agent::input(mesajlar), &RunConfig::default(), &StreamMode::ALL);
+while let Some(öğe) = akış.next().await {
+    if let StreamItem::Event(olay) = öğe? {
+        match olay.kind {
+            EventKind::Message(parça) => print!("{}", parça.text()),
+            EventKind::ToolStarted(çağrı) => println!("[araç] {}", çağrı.name),
+            EventKind::ToolEnded(sonuç) => println!("[bitti] {}", sonuç.name),
+            _ => {}
+        }
+    }
+}
+```
+
+Çoklu agent: bir agent'ı araç yapmak, yönetici (supervisor) ve sürü (swarm). Takımlar da birer
+`Agent`'tır; onay soruları ve kaldığı yerden devam ekip içinde de çalışır.
+
+```rust
+let ekip = Supervisor::new(model, [("weather", "Hava durumunu bilir.", hava_agent)])
+    .max_turns(20)
+    .build()?;
+let sürü = Swarm::new([("alice", alice), ("bob", bob)]).build()?; // `transfer_to_bob` ile devreder
+let araç = agent_as_tool("research", "Bir konuyu araştırır.", araştırmacı)?;
+```
+
+MCP sunucularının araçları (`mcp` özelliği):
+
+```rust
+let istemci = MultiServerMcpClient::new([
+    ("files", Connection::Stdio(StdioConnection::new("npx", ["-y", "@modelcontextprotocol/server-filesystem", "."]))),
+    ("docs", Connection::StreamableHttp(HttpConnection::new("https://ornek.com/mcp").bearer_token(token))),
+])?;
+let agent = Agent::builder(model).tools(istemci.tools().await?).build()?;
+```
+
+stdio sunucuları kabuk olmadan, temizlenmiş ortam değişkenleriyle başlar ve kapanınca alt
+süreçleriyle birlikte sonlandırılır. HTTP yalnızca https ile (yerel adres hariç) ve
+yönlendirmesiz çalışır. Araç sayısı, yanıt boyutu ve süreler sınırlıdır.
+
+Korumalar (guardrails): `ContentFilter` kelime ve regex kurallarıyla, `SafetyGuard` ayrı bir
+hakem modelle girdiyi ve çıktıyı denetler. Engellenen çıktının araç çağrıları çalışmaz;
+hakem hata verirse içerik varsayılan olarak engellenir. Token'lar akarken geldiği için, sonradan
+engellenen bir yanıtın parçaları istemciye ulaşmış olabilir.
+
+## Örnekler
+
+API anahtarları `OPENAI_API_KEY` ve `ANTHROPIC_API_KEY` ortam değişkenlerinden okunur.
+Ollama anahtar istemez.
+
+```sh
+# İnternet ve anahtar gerektirmez
+cargo run -p langchain --example rag_offline
+cargo run -p langgraph --example approval
+cargo run -p langgraph --example approval -- true
+
+# Model gerektirir
+cargo run -p langchain --example chat --all-features -- ollama <model>
+cargo run -p langchain --example agent --all-features -- openai <model>
+cargo run -p langchain --example agent --all-features -- anthropic
+cargo run -p deepagents --example assistant -- anthropic claude-opus-5-5 ./proje "Testleri incele"
+
+# Hız ölçümü
+cargo run --release -p langchain --example speed
+```
+
+## Güvenlik
+
+- `unsafe` kod tüm workspace'te yasaktır (bağımlılıklar hariç).
+- API anahtarları loglarda görünmez, hata metinlerinden silinir; `SecretString` belleği
+  bırakılırken temizlenir. HTTP kütüphanesinin tuttuğu kopya için bu geçerli değildir.
+- TLS zorunludur; düz HTTP yalnızca bu bilgisayara izinlidir. Yönlendirmeler izlenmez.
+- Her istekte zaman aşımı, her yanıtta boyut sınırı vardır. Yarıda kesilen yanıt hata verir.
+- Şablonlarda yalnızca `{isim}` vardır; eklenen değerler yeniden yorumlanmaz.
+- Araç argümanları tipe göre doğrulanır. Çökme, zaman aşımı ve iç hatalar modele sızmaz.
+- `with_approval()` ile işaretlenen araçlar onaylayan yoksa çalışmaz. Onay sayısı bekleyen
+  çağrı sayısıyla eşleşmezse hiçbiri çalışmaz.
+- Cevaplanmış bir onay ikinci kez kullanılamaz; yutulan bir `interrupt` yine de durdurur.
+- Dosya araçları verilen klasörün dışına çıkamaz; `..`, sürücü adları ve linkler reddedilir.
+- Komut çalıştırma kapalıdır. Açılırsa her komut onay ister. `UnsandboxedShell` sandbox
+  değildir: onaylanan komut, kullanıcının yapabildiği her şeyi yapabilir.
+- Agent'ın tur, token ve paralellik sınırları vardır. Yarım kalan yanıttaki araçlar çalışmaz.
+
+Sizin sağlamanız gerekenler:
+
+- `thread_id` bilen o konuşmayı okur. Kimliğin o kullanıcıya ait olduğunu siz kontrol edin.
+- Kayıtlar şifrelenmez; SQLite dosyasını konuşmaların kendisi gibi koruyun.
+- Aynı konuşmayı aynı anda iki süreçte çalıştırmayın; kilit yalnızca tek süreç içindedir.
+- Bir düğüm hata veya onaydan sonra baştan çalışabilir. `interrupt` öncesindeki yan etkiler
+  tekrara dayanıklı olmalıdır.
+- PII middleware'i yalnızca biçiminden tanınan verileri bulur ve ilk girdi kaydını silmez.
+
+Kütüphane prompt injection'ı önleyemez: dışarıdan gelen metin modeli yönlendirebilir.
+Yan etkisi olan araçlara onay koyun ve yetkilerini dar tutun.
+
+## Geliştirme
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+cargo audit
+```
+
+## Python sürümünden farklar
+
+- Durum ve güncellemeler Rust tipidir. Reducer yerine `State::apply` yazılır.
+- Koşullu kenarlar gidebilecekleri düğümleri baştan bildirir.
+- Agent'ın sistem mesajı konuşmayla birlikte kaydedilmez.
+- `grep` düz metin arar, `write_file` var olan dosyanın üzerine yazmaz.
+
+## İzleme
+
+Graf çalışmaları, düğümler, model ve araç çağrıları `tracing` span'ları üretir
+(`langgraph.run`, `langgraph.node`, `langchain.model`, `langchain.tool`). Mesaj içeriği
+yazılmaz; yalnızca adlar, kimlikler ve token sayıları. Görmek için uygulamanızda bir
+`tracing-subscriber` kurun.
+
+## Faz 1 ile eklenenler
+
+- **langgraph:** Functional API (`func::Entrypoint`, `func::Task`), kayıt modları
+  (`Durability::{Sync, Async, Exit}`), `StreamMode::Debug`, araç ilerleme olayları, `Change<T>`
+  (Overwrite karşılığı) ve `Untracked<T>`. Ayrı girdi/çıktı şemaları gerekmez: girdi zaten
+  `State::Update` tipidir, çıktı `RunOutput.state`'ten seçilir.
+- **langchain:** `ToolStrategy` / `ProviderStrategy` ile yapılandırılmış çıktı, HITL'de `respond`
+  kararı ve `InterruptMode::PerCall`, `ToolRuntime::progress`; middleware'ler: `ModelRefusal`,
+  `ToolError`, `DynamicSystemPrompt`, `ModelRouter`, `ProviderToolSearch`, `AnthropicPromptCaching`,
+  `AnthropicPauseTurn`, `OpenAiModeration`, `PiiRedaction`.
+- **core:** `filter_messages`, `count_tokens_approximately`, `InMemoryRateLimiter`,
+  `InMemoryCache` / `Cached`, `LocalFileStore`, `EncoderBackedStore`.
+- **deepagents:** `SandboxBackend`, `BaseSandbox`, `LocalShellBackend` (sandbox değildir),
+  harness profilleri, `PatchToolCalls`, `UnsupportedContent`, `on_complete`, async alt agent'larda
+  `update` / `cancel` / `list`, `/blobs` taşıma, ses ve video okuma, Anthropic için otomatik
+  prompt caching. `executor()` kaldırıldı: `execute` aracı için backend olarak bir sandbox verin.
+
+## Faz 2 ile eklenen sağlayıcılar
+
+`init_chat_model("sağlayıcı:model")` şu adları tanır: `openai`, `azure_openai`, `anthropic`,
+`ollama`, `google_genai`, `google_vertexai`, `mistralai`, `cohere`, `groq`, `xai`, `deepseek`,
+`openrouter`, `fireworks`, `together`, `perplexity`, `deepinfra`, `moonshot`, `novita`, `baseten`,
+`llamacpp`, `huggingface`, `ibm`, `writer`, `replicate`. Her biri kendi özelliğiyle derlenir
+(community olanlar `community` özelliğiyle). Rerank için `DocumentCompressor` / `Reranker` ve
+`ContextualCompressionRetriever` eklendi (Cohere, Voyage, Jina).
+
+Bu sağlayıcılar sahte sunucuyla (wiremock) test edildi, gerçek servislerle denenmedi.
+
+## Faz 3 ile eklenenler
+
+- **Arama:** MMR, `EnsembleRetriever`, BM25, `MultiQueryRetriever`, `ParentDocumentRetriever`,
+  yerel HNSW indeksi, indeksleme (`index`, `RecordManager`; bellek ve SQLite).
+- **Vektör veritabanları:** pgvector, Qdrant, Chroma, Redis, Milvus, Elasticsearch, OpenSearch,
+  Weaviate, MongoDB Atlas, Supabase, Upstash, Azure AI Search, Astra DB, Cassandra, ClickHouse,
+  Turbopuffer.
+- **Konuşma geçmişi:** `ChatMessageHistory`, `WithMessageHistory`; bellek, dosya, Postgres, Redis,
+  Upstash, DynamoDB (kendi SigV4 imzamızla), Firestore.
+- **Depolar ve önbellekler:** Redis ve Upstash anahtar-değer depoları ve model önbellekleri.
+- **Retriever'lar:** arXiv, Tavily, Vespa.
+
+Hepsi sahte sunucuyla ya da sunucu gerektirmeyen testlerle doğrulandı; gerçek servislerle
+denenmedi. Sunucu gerektiren testler `LANGCHAIN_TEST_*_URL` değişkenleri verilince çalışır.
+
+## Faz 4 ile eklenenler
+
+- **Ortak arayüz:** `langchain_core::BaseLoader` (async `load` / `lazy_load`);
+  `langchain_document_loaders::AsyncLoader` dosya yükleyicilerini bu arayüze uyarlar.
+- **Dosya biçimleri** (`langchain-document-loaders`): DOCX, PPTX, EPUB, SRT/WebVTT, Notion dışa
+  aktarımı, Obsidian kasası. Zip bombası, XML derinliği ve arşivden dışarı yol kaçışına karşı
+  sınırlar `Limits` içindedir.
+- **Web ve bulut** (`langchain-community`): `WebBaseLoader`, sitemap, site tarama
+  (`RecursiveUrlLoader`), GitHub, S3 (MinIO/R2 dahil), Google Cloud Storage, Azure Blob (SAS veya
+  bearer token). Sayfa çeken `WebFetcher` iç ağ ve bulut metadata adreslerini reddeder, kontrol
+  ettiği IP'ye bağlanır ve her yönlendirmeyi yeniden denetler.
+- **SaaS ve ses:** YouTube altyazısı (resmî olmayan uç nokta), Confluence, Jira Cloud, Notion API,
+  Airtable, Firecrawl, AssemblyAI, OpenAI Whisper.
+- **Araçlar** (`langchain_community::tools`): Tavily, DuckDuckGo, Brave, SerpAPI, Serper, SearxNG,
+  Wikipedia, Wolfram Alpha, hesap makinesi, Stack Exchange, Gmail, Google Calendar, Discord,
+  AWS Lambda, Step Functions. Yan etkisi olan araçlar (gönderme, oluşturma, çalıştırma) varsayılan
+  olarak onay ister ve hata alınca tekrar denenmez.
+
+Bunlar da yalnızca sahte sunucuyla test edildi.
+
+## Henüz yok
+
+- **langgraph:** Düğüm önbelleği yalnızca bellekte tutulur. Postgres crate'i gerçek bir
+  veritabanına karşı henüz test edilmedi (`LANGGRAPH_TEST_POSTGRES_URL` ile çalışır). Store filtreleri yalnızca eşitlik destekler; süresi dolanlar `sweep()` ile silinir.
+- **langchain:** LangSmith'e gönderim (izleme `tracing` ile yapılır).
+- **langchain-community:** JS paketinde olup burada olmayanlar var (Apify, Figma, GitBook, Google
+  Places/Scholar/Trends, SearchApi vb.); tarayıcı gerektiren yükleyiciler eklenmeyecek.
+- **deepagents:** hazır sandbox sağlayıcıları (Modal, Daytona, E2B vb.); `SandboxBackend` ve
+  `BaseSandbox` ile eklenebilir. Arka plan alt agent'ları aynı
+  süreçte çalışır ve kayıtları bellektedir; Agent Server üzerinden uzak çalıştırma yoktur. PDF'ten
+  yalnızca metin okunur (`pdf` özelliği), düzen kaybolur.
+- Sunucu, Studio ve LangSmith gibi platform ürünleri kapsam dışıdır.

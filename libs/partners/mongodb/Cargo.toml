@@ -1,0 +1,29 @@
+[package]
+name = "langchain-mongodb"
+description = "MongoDB Atlas Vector Search vector store."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+fastrand.workspace = true
+futures.workspace = true
+langchain-core.workspace = true
+# The official driver. TLS through rustls with the aws-lc-rs provider (as in
+# the rest of the workspace) and Mozilla's roots, never OpenSSL; the DNS
+# resolver is needed for the `mongodb+srv://` URIs Atlas hands out.
+mongodb = { version = "3.10", default-features = false, features = [
+    "compat-3-0-0",
+    "dns-resolver",
+    "rustls-tls-aws-lc",
+] }
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

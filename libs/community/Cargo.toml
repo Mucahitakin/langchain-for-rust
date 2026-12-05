@@ -1,0 +1,363 @@
+[package]
+name = "langchain-community"
+description = "Community integrations: chat models, embeddings, vector stores, retrievers, chat message histories, stores and caches of many providers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+all = [
+    "airtable",
+    "arxiv",
+    "assemblyai",
+    "astradb",
+    "aws-lambda",
+    "aws-sfn",
+    "azure-aisearch",
+    "azure-blob",
+    "baseten",
+    "bm25",
+    "brave-search",
+    "calculator",
+    "cassandra",
+    "chroma",
+    "clickhouse",
+    "confluence",
+    "deepinfra",
+    "discord",
+    "duckduckgo",
+    "dynamodb",
+    "elasticsearch",
+    "file-history",
+    "firecrawl",
+    "firestore",
+    "fireworks",
+    "gcs",
+    "github",
+    "gmail",
+    "google-calendar",
+    "hnsw",
+    "huggingface",
+    "ibm",
+    "jina",
+    "jira",
+    "llamacpp",
+    "loader-docx",
+    "loader-epub",
+    "loader-pdf",
+    "loader-pptx",
+    "loader-srt",
+    "milvus",
+    "moonshot",
+    "notion-api",
+    "novita",
+    "openai-whisper",
+    "opensearch",
+    "perplexity",
+    "pgvector",
+    "postgres-history",
+    "recursive-url",
+    "replicate",
+    "searxng",
+    "serpapi",
+    "serper",
+    "s3",
+    "sitemap",
+    "sqlite-record-manager",
+    "stackexchange",
+    "supabase",
+    "tavily",
+    "together",
+    "turbopuffer",
+    "upstash",
+    "upstash-redis",
+    "vespa",
+    "voyageai",
+    "web",
+    "wikipedia",
+    "wolframalpha",
+    "writer",
+    "youtube",
+]
+# arXiv retriever over the arXiv Atom API.
+arxiv = ["rest", "dep:quick-xml"]
+# Astra DB vector store over the Data API (JSON API).
+astradb = ["vector-http"]
+# Azure AI Search vector store over its REST API (vector, hybrid, semantic).
+azure-aisearch = ["vector-http"]
+baseten = ["openai-compatible"]
+# Okapi BM25 keyword retriever, pure Rust.
+bm25 = ["dep:async-trait", "dep:langchain-core", "dep:serde_json"]
+# Apache Cassandra 5 / ScyllaDB vector store with SAI indexes, through the
+# pure-Rust `scylla` driver with TLS through rustls.
+cassandra = [
+    "dep:async-trait",
+    "dep:fastrand",
+    "dep:futures",
+    "dep:langchain-core",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:scylla",
+    "dep:serde_json",
+    "dep:webpki-roots",
+]
+# Chroma vector store over its HTTP API v2 (server or Chroma Cloud).
+chroma = ["vector-http"]
+# ClickHouse vector store over the HTTP interface, with query parameters.
+clickhouse = ["vector-http"]
+deepinfra = ["openai-compatible"]
+# DynamoDB chat message history over the DynamoDB JSON API, signed with
+# AWS Signature Version 4.
+dynamodb = ["rest", "langchain-http/aws-sigv4"]
+# Elasticsearch vector store over its REST API (kNN, optional RRF hybrid).
+elasticsearch = ["vector-http"]
+# Chat message history in JSON files, one per session.
+file-history = ["dep:async-trait", "dep:fastrand", "dep:langchain-core", "dep:serde_json", "dep:tokio"]
+# Firestore chat message history over the Firestore REST API, with Google
+# credentials from `langchain-google-vertexai`.
+firestore = ["rest", "dep:fastrand", "dep:langchain-google-vertexai"]
+fireworks = ["openai-compatible"]
+# HNSW vector store in process memory, persisted to a file.
+hnsw = ["dep:async-trait", "dep:fastrand", "dep:langchain-core", "dep:serde", "dep:serde_json"]
+huggingface = ["openai-compatible", "native"]
+ibm = ["openai-compatible", "native"]
+jina = ["native"]
+llamacpp = ["openai-compatible"]
+# Milvus / Zilliz Cloud vector store over the RESTful API v2.
+milvus = ["vector-http"]
+moonshot = ["openai-compatible"]
+novita = ["openai-compatible"]
+# OpenSearch vector store over its REST API and the k-NN plugin.
+opensearch = ["vector-http"]
+perplexity = ["openai-compatible", "dep:serde"]
+# PostgreSQL + pgvector vector store; tokio-postgres with TLS through rustls.
+pgvector = ["postgres", "dep:async-trait", "dep:fastrand", "dep:serde_json"]
+# Chat message history in a PostgreSQL table.
+postgres-history = ["postgres", "dep:async-trait", "dep:serde_json", "dep:tokio"]
+replicate = ["native", "dep:serde_json", "dep:tokio"]
+# Record manager of the indexing API in a SQLite file.
+sqlite-record-manager = [
+    "dep:async-trait",
+    "dep:langchain-core",
+    "dep:rusqlite",
+    "dep:serde_json",
+    "dep:tokio",
+]
+# Supabase vector store over PostgREST and a match function.
+supabase = ["vector-http"]
+# Tavily Search API retriever, and the Tavily search and extract tools.
+tavily = ["rest", "tools-http"]
+together = ["openai-compatible"]
+# turbopuffer vector store over its REST API v2.
+turbopuffer = ["vector-http"]
+# Upstash Vector store over its REST API.
+upstash = ["vector-http"]
+# Upstash Redis over its REST API: chat message history, byte store, cache.
+upstash-redis = ["rest", "dep:base64"]
+# Vespa retriever over the Vespa search API.
+vespa = ["rest"]
+voyageai = ["native"]
+writer = ["openai-compatible"]
+# Tool: AWS Lambda Invoke API, signed with AWS Signature Version 4.
+aws-lambda = ["tools-http", "langchain-http/aws-sigv4"]
+# Tools: AWS Step Functions (start and describe executions, task success),
+# signed with AWS Signature Version 4.
+aws-sfn = ["tools-http", "langchain-http/aws-sigv4"]
+# Tool: Brave Web Search API.
+brave-search = ["tools-http"]
+# Tool: arithmetic expression evaluator, no network.
+calculator = ["tools"]
+# Tools: Discord REST API v10 with a bot token.
+discord = ["tools-http"]
+# Tool: DuckDuckGo search through its HTML endpoint (no key).
+duckduckgo = ["tools-http", "dep:scraper"]
+# Tools: Gmail REST API (search, read, draft, send).
+gmail = ["tools-http", "dep:base64"]
+# Tools: Google Calendar REST API v3 (list and create events).
+google-calendar = ["tools-http"]
+# Tool: a SearxNG instance's JSON search API.
+searxng = ["tools-http"]
+# Tool: SerpApi (Google results).
+serpapi = ["tools-http"]
+# Tool: Serper (google.serper.dev).
+serper = ["tools-http"]
+# Tool: Stack Exchange API search (gzip replies are decoded).
+stackexchange = ["tools-http", "dep:flate2"]
+# Tool: Wikipedia through the MediaWiki API.
+wikipedia = ["tools-http"]
+# Tool: Wolfram|Alpha LLM API.
+wolframalpha = ["tools-http"]
+# Internal: what every tool needs (typed arguments with JSON schemas).
+tools = [
+    "dep:async-trait",
+    "dep:langchain-core",
+    "dep:schemars",
+    "dep:serde",
+    "dep:serde_json",
+]
+# Document loader: web pages through the SSRF-safe `WebFetcher`
+# (`WebBaseLoader`).
+web = [
+    "document-loaders",
+    "dep:reqwest",
+    "dep:url",
+    "tokio/net",
+    "tokio/time",
+]
+# Document loader: the pages of a sitemap or sitemap index (`SitemapLoader`).
+sitemap = ["web", "dep:quick-xml", "dep:flate2", "dep:regex"]
+# Document loader: a breadth-first crawl from a start URL (`RecursiveUrlLoader`).
+recursive-url = ["web", "dep:scraper"]
+# Document loader: files of a GitHub repository over the REST API
+# (`GithubRepoLoader`).
+github = ["document-loaders", "rest", "dep:globset"]
+# Document loaders: Amazon S3 (and S3-compatible) objects, signed with AWS
+# Signature Version 4.
+s3 = ["document-loaders", "rest", "langchain-http/aws-sigv4", "dep:quick-xml", "dep:url"]
+# Document loaders: Google Cloud Storage objects over the JSON API.
+gcs = ["document-loaders", "rest", "dep:langchain-google-vertexai"]
+# Document loaders: Azure Blob Storage blobs (SAS or bearer token).
+azure-blob = ["document-loaders", "rest", "dep:quick-xml"]
+# Document loader: the transcript of a YouTube video (`YoutubeLoader`),
+# through YouTube's unofficial innertube API.
+youtube = ["document-loaders", "rest", "dep:quick-xml", "dep:url"]
+# Document loader: the pages of a Confluence space over the REST API
+# (`ConfluencePagesLoader`).
+confluence = ["document-loaders", "rest", "dep:base64"]
+# Document loader: the issues of a Jira project over the REST API v3
+# (`JiraProjectLoader`).
+jira = ["document-loaders", "rest", "dep:base64"]
+# Document loader: Notion pages and databases over the Notion API
+# (`NotionApiLoader`).
+notion-api = ["document-loaders", "rest"]
+# Document loader: the records of an Airtable table (`AirtableLoader`).
+airtable = ["document-loaders", "rest"]
+# Document loader: pages scraped, crawled or mapped by Firecrawl
+# (`FireCrawlLoader`).
+firecrawl = ["document-loaders", "rest"]
+# Document loaders: AssemblyAI transcripts, paragraphs, sentences and
+# subtitles (`AudioTranscriptLoader` and others).
+assemblyai = ["document-loaders", "rest"]
+# Document loader: audio files transcribed by OpenAI's transcription API
+# (`OpenAIWhisperAudio`).
+openai-whisper = ["document-loaders", "rest"]
+# File formats of the blob loaders beyond text, Markdown, CSV, JSON and HTML,
+# forwarded to `langchain-document-loaders`.
+loader-pdf = ["langchain-document-loaders?/pdf"]
+loader-docx = ["langchain-document-loaders?/docx"]
+loader-pptx = ["langchain-document-loaders?/pptx"]
+loader-epub = ["langchain-document-loaders?/epub"]
+loader-srt = ["langchain-document-loaders?/srt"]
+# Internal: what every document loader needs (the file-format parsers of
+# `langchain-document-loaders`, run on Tokio's blocking pool).
+document-loaders = [
+    "dep:async-trait",
+    "dep:futures",
+    "dep:langchain-core",
+    "dep:langchain-document-loaders",
+    "dep:serde_json",
+    "dep:tokio",
+]
+# Internal: tools that call web APIs over `langchain-http`.
+tools-http = ["tools", "rest"]
+# Internal: shared code of the integrations that speak OpenAI's API.
+openai-compatible = [
+    "dep:async-trait",
+    "dep:langchain-core",
+    "dep:langchain-http",
+    "dep:langchain-openai",
+    "dep:serde_json",
+]
+# Internal: vector stores on `langchain-http`.
+vector-http = [
+    "dep:async-trait",
+    "dep:fastrand",
+    "dep:langchain-core",
+    "dep:langchain-http",
+    "dep:serde",
+    "dep:serde_json",
+]
+# Internal: the PostgreSQL connection stack (pools, TLS, redacted errors).
+postgres = [
+    "dep:deadpool-postgres",
+    "dep:langchain-core",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:tokio-postgres",
+    "dep:tokio-postgres-rustls",
+    "dep:url",
+    "dep:webpki-roots",
+]
+# Internal: integrations on `langchain-http` with JSON (or XML) APIs.
+rest = [
+    "dep:async-trait",
+    "dep:futures",
+    "dep:langchain-core",
+    "dep:langchain-http",
+    "dep:serde",
+    "dep:serde_json",
+]
+# Internal: shared code of the integrations with their own small clients.
+native = [
+    "dep:async-trait",
+    "dep:futures",
+    "dep:langchain-core",
+    "dep:langchain-http",
+    "dep:serde",
+]
+
+[dependencies]
+async-trait = { workspace = true, optional = true }
+# Values of the Upstash Redis byte store travel base64-encoded in JSON, and
+# the Atlassian loaders send Basic credentials.
+base64 = { version = "0.22", optional = true }
+deadpool-postgres = { version = "0.15", optional = true, default-features = false, features = ["rt_tokio_1"] }
+fastrand = { workspace = true, optional = true }
+# Stack Exchange compresses every reply with gzip.
+flate2 = { version = "1", optional = true }
+futures = { workspace = true, optional = true }
+# Ignore globs of the GitHub loader.
+globset = { version = "0.4.22", optional = true, default-features = false }
+langchain-core = { workspace = true, optional = true }
+langchain-document-loaders = { workspace = true, optional = true }
+langchain-http = { workspace = true, optional = true }
+langchain-google-vertexai = { workspace = true, optional = true }
+langchain-openai = { workspace = true, optional = true }
+# Atom feeds of the arXiv API, read with serde.
+quick-xml = { version = "0.42", optional = true, features = ["serialize", "overlapped-lists"] }
+# URL filters of the sitemap loader.
+regex = { version = "1.13", optional = true }
+# The web loaders' own client: it resolves and checks every host itself.
+reqwest = { workspace = true, optional = true }
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = { version = "0.8", optional = true }
+schemars = { workspace = true, optional = true }
+# Results page of DuckDuckGo's HTML endpoint.
+scraper = { version = "0.29", optional = true, default-features = false }
+scylla = { version = "1.9", optional = true, default-features = false, features = ["rustls-023"] }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "sync"], optional = true }
+tokio-postgres = { version = "0.7.19", optional = true, default-features = false, features = ["runtime", "with-serde_json-1"] }
+tokio-postgres-rustls = { version = "0.14", optional = true, features = ["aws-lc-rs"] }
+url = { workspace = true, optional = true }
+webpki-roots = { version = "1", optional = true }
+
+[dev-dependencies]
+fastrand.workspace = true
+futures.workspace = true
+langchain-core.workspace = true
+langchain-http = { workspace = true, features = ["aws-sigv4"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+wiremock.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true

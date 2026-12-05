@@ -1,0 +1,160 @@
+//! Streamed responses: each event is a fragment of a complete response.
+
+use langchain_core::messages::{AiMessageChunk, ContentDelta};
+use langchain_core::{Error, Result, StopReason};
+use langchain_http::{ChunkDecoder, SseEvent, stream_error};
+use serde_json::Value;
+
+use super::response::{
+    Meaning, PromptFeedback, WireResponse, provider_block, read_part, stop_reason,
+};
+
+/// Decodes the server-sent events of `streamGenerateContent?alt=sse` into
+/// chunks; run it with [`chunk_stream`](langchain_http::chunk_stream) over
+/// [`decode_sse`](langchain_http::decode_sse).
+pub struct Decoder {
+    /// Name of the provider, in errors and the provider block.
+    provider: &'static str,
+    /// Parts to send back, emitted as one provider block at the end.
+    raw: Vec<Value>,
+    calls: usize,
+    next_index: u32,
+    /// Block that text goes into until a call interrupts it.
+    text_index: Option<u32>,
+    held_bytes: usize,
+    max_bytes: usize,
+    finished: bool,
+}
+
+impl Decoder {
+    /// Creates a decoder that names `provider` in errors and in the block of
+    /// raw parts, and accepts at most `max_bytes` of events in all.
+    pub fn new(provider: &'static str, max_bytes: usize) -> Self {
+        Self {
+            provider,
+            raw: Vec::new(),
+            calls: 0,
+            next_index: 0,
+            text_index: None,
+            held_bytes: 0,
+            max_bytes,
+            finished: false,
+        }
+    }
+
+    fn next_index(&mut self) -> u32 {
+        let index = self.next_index;
+        self.next_index = self.next_index.saturating_add(1);
+        index
+    }
+
+    fn read(&mut self, part: Value, deltas: &mut Vec<ContentDelta>) {
+        match read_part(&part, self.calls) {
+            Meaning::Thought => return,
+            Meaning::Text(text) if text.is_empty() => {}
+            Meaning::Text(text) => {
+                let index = match self.text_index {
+                    Some(index) => index,
+                    None => {
+                        let index = self.next_index();
+                        self.text_index = Some(index);
+                        index
+                    }
+                };
+                deltas.push(ContentDelta::Text { index, text });
+            }
+            Meaning::Call(block) => {
+                self.calls += 1;
+                self.text_index = None;
+                deltas.push(ContentDelta::Block { index: self.next_index(), block });
+            }
+            Meaning::Other => {}
+        }
+        push_raw(&mut self.raw, part);
+    }
+}
+
+/// Text arrives in many small parts; one part per run is enough to send back.
+fn push_raw(raw: &mut Vec<Value>, part: Value) {
+    if is_plain_text(&part)
+        && let Some(last) = raw.last_mut().filter(|last| is_plain_text(last))
+        && last.get("thoughtSignature").is_none()
+        && let (Some(last), Some(part)) = (last.as_object_mut(), part.as_object())
+    {
+        if let (Some(Value::String(text)), Some(more)) =
+            (last.get_mut("text"), part.get("text").and_then(Value::as_str))
+        {
+            text.push_str(more);
+        }
+        if let Some(signature) = part.get("thoughtSignature") {
+            last.insert("thoughtSignature".into(), signature.clone());
+        }
+        return;
+    }
+    raw.push(part);
+}
+
+fn is_plain_text(part: &Value) -> bool {
+    part.as_object().is_some_and(|fields| {
+        fields.get("text").is_some_and(Value::is_string)
+            && fields.keys().all(|key| key == "text" || key == "thoughtSignature")
+    })
+}
+
+impl ChunkDecoder for Decoder {
+    type Event = SseEvent;
+
+    fn decode(&mut self, event: SseEvent) -> Result<Option<AiMessageChunk>> {
+        self.held_bytes = self.held_bytes.saturating_add(event.data.len());
+        if self.held_bytes > self.max_bytes {
+            return Err(Error::LimitExceeded("streamed reply is too large".into()));
+        }
+        let wire: WireResponse = serde_json::from_str(&event.data)
+            .map_err(|e| Error::Parse(format!("unexpected {} stream event: {e}", self.provider)))?;
+        if let Some(error) = wire.error {
+            let field = |name: &str| error.get(name).and_then(Value::as_str);
+            let retryable = matches!(
+                field("status"),
+                Some("UNAVAILABLE" | "RESOURCE_EXHAUSTED" | "INTERNAL" | "DEADLINE_EXCEEDED")
+            );
+            let message = field("message").map_or_else(|| error.to_string(), str::to_owned);
+            return Err(stream_error(self.provider, message, retryable));
+        }
+
+        let mut chunk = AiMessageChunk {
+            id: wire.response_id,
+            model: wire.model_version,
+            usage: wire.usage_metadata.map(Into::into),
+            ..Default::default()
+        };
+        if let Some(candidate) = wire.candidates.into_iter().next() {
+            for part in candidate.content.unwrap_or_default().parts {
+                self.read(part, &mut chunk.deltas);
+            }
+            if let Some(reason) = candidate.finish_reason {
+                self.finished = true;
+                chunk.stop_reason = Some(stop_reason(reason, self.calls > 0));
+                if !self.raw.is_empty() {
+                    let block = provider_block(self.provider, std::mem::take(&mut self.raw));
+                    chunk.deltas.push(ContentDelta::Block { index: self.next_index(), block });
+                }
+            }
+        } else if PromptFeedback::blocked(wire.prompt_feedback) {
+            self.finished = true;
+            chunk.stop_reason = Some(StopReason::Refusal);
+        }
+        let useful =
+            !chunk.deltas.is_empty() || chunk.stop_reason.is_some() || chunk.usage.is_some();
+        Ok(useful.then_some(chunk))
+    }
+
+    /// The API sends no end marker; the connection closes after the last fragment.
+    fn is_done(&self) -> bool {
+        false
+    }
+
+    /// A stream that closes before any finish reason was cut off.
+    fn may_end(&self) -> bool {
+        self.finished
+    }
+}

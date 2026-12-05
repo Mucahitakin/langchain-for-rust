@@ -1,0 +1,197 @@
+//! Tool selection, tool emulation and PII hashing with scripted models.
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use langchain::agents::middleware::*;
+use langchain::agents::*;
+use langchain::testing::FakeChatModel;
+use langchain::tools::FnTool;
+use langchain::*;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::json;
+
+#[derive(Deserialize, JsonSchema)]
+struct Text {
+    text: String,
+}
+
+fn tool(name: &str) -> FnTool {
+    let real = format!("{name} ran");
+    let description = format!("The {name} tool.");
+    FnTool::new(name, description, move |_: Text| {
+        let real = real.clone();
+        async move { Ok(real) }
+    })
+    .unwrap()
+}
+
+fn says(text: &str) -> Result<AiMessage> {
+    Ok(AiMessage::new(text))
+}
+
+fn calls(names: &[&str], text: &str) -> Result<AiMessage> {
+    let call = |(i, name): (usize, &&str)| {
+        ContentBlock::ToolCall(ToolCall {
+            id: i.to_string(),
+            name: (*name).into(),
+            args: json!({ "text": text }),
+        })
+    };
+    Ok(AiMessage { content: names.iter().enumerate().map(call).collect(), ..Default::default() })
+}
+
+fn fake(replies: Vec<Result<AiMessage>>) -> Arc<FakeChatModel> {
+    Arc::new(FakeChatModel::new(replies))
+}
+
+fn tool_names(request: &ChatRequest) -> Vec<&str> {
+    request.tools.iter().map(|t| t.name.as_str()).collect()
+}
+
+fn tool_texts(messages: &[Message]) -> Vec<String> {
+    messages.iter().filter(|m| matches!(m, Message::Tool(_))).map(Message::text).collect()
+}
+
+fn agent_with(model: Arc<FakeChatModel>, middleware: impl Middleware + 'static) -> Agent {
+    let mut builder = Agent::builder(model);
+    for name in ["alpha", "beta", "gamma", "delta"] {
+        builder = builder.tool(tool(name));
+    }
+    builder.middleware(middleware).build().unwrap()
+}
+
+#[tokio::test]
+async fn selector_narrows_tools_and_keeps_those_always_included() {
+    let selector_model = fake(vec![says(r#"{"tools": ["gamma", "unknown", "gamma", "beta"]}"#)]);
+    let main = fake(vec![says("done")]);
+    let selector = LlmToolSelector::new()
+        .with_model(selector_model.clone())
+        .with_max_tools(1)
+        .with_always_include(["delta"]);
+    let outcome = agent_with(main.clone(), selector).run("find gamma").await.unwrap();
+    assert_eq!(outcome.text(), "done");
+    // Unknown names are ignored, the limit applies, delta is always kept.
+    assert_eq!(tool_names(&main.requests()[0]), ["delta", "gamma"]);
+    let asked = &selector_model.requests()[0];
+    let schema = &asked.output_schema.as_ref().unwrap().schema;
+    let allowed = &schema["properties"]["tools"]["items"]["enum"];
+    assert_eq!(*allowed, json!(["alpha", "beta", "gamma"]));
+    assert!(asked.messages[1].text().contains("find gamma"));
+}
+
+#[tokio::test]
+async fn selector_honours_an_empty_selection() {
+    let selector_model = fake(vec![says(r#"{"tools": []}"#)]);
+    let main = fake(vec![says("done")]);
+    let selector = LlmToolSelector::new().with_model(selector_model).with_always_include(["alpha"]);
+    let _ = agent_with(main.clone(), selector).run("hi").await.unwrap();
+    assert_eq!(tool_names(&main.requests()[0]), ["alpha"]);
+}
+
+#[tokio::test]
+async fn selector_falls_back_to_all_tools_or_fails_if_asked() {
+    let all = ["alpha", "beta", "delta", "gamma"];
+    let failures = [Err(Error::Config("down".into())), says("no json"), says(r#"{"tools":["x"]}"#)];
+    for failure in failures {
+        let main = fake(vec![says("done")]);
+        let selector = LlmToolSelector::new().with_model(fake(vec![failure]));
+        let outcome = agent_with(main.clone(), selector).run("hi").await.unwrap();
+        assert_eq!(outcome.text(), "done");
+        assert_eq!(tool_names(&main.requests()[0]), all);
+    }
+    let strict =
+        LlmToolSelector::new().with_model(fake(vec![says("no json")])).with_fail_open(false);
+    let main = fake(vec![says("done")]);
+    assert!(agent_with(main.clone(), strict).run("hi").await.is_err());
+    assert!(main.requests().is_empty());
+}
+
+#[tokio::test]
+async fn emulator_replaces_only_the_chosen_tools() {
+    let emulator_model = fake(vec![says("  sunny, 21 C \n")]);
+    let main = fake(vec![calls(&["alpha", "beta", "missing"], "Ankara"), says("done")]);
+    let emulator = ToolEmulator::new(emulator_model.clone()).with_tools(["alpha", "missing"]);
+    let outcome = agent_with(main, emulator).run("weather?").await.unwrap();
+    let results = tool_texts(outcome.messages());
+    assert_eq!(results[..2], ["sunny, 21 C", "beta ran"]);
+    // Unknown tools are not invented.
+    assert_ne!(results[2], "sunny, 21 C");
+    let asked = emulator_model.requests();
+    assert_eq!(asked.len(), 1);
+    let prompt = asked[0].messages[1].text();
+    assert!(
+        prompt.contains("alpha") && prompt.contains("The alpha tool.") && prompt.contains("Ankara")
+    );
+}
+
+#[tokio::test]
+async fn emulator_without_a_list_emulates_every_tool() {
+    let main = fake(vec![calls(&["alpha", "beta"], "x"), says("done")]);
+    let emulator = ToolEmulator::new(fake(vec![says("one"), says("two")]));
+    let outcome = agent_with(main, emulator).run("go").await.unwrap();
+    let mut results = tool_texts(outcome.messages());
+    results.sort();
+    assert_eq!(results, ["one", "two"]);
+}
+
+fn token_of(text: &str) -> &str {
+    let start = text.find("<email_hash:").unwrap();
+    let end = start + text[start..].find('>').unwrap();
+    &text[start..=end]
+}
+
+#[tokio::test]
+async fn hash_tokens_are_stable_within_an_agent_and_differ_across_agents() {
+    let run = |main: Arc<FakeChatModel>| async move {
+        let pii = Pii::new(PiiKind::Email, PiiStrategy::Hash).unwrap();
+        agent_with(main, pii).run("mail a@b.com or a@b.com, not c@d.com").await.unwrap()
+    };
+    let main = fake(vec![calls(&["alpha"], "x"), says("done")]);
+    let first = run(main).await;
+    let text = first.messages()[0].text();
+    assert!(!text.contains("a@b.com"));
+    let token = token_of(&text);
+    assert_eq!(token.len(), "<email_hash:12345678>".len());
+    assert_eq!(text.matches(token).count(), 2);
+    assert_eq!(text.matches("<email_hash:").count(), 3);
+
+    let second = run(fake(vec![says("done")])).await;
+    assert_ne!(token_of(&second.messages()[0].text()), token);
+
+    // Clones share the key, so they agree.
+    let pii = Pii::new(PiiKind::Email, PiiStrategy::Hash).unwrap();
+    let copy = pii.clone();
+    assert_eq!(pii.clean("x@y.org").unwrap(), copy.clean("x@y.org").unwrap());
+}
+
+#[tokio::test]
+async fn custom_detectors_redact_tool_results_and_replies() {
+    let phone = r"\b\d{3}-\d{4}\b";
+    let main = fake(vec![calls(&["alpha"], "555-9876"), says("call 555-1234")]);
+    let pii = Pii::custom("phone", phone, PiiStrategy::Redact).unwrap().apply_to_output(true);
+    let mut builder = Agent::builder(main.clone());
+    let leaky =
+        FnTool::new("alpha", "", |args: Text| async move { Ok(format!("dial {}", args.text)) });
+    builder = builder.tool(leaky.unwrap());
+    let agent = builder.middleware(pii).build().unwrap();
+    let outcome = agent.run("my number is 555-0000").await.unwrap();
+    assert_eq!(outcome.messages()[0].text(), "my number is [phone removed]");
+    assert_eq!(tool_texts(&main.requests()[1].messages), ["dial [phone removed]"]);
+    assert_eq!(outcome.text(), "call [phone removed]");
+
+    // Each place can be switched off.
+    let main = fake(vec![calls(&["alpha"], "x"), says("done")]);
+    let pii = Pii::custom("secret", "ran", PiiStrategy::Mask)
+        .unwrap()
+        .apply_to_tool_results(false)
+        .apply_to_input(false);
+    let outcome = agent_with(main.clone(), pii).run("beta ran").await.unwrap();
+    assert_eq!(outcome.messages()[0].text(), "beta ran");
+    assert_eq!(tool_texts(outcome.messages()), ["alpha ran"]);
+
+    assert!(Pii::custom("bad name", "x", PiiStrategy::Redact).is_err());
+    assert!(Pii::custom("big", r"(?:\w{100}){100}", PiiStrategy::Redact).is_err());
+}

@@ -1,0 +1,289 @@
+//! Azure OpenAI: the same Chat Completions and embeddings APIs, served from a
+//! resource endpoint such as `https://my-resource.openai.azure.com`.
+//!
+//! Two URL styles exist, chosen with [`AzureApi`]:
+//!
+//! - [`AzureApi::V1`]: `{endpoint}/openai/v1/chat/completions`, with the
+//!   deployment name in the body's `model` field and no `api-version`.
+//! - [`AzureApi::Versioned`]: the older
+//!   `{endpoint}/openai/deployments/{deployment}/chat/completions?api-version=…`.
+//!
+//! Keys go in the `api-key` header. A Microsoft Entra ID access token
+//! (scope `https://cognitiveservices.azure.com/.default`) goes in
+//! `Authorization: Bearer`; this crate does not fetch or refresh tokens, so
+//! build a new model when the token expires.
+
+use async_trait::async_trait;
+use langchain_core::{
+    AiMessage, ChatModel, ChatRequest, ChunkStream, Embeddings, Error, Result, SecretString,
+};
+use langchain_http::{HttpClient, HttpConfig};
+use serde_json::Value;
+
+use crate::{ChatOpenAi, Compatibility, OpenAiEmbeddings, chat_models, embeddings};
+
+/// Provider name of the Azure models.
+pub const AZURE_PROVIDER: &str = "azure_openai";
+
+const API_KEY_VARIABLE: &str = "AZURE_OPENAI_API_KEY";
+const ENDPOINT_VARIABLE: &str = "AZURE_OPENAI_ENDPOINT";
+const INSTANCE_VARIABLE: &str = "AZURE_OPENAI_API_INSTANCE_NAME";
+const API_VERSION_VARIABLE: &str = "AZURE_OPENAI_API_VERSION";
+
+const COMPAT: Compatibility = Compatibility { provider: AZURE_PROVIDER, ..Compatibility::openai() };
+
+/// How requests authenticate.
+#[derive(Debug, Clone)]
+pub enum AzureCredential {
+    /// A resource key, sent as the `api-key` header.
+    ApiKey(SecretString),
+    /// A Microsoft Entra ID access token, sent as `Authorization: Bearer`.
+    BearerToken(SecretString),
+}
+
+/// Which Azure URL style to use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AzureApi {
+    /// The v1 API at `{endpoint}/openai/v1`, without dated versions.
+    V1,
+    /// The deployment API at `{endpoint}/openai/deployments/{deployment}`
+    /// with this `api-version`, for example `2024-10-21`.
+    Versioned(String),
+}
+
+impl AzureApi {
+    /// `Versioned` from `AZURE_OPENAI_API_VERSION` when it is set, else `V1`.
+    pub fn from_env() -> Self {
+        match std::env::var(API_VERSION_VARIABLE) {
+            Ok(version) if !version.trim().is_empty() => Self::Versioned(version.trim().to_owned()),
+            _ => Self::V1,
+        }
+    }
+}
+
+/// Reads the endpoint from `AZURE_OPENAI_ENDPOINT`, or builds it from
+/// `AZURE_OPENAI_API_INSTANCE_NAME`.
+fn endpoint_from_env() -> Result<String> {
+    if let Ok(endpoint) = std::env::var(ENDPOINT_VARIABLE)
+        && !endpoint.trim().is_empty()
+    {
+        return Ok(endpoint.trim().to_owned());
+    }
+    match std::env::var(INSTANCE_VARIABLE) {
+        Ok(name) if is_name(name.trim(), false) => {
+            Ok(format!("https://{}.openai.azure.com", name.trim()))
+        }
+        Ok(name) if !name.trim().is_empty() => {
+            Err(Error::Config(format!("{INSTANCE_VARIABLE} is not a valid resource name")))
+        }
+        _ => Err(Error::Config(format!(
+            "environment variable {ENDPOINT_VARIABLE} (or {INSTANCE_VARIABLE}) is not set"
+        ))),
+    }
+}
+
+/// Letters, digits and `-`, plus `_` and `.` when `extended`.
+fn is_name(value: &str, extended: bool) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || b == b'-' || (extended && (b == b'_' || b == b'.'))
+        })
+}
+
+/// Builds the client and the request path for `resource_path`, such as
+/// `/chat/completions`. `config.base_url` is the resource endpoint.
+fn azure_client(
+    deployment: &str,
+    api: &AzureApi,
+    credential: &AzureCredential,
+    mut config: HttpConfig,
+    resource_path: &str,
+) -> Result<(HttpClient, String)> {
+    if !is_name(deployment, true) {
+        return Err(Error::Config(
+            "the deployment name may only hold letters, digits, `-`, `_` and `.`".into(),
+        ));
+    }
+    // Accept endpoints copied with the API suffix already on them.
+    let endpoint = config.base_url.trim().trim_end_matches('/');
+    let endpoint = endpoint
+        .strip_suffix("/openai/v1")
+        .or_else(|| endpoint.strip_suffix("/openai"))
+        .unwrap_or(endpoint)
+        .to_owned();
+    let path = match api {
+        AzureApi::V1 => {
+            config.base_url = format!("{endpoint}/openai/v1");
+            resource_path.to_owned()
+        }
+        AzureApi::Versioned(version) => {
+            if !is_name(version, true) {
+                return Err(Error::Config("the api-version has invalid characters".into()));
+            }
+            config.base_url = format!("{endpoint}/openai/deployments/{deployment}");
+            format!("{resource_path}?api-version={version}")
+        }
+    };
+    let http = HttpClient::new(AZURE_PROVIDER, config)?;
+    let http = match credential {
+        AzureCredential::ApiKey(key) => http.with_secret("api-key", "", key)?,
+        AzureCredential::BearerToken(token) => {
+            http.with_secret("authorization", "Bearer ", token)?
+        }
+    };
+    Ok((http, path))
+}
+
+/// An Azure OpenAI chat model, named by its deployment.
+#[derive(Clone)]
+pub struct AzureChatOpenAi(ChatOpenAi);
+
+impl AzureChatOpenAi {
+    /// Creates a model for `deployment` on the resource at `endpoint`, such
+    /// as `https://my-resource.openai.azure.com`.
+    pub fn new(
+        endpoint: &str,
+        deployment: impl Into<String>,
+        api: AzureApi,
+        credential: &AzureCredential,
+    ) -> Result<Self> {
+        Self::with_config(deployment, api, credential, HttpConfig::new(endpoint))
+    }
+
+    /// Creates a model from `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`
+    /// (or `AZURE_OPENAI_API_INSTANCE_NAME`) and `AZURE_OPENAI_API_VERSION`;
+    /// without a version, the v1 API is used.
+    pub fn from_env(deployment: impl Into<String>) -> Result<Self> {
+        let credential = AzureCredential::ApiKey(SecretString::from_env(API_KEY_VARIABLE)?);
+        Self::new(&endpoint_from_env()?, deployment, AzureApi::from_env(), &credential)
+    }
+
+    /// Creates a model with custom limits. `config.base_url` is the resource
+    /// endpoint; the API path is added to it.
+    pub fn with_config(
+        deployment: impl Into<String>,
+        api: AzureApi,
+        credential: &AzureCredential,
+        config: HttpConfig,
+    ) -> Result<Self> {
+        let deployment = deployment.into();
+        let (http, path) = azure_client(&deployment, &api, credential, config, chat_models::PATH)?;
+        Ok(Self(ChatOpenAi::from_parts(http, deployment, COMPAT, path)))
+    }
+
+    /// See [`ChatOpenAi::with_header`].
+    pub fn with_header(self, name: &'static str, value: &str) -> Result<Self> {
+        self.0.with_header(name, value).map(Self)
+    }
+
+    /// See [`ChatOpenAi::with_body_field`].
+    pub fn with_body_field(self, name: impl Into<String>, value: Value) -> Result<Self> {
+        self.0.with_body_field(name, value).map(Self)
+    }
+}
+
+#[async_trait]
+impl ChatModel for AzureChatOpenAi {
+    fn provider(&self) -> &str {
+        AZURE_PROVIDER
+    }
+
+    fn model_name(&self) -> &str {
+        self.0.model_name()
+    }
+
+    fn supports_native_structured_output(&self) -> bool {
+        self.0.supports_native_structured_output()
+    }
+
+    fn supports_media(&self, media_type: &str) -> bool {
+        self.0.supports_media(media_type)
+    }
+
+    async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
+        self.0.generate(request).await
+    }
+
+    async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
+        self.0.stream(request).await
+    }
+}
+
+/// Azure OpenAI embeddings, named by their deployment. Large inputs are sent
+/// in concurrent batches.
+#[derive(Clone)]
+pub struct AzureOpenAiEmbeddings(OpenAiEmbeddings);
+
+impl AzureOpenAiEmbeddings {
+    /// Creates embeddings for `deployment` on the resource at `endpoint`.
+    pub fn new(
+        endpoint: &str,
+        deployment: impl Into<String>,
+        api: AzureApi,
+        credential: &AzureCredential,
+    ) -> Result<Self> {
+        Self::with_config(deployment, api, credential, HttpConfig::new(endpoint))
+    }
+
+    /// Creates embeddings from the same variables as
+    /// [`AzureChatOpenAi::from_env`].
+    pub fn from_env(deployment: impl Into<String>) -> Result<Self> {
+        let credential = AzureCredential::ApiKey(SecretString::from_env(API_KEY_VARIABLE)?);
+        Self::new(&endpoint_from_env()?, deployment, AzureApi::from_env(), &credential)
+    }
+
+    /// Creates embeddings with custom limits. `config.base_url` is the
+    /// resource endpoint.
+    pub fn with_config(
+        deployment: impl Into<String>,
+        api: AzureApi,
+        credential: &AzureCredential,
+        config: HttpConfig,
+    ) -> Result<Self> {
+        let deployment = deployment.into();
+        let (http, path) = azure_client(&deployment, &api, credential, config, embeddings::PATH)?;
+        Ok(Self(OpenAiEmbeddings::from_parts(http, deployment, path)))
+    }
+
+    /// Asks for shorter vectors, if the model supports it.
+    #[must_use]
+    pub fn with_dimensions(self, dimensions: u32) -> Self {
+        Self(self.0.with_dimensions(dimensions))
+    }
+}
+
+#[async_trait]
+impl Embeddings for AzureOpenAiEmbeddings {
+    async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        self.0.embed_documents(texts).await
+    }
+
+    async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
+        self.0.embed_query(text).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn build(endpoint: &str, deployment: &str, api: AzureApi) -> Result<(HttpClient, String)> {
+        let key = AzureCredential::ApiKey("k".into());
+        azure_client(deployment, &api, &key, HttpConfig::new(endpoint), "/chat/completions")
+    }
+
+    #[test]
+    fn validates_names() {
+        assert!(build("https://r.openai.azure.com/", "gpt-4o.mini_1", AzureApi::V1).is_ok());
+        assert!(build("https://r.openai.azure.com/openai/v1/", "d", AzureApi::V1).is_ok());
+        for bad in ["", "a/b", "a?x=1", "a b", "../x"] {
+            assert!(build("https://r.openai.azure.com", bad, AzureApi::V1).is_err(), "{bad}");
+        }
+        let bad_version = AzureApi::Versioned("2024&x=1".into());
+        assert!(build("https://r.openai.azure.com", "d", bad_version).is_err());
+        let (_, path) = build("https://r", "d", AzureApi::Versioned("2024-10-21".into())).unwrap();
+        assert_eq!(path, "/chat/completions?api-version=2024-10-21");
+    }
+}

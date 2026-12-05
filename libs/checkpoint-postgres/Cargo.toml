@@ -1,0 +1,39 @@
+[package]
+name = "langgraph-checkpoint-postgres"
+description = "Durable checkpoints and long-term memory in PostgreSQL."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["tls"]
+# TLS through rustls. Without it only plaintext connections are possible and
+# `sslmode=require` is refused; the remaining dependencies are pure Rust.
+tls = [
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:tokio-postgres-rustls",
+    "dep:webpki-roots",
+]
+
+[dependencies]
+async-trait.workspace = true
+deadpool-postgres = { version = "0.15", default-features = false, features = ["rt_tokio_1"] }
+langchain-core.workspace = true
+langgraph-checkpoint.workspace = true
+rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = { version = "0.8", optional = true }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime", "with-serde_json-1"] }
+tokio-postgres-rustls = { version = "0.14", optional = true, features = ["aws-lc-rs"] }
+url.workspace = true
+webpki-roots = { version = "1", optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

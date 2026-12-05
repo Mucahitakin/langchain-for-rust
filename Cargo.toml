@@ -1,0 +1,87 @@
+[workspace]
+resolver = "3"
+members = [
+    "libs/core",
+    "libs/http",
+    "libs/text-splitters",
+    "libs/community",
+    "libs/document-loaders",
+    "libs/partners/*",
+    "libs/checkpoint",
+    "libs/checkpoint-sqlite",
+    "libs/checkpoint-postgres",
+    "libs/langgraph",
+    "libs/langchain",
+    "libs/deepagents",
+    "libs/mcp-adapters",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+langchain-core = { path = "libs/core" }
+langchain-text-splitters = { path = "libs/text-splitters" }
+langchain-document-loaders = { path = "libs/document-loaders" }
+langchain-http = { path = "libs/http" }
+langchain-openai = { path = "libs/partners/openai" }
+langchain-anthropic = { path = "libs/partners/anthropic" }
+langchain-cohere = { path = "libs/partners/cohere" }
+langchain-ollama = { path = "libs/partners/ollama" }
+langchain-google-genai = { path = "libs/partners/google-genai" }
+langchain-google-vertexai = { path = "libs/partners/google-vertexai" }
+langchain-mistralai = { path = "libs/partners/mistralai" }
+langchain-groq = { path = "libs/partners/groq" }
+langchain-xai = { path = "libs/partners/xai" }
+langchain-deepseek = { path = "libs/partners/deepseek" }
+langchain-openrouter = { path = "libs/partners/openrouter" }
+langchain-pinecone = { path = "libs/partners/pinecone" }
+langchain-qdrant = { path = "libs/partners/qdrant" }
+langchain-redis = { path = "libs/partners/redis" }
+langchain-weaviate = { path = "libs/partners/weaviate" }
+langchain-mongodb = { path = "libs/partners/mongodb" }
+langchain-community = { path = "libs/community" }
+langchain = { path = "libs/langchain", default-features = false }
+langgraph = { path = "libs/langgraph" }
+langgraph-checkpoint = { path = "libs/checkpoint" }
+langgraph-checkpoint-sqlite = { path = "libs/checkpoint-sqlite" }
+langchain-mcp-adapters = { path = "libs/mcp-adapters" }
+
+async-trait = "0.1"
+bytes = "1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+fastrand = "2"
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream", "system-proxy"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["time"] }
+url = "2"
+wiremock = "0.6"
+zeroize = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+dbg_macro = "warn"
+
+[profile.dev]
+# Keeps the build folder small on Windows, where full debug info is large.
+debug = "line-tables-only"
+incremental = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

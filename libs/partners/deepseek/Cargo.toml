@@ -1,0 +1,22 @@
+[package]
+name = "langchain-deepseek"
+description = "DeepSeek chat models."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+langchain-core.workspace = true
+langchain-openai.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true

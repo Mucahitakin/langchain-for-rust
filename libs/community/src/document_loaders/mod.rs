@@ -1,0 +1,109 @@
+//! Document loaders that do IO: web pages, sitemaps, crawls, GitHub
+//! repositories, cloud object stores, SaaS APIs (Confluence, Jira, Notion,
+//! Airtable, Firecrawl, YouTube) and audio transcription (AssemblyAI,
+//! OpenAI), laid out like `@langchain/community/document_loaders/web`. Each
+//! module is behind the feature named in the table of the crate
+//! documentation, and every loader implements `langchain_core::BaseLoader`,
+//! with a `lazy_load` that streams documents (and pages of listings) instead
+//! of holding them all.
+//!
+//! Files from Git hosts and object stores are parsed by their extension with
+//! the loaders of `langchain-document-loaders` (text, Markdown, CSV, JSON,
+//! HTML, and PDF, DOCX, PPTX, EPUB and subtitles with the `loader-*`
+//! features), on Tokio's blocking pool and under its `Limits`.
+//!
+//! Web pages are fetched by `WebFetcher`, which refuses to reach private
+//! networks (see its documentation). The cloud, SaaS and audio loaders talk
+//! only to their configured API endpoint through `langchain-http` (TLS, no
+//! redirects, deadlines, size limits, secrets removed from errors); their
+//! keys are `SecretString`s that their `Debug` output leaves out. Ids that go
+//! into URL paths are checked or percent-encoded, so they cannot reach other
+//! endpoints.
+//!
+//! Every loader bounds what it returns (`with_max_documents`, plus page,
+//! file or object counts) and how many requests run at once
+//! (`with_concurrency`). Loaders that wait for a job (Firecrawl crawls,
+//! AssemblyAI transcripts) poll with growing intervals, under a deadline and
+//! a number of checks. After the first error a lazy stream ends.
+
+#[cfg(feature = "document-loaders")]
+mod common;
+#[cfg(any(feature = "sitemap", feature = "s3", feature = "azure-blob"))]
+mod xml;
+
+#[cfg(feature = "airtable")]
+pub mod airtable;
+#[cfg(feature = "assemblyai")]
+pub mod assemblyai;
+#[cfg(any(feature = "confluence", feature = "jira"))]
+mod atlassian;
+#[cfg(feature = "azure-blob")]
+pub mod azure_blob;
+#[cfg(feature = "confluence")]
+pub mod confluence;
+#[cfg(feature = "web")]
+pub mod fetcher;
+#[cfg(feature = "firecrawl")]
+pub mod firecrawl;
+#[cfg(feature = "gcs")]
+pub mod gcs;
+#[cfg(feature = "github")]
+pub mod github;
+#[cfg(feature = "jira")]
+pub mod jira;
+#[cfg(feature = "notion-api")]
+pub mod notion_api;
+#[cfg(feature = "openai-whisper")]
+pub mod openai_whisper;
+#[cfg(feature = "recursive-url")]
+pub mod recursive_url;
+#[cfg(feature = "s3")]
+pub mod s3;
+#[cfg(feature = "sitemap")]
+pub mod sitemap;
+#[cfg(feature = "web")]
+pub mod web_base;
+#[cfg(feature = "youtube")]
+pub mod youtube;
+
+#[cfg(feature = "airtable")]
+pub use airtable::AirtableLoader;
+#[cfg(feature = "assemblyai")]
+pub use assemblyai::{
+    AudioSource, AudioSubtitleLoader, AudioTranscriptLoader, AudioTranscriptParagraphsLoader,
+    AudioTranscriptSentencesLoader, SubtitleFormat,
+};
+#[cfg(any(feature = "confluence", feature = "jira"))]
+pub use atlassian::AtlassianAuth;
+#[cfg(feature = "azure-blob")]
+pub use azure_blob::{
+    AzureBlobAuth, AzureBlobContainer, AzureBlobStorageContainerLoader, AzureBlobStorageFileLoader,
+};
+#[cfg(feature = "confluence")]
+pub use confluence::ConfluencePagesLoader;
+#[cfg(feature = "web")]
+pub use fetcher::{FetchedPage, WebFetcher, WebFetcherBuilder, is_public_ip};
+#[cfg(feature = "firecrawl")]
+pub use firecrawl::{FireCrawlLoader, FireCrawlMode};
+#[cfg(feature = "gcs")]
+pub use gcs::{GcsBucket, GcsDirectoryLoader, GcsLoader};
+#[cfg(feature = "github")]
+pub use github::GithubRepoLoader;
+#[cfg(feature = "jira")]
+pub use jira::JiraProjectLoader;
+#[cfg(feature = "document-loaders")]
+pub use langchain_document_loaders::Limits;
+#[cfg(feature = "notion-api")]
+pub use notion_api::{NotionApiLoader, NotionTarget};
+#[cfg(feature = "openai-whisper")]
+pub use openai_whisper::OpenAIWhisperAudio;
+#[cfg(feature = "recursive-url")]
+pub use recursive_url::RecursiveUrlLoader;
+#[cfg(feature = "s3")]
+pub use s3::{S3Addressing, S3Bucket, S3DirectoryLoader, S3Loader};
+#[cfg(feature = "sitemap")]
+pub use sitemap::SitemapLoader;
+#[cfg(feature = "web")]
+pub use web_base::WebBaseLoader;
+#[cfg(feature = "youtube")]
+pub use youtube::YoutubeLoader;

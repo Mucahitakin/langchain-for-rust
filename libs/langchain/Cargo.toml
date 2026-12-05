@@ -1,0 +1,87 @@
+[package]
+name = "langchain"
+description = "Agents, plus one import for the core and the provider crates."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["text-splitters"]
+anthropic = ["dep:langchain-anthropic"]
+cohere = ["dep:langchain-cohere"]
+community = ["dep:langchain-community", "langchain-community/all"]
+deepseek = ["dep:langchain-deepseek"]
+document-loaders = ["dep:langchain-document-loaders"]
+google-genai = ["dep:langchain-google-genai"]
+google-vertexai = ["dep:langchain-google-vertexai"]
+groq = ["dep:langchain-groq"]
+mcp = ["dep:langchain-mcp-adapters"]
+mistralai = ["dep:langchain-mistralai"]
+mongodb = ["dep:langchain-mongodb"]
+ollama = ["dep:langchain-ollama"]
+openai = ["dep:langchain-openai"]
+openrouter = ["dep:langchain-openrouter"]
+pinecone = ["dep:langchain-pinecone"]
+qdrant = ["dep:langchain-qdrant"]
+redis = ["dep:langchain-redis"]
+text-splitters = ["dep:langchain-text-splitters"]
+weaviate = ["dep:langchain-weaviate"]
+xai = ["dep:langchain-xai"]
+
+[dependencies]
+async-trait.workspace = true
+fastrand.workspace = true
+futures.workspace = true
+langchain-anthropic = { workspace = true, optional = true }
+langchain-cohere = { workspace = true, optional = true }
+langchain-community = { workspace = true, optional = true }
+langchain-core.workspace = true
+langchain-deepseek = { workspace = true, optional = true }
+langchain-document-loaders = { workspace = true, optional = true }
+langchain-google-genai = { workspace = true, optional = true }
+langchain-google-vertexai = { workspace = true, optional = true }
+langchain-groq = { workspace = true, optional = true }
+langchain-mcp-adapters = { workspace = true, optional = true }
+langchain-mistralai = { workspace = true, optional = true }
+langchain-mongodb = { workspace = true, optional = true }
+langchain-ollama = { workspace = true, optional = true }
+langchain-openai = { workspace = true, optional = true }
+langchain-openrouter = { workspace = true, optional = true }
+langchain-pinecone = { workspace = true, optional = true }
+langchain-qdrant = { workspace = true, optional = true }
+langchain-redis = { workspace = true, optional = true }
+langchain-text-splitters = { workspace = true, optional = true }
+langchain-weaviate = { workspace = true, optional = true }
+langchain-xai = { workspace = true, optional = true }
+langgraph.workspace = true
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+wiremock.workspace = true
+
+[[example]]
+name = "chat"
+required-features = ["anthropic", "ollama", "openai"]
+
+[[example]]
+name = "agent"
+required-features = ["anthropic", "ollama", "openai"]
+
+[[example]]
+name = "rag_offline"
+required-features = ["text-splitters"]
+
+[[example]]
+name = "speed"
+required-features = ["text-splitters"]
+
+[lints]
+workspace = true

@@ -1,0 +1,47 @@
+[package]
+name = "deepagents"
+description = "Agents for long, open-ended work: files, subagents, skills, and memory."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Scripts that start subagents, run by the Boa JavaScript engine.
+dynamic-subagents = ["dep:boa_engine", "dep:futures"]
+# Lets `read_file` read the text of PDF files.
+pdf = ["dep:langchain-document-loaders", "langchain-document-loaders/pdf"]
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.22"
+boa_engine = { version = "0.22", default-features = false, optional = true }
+cap-std = "4"
+fastrand.workspace = true
+futures = { workspace = true, optional = true }
+globset = { version = "0.4", default-features = false }
+langchain.workspace = true
+langchain-document-loaders = { workspace = true, optional = true }
+langgraph.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync"] }
+
+[dev-dependencies]
+futures.workspace = true
+langchain = { workspace = true, features = ["anthropic", "ollama", "openai"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[[test]]
+name = "dynamic"
+required-features = ["dynamic-subagents"]
+
+[[test]]
+name = "pdf"
+required-features = ["pdf"]
+
+[lints]
+workspace = true

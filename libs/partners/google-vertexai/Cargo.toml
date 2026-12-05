@@ -1,0 +1,29 @@
+[package]
+name = "langchain-google-vertexai"
+description = "Gemini chat models and embeddings on Google Cloud Vertex AI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+# RS256 signing of service account assertions. rustls already builds this
+# library, so it adds no new crypto code to the tree.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm", "alloc"] }
+base64 = "0.22"
+futures.workspace = true
+langchain-core.workspace = true
+langchain-google-genai.workspace = true
+langchain-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true

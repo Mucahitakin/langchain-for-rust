@@ -1,0 +1,26 @@
+[package]
+name = "langgraph"
+description = "Stateful graphs with checkpoints, interrupts, and streaming."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+fastrand.workspace = true
+futures.workspace = true
+langchain-core.workspace = true
+langgraph-checkpoint.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+langgraph-checkpoint-sqlite.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true
