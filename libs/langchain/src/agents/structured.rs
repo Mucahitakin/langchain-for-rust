@@ -246,12 +246,13 @@ impl ToolStrategy {
                         return Ok(Judgement::Accepted {
                             name: call.name.clone(),
                             value: call.args.clone(),
-                            message: ToolMessage {
+                            message: Box::new(ToolMessage {
                                 tool_call_id: call.id.clone(),
                                 name: call.name.clone(),
                                 content,
                                 is_error: false,
-                            },
+                                artifact: None,
+                            }),
                         });
                     }
                     Some(Err(error)) => {
@@ -283,6 +284,7 @@ impl ToolStrategy {
                 name: call.name.clone(),
                 content: content.clone(),
                 is_error: true,
+                artifact: None,
             })
             .collect();
         Ok(Judgement::Refused(messages))
@@ -292,7 +294,7 @@ impl ToolStrategy {
 /// Outcome of [`ToolStrategy::judge`].
 pub(crate) enum Judgement {
     /// The run ends with this answer.
-    Accepted { name: String, value: Value, message: ToolMessage },
+    Accepted { name: String, value: Value, message: Box<ToolMessage> },
     /// One error result per call.
     Refused(Vec<ToolMessage>),
 }

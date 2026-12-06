@@ -17,12 +17,16 @@ use crate::agents::{AgentState, AgentTool};
 /// for the `anthropic` provider, is sent as Anthropic's own tool. The
 /// arguments are the same (`command`, `restart`).
 ///
-/// Everything in the documentation of [`Shell`] applies, above all that it is
-/// **not a sandbox** and that every command needs approval unless the shell
-/// was made with [`Shell::without_approval`]. Configure the session (working
-/// directory, environment, time limit) on the [`Shell`] given to
-/// [`new`](Self::new). The shell is `cmd.exe` on Windows, where Claude's bash
-/// commands may not work.
+/// Everything in the documentation of [`Shell`] applies, above all that the
+/// host policy is **not a sandbox** and that every command needs approval
+/// unless the shell was made with [`Shell::without_approval`]. Configure the
+/// session (workspace, startup and shutdown commands, execution policy such as
+/// [`DockerExecutionPolicy`](crate::agents::middleware::DockerExecutionPolicy),
+/// redaction rules, environment) on the [`Shell`] given to [`new`](Self::new);
+/// its tool name is ignored. Python always runs `/bin/bash`; here the shell is
+/// the [`Shell`]'s, so `cmd.exe` on Windows (where Claude's bash commands may
+/// not work) and `/bin/sh` in Docker unless
+/// [`Shell::shell_command`] says otherwise.
 #[derive(Clone, Default)]
 pub struct ClaudeBash {
     shell: Shell,
@@ -44,12 +48,11 @@ impl std::fmt::Debug for ClaudeBash {
 #[async_trait]
 impl Middleware for ClaudeBash {
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
-        let tool = self.shell.tool_named(
-            BASH_TOOL_NAME,
-            "Runs a command in a persistent bash session; the working directory and variables \
-             carry over between calls. Set `restart` to start a fresh session.",
-        )?;
-        Ok(vec![tool])
+        Ok(vec![self.shell.tool_named(BASH_TOOL_NAME)?])
+    }
+
+    async fn before_agent(&self, state: &AgentState, context: &Context) -> Result<Hook> {
+        self.shell.before_agent(state, context).await
     }
 
     async fn after_agent(&self, state: &AgentState, context: &Context) -> Result<Hook> {
@@ -67,5 +70,25 @@ impl Middleware for ClaudeBash {
             json!({"type": BASH_TOOL_TYPE, "name": BASH_TOOL_NAME}),
         );
         next.run(request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::agents::middleware::DockerExecutionPolicy;
+
+    #[test]
+    fn bash_takes_a_docker_shell() {
+        let policy = DockerExecutionPolicy::new().image("alpine:3.20").cpus("1");
+        let bash = ClaudeBash::new(Shell::new().tool_name("ignored").execution_policy(policy));
+        let tools = bash.tools().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].definition().name, BASH_TOOL_NAME);
+        let bad =
+            ClaudeBash::new(Shell::new().execution_policy(DockerExecutionPolicy::new().image("")));
+        assert!(bad.tools().is_err());
     }
 }

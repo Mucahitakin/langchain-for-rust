@@ -47,6 +47,7 @@ pub fn patch_tool_calls(messages: &[Message]) -> Option<Vec<Message>> {
                         "Tool call {name} with id {id} was cancelled: it was not run."
                     ),
                     is_error: true,
+                    artifact: None,
                 }));
             }
         }

@@ -259,7 +259,7 @@ fn tool_choice(choice: &ToolChoice) -> Option<Value> {
 /// Leading system messages go into the dedicated field; later ones stay in place.
 fn split_system(messages: &[Message]) -> (Option<Cow<'_, str>>, &[Message]) {
     let mut texts = Vec::new();
-    while let Some(Message::System { content }) = messages.get(texts.len()) {
+    while let Some(Message::System { content, .. }) = messages.get(texts.len()) {
         texts.push(content.as_str());
     }
     let system = match texts.as_slice() {
@@ -276,8 +276,8 @@ fn wire_messages(messages: &[Message]) -> Vec<WireMessage<'_>> {
     for message in messages {
         let is_tool = matches!(message, Message::Tool(_));
         let (role, content) = match message {
-            Message::System { content } => ("system", vec![text_block(content)]),
-            Message::Human { content } => ("user", blocks(content)),
+            Message::System { content, .. } => ("system", vec![text_block(content)]),
+            Message::Human { content, .. } => ("user", blocks(content)),
             Message::Ai(reply) => ("assistant", blocks(&reply.content)),
             Message::Tool(result) => (
                 "user",

@@ -19,7 +19,7 @@ impl TestDb {
     /// `None`, after printing a note, when no database is configured.
     pub async fn new() -> Option<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let Ok(url) = std::env::var(URL_VAR) else {
+        let Some(url) = std::env::var(URL_VAR).ok().filter(|url| !url.trim().is_empty()) else {
             eprintln!("skipped: set {URL_VAR} to run the PostgreSQL tests");
             return None;
         };
@@ -32,6 +32,11 @@ impl TestDb {
             langgraph_checkpoint::now_ms()
         );
         let client = admin.get().await.unwrap();
+        // pgvector is installed once per database. Install it in `public`, on
+        // every test's search path, so that no test schema owns it and drops
+        // it with the schema. Failures (no pgvector, a concurrent install)
+        // are fine: the stores then work without it or find it installed.
+        let _ = client.batch_execute("CREATE EXTENSION IF NOT EXISTS vector SCHEMA public").await;
         client.batch_execute(&format!("CREATE SCHEMA {schema}")).await.unwrap();
         drop(client);
         let scoped = if url.contains("://") {

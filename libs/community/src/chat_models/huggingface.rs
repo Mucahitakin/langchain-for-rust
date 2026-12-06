@@ -40,6 +40,7 @@ const COMPAT: Compatibility = Compatibility {
     stream_usage_option: false,
     native_structured_output: false,
     reasoning_field: Some("reasoning_content"),
+    message_names: false,
     ..Compatibility::openai()
 };
 

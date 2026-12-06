@@ -5,6 +5,6 @@ mod tool_node;
 
 pub use messages::MessagesState;
 pub use tool_node::{
-    ErrorMessage, HasMessages, ToolErrors, ToolNode, has_tool_calls, route_tool_calls,
-    tools_condition,
+    ErrorMessage, HasMessages, ToolAnswer, ToolErrors, ToolNode, ToolRuntimeExt, has_tool_calls,
+    route_tool_calls, tools_condition,
 };

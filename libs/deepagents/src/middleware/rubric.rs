@@ -5,7 +5,9 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use langchain::agents::middleware::{Hook, Jump, Middleware};
-use langchain::agents::{Agent, AgentState, AgentTool, Finish, PlainTool, StateSchema};
+use langchain::agents::{
+    Agent, AgentBuilder, AgentState, AgentTool, AgentUpdate, Finish, PlainTool, StateSchema,
+};
 use langchain::utils::OutputSchema;
 use langchain::{ChatModel, ContentBlock, Error, Message, Result, Tool};
 use langgraph::Context;
@@ -185,13 +187,16 @@ enum Verdict {
 }
 
 type Callback = dyn Fn(&RubricEvaluation) + Send + Sync;
+type Prepare = dyn Fn(Vec<Message>) -> Vec<Message> + Send + Sync;
+type BuildState = dyn Fn(&AgentState, u32) -> Result<AgentUpdate> + Send + Sync;
+type Configure = dyn Fn(AgentBuilder) -> AgentBuilder + Send + Sync;
 
 /// Grades the agent's answer against a rubric with a separate model and, if
 /// it falls short, sends the agent back to work with the grader's feedback,
 /// Deep Agents' `RubricMiddleware`.
 ///
 /// The rubric is given per input as the state field `rubric` (see
-/// [`RubricInput`]); without one nothing happens. When a run completes, the
+/// [`RubricInput`]); without one nothing happens. When a run ends, the
 /// grader, a small agent of its own with the given model, tools, and a
 /// structured answer, reads the conversation and judges every criterion. On
 /// `needs_revision` the feedback is added as a user message starting with
@@ -202,10 +207,22 @@ type Callback = dyn Fn(&RubricEvaluation) + Send + Sync;
 /// limit. Progress is kept in [`RubricState`] and reported to whoever streams
 /// the run as custom events `rubric_evaluation_start` and
 /// `rubric_evaluation_end`.
+///
+/// Like in Deep Agents, a run that ended at a limit (the turn or token
+/// limit, a cut-off or declined reply, or middleware that ended it) is graded
+/// too. It cannot be sent back, because the agent does not go past its
+/// limits: on `needs_revision` the feedback is added and the status stays
+/// `needs_revision`, so the next input of the conversation goes on with the
+/// same grading run. In Deep Agents the agent would loop between the limit
+/// and the grader until `max_iterations` passes were used.
 pub struct RubricMiddleware {
     model: Arc<dyn ChatModel>,
     system_prompt: Option<String>,
     tools: Vec<Arc<dyn AgentTool>>,
+    middleware: Vec<Arc<dyn Middleware>>,
+    configure: Vec<Arc<Configure>>,
+    prepare_messages: Option<Arc<Prepare>>,
+    build_state: Option<Arc<BuildState>>,
     max_iterations: u32,
     on_evaluation: Option<Arc<Callback>>,
     grader: OnceLock<Agent>,
@@ -218,6 +235,10 @@ impl RubricMiddleware {
             model,
             system_prompt: None,
             tools: Vec::new(),
+            middleware: Vec::new(),
+            configure: Vec::new(),
+            prepare_messages: None,
+            build_state: None,
             max_iterations: 3,
             on_evaluation: None,
             grader: OnceLock::new(),
@@ -252,10 +273,75 @@ impl RubricMiddleware {
     }
 
     /// Sets how many times the grader runs per grading run; the default is
-    /// 3, and 0 counts as 1.
+    /// 3. With 0, building the agent fails, like the `ValueError` of Deep
+    /// Agents.
     #[must_use]
     pub fn with_max_iterations(mut self, passes: u32) -> Self {
-        self.max_iterations = passes.max(1);
+        self.max_iterations = passes;
+        self
+    }
+
+    /// Adds middleware to the grader agent, Deep Agents' `grader_middleware`.
+    #[must_use]
+    pub fn with_grader_middleware(self, middleware: impl Middleware + 'static) -> Self {
+        self.with_shared_grader_middleware(Arc::new(middleware))
+    }
+
+    /// Like [`with_grader_middleware`](Self::with_grader_middleware), for
+    /// middleware used elsewhere too.
+    #[must_use]
+    pub fn with_shared_grader_middleware(mut self, middleware: Arc<dyn Middleware>) -> Self {
+        self.middleware.push(middleware);
+        self
+    }
+
+    /// Declares the grader's state, Deep Agents' `grader_state_schema`
+    /// (see [`AgentBuilder::state_schema`]). Fill it for each pass with
+    /// [`with_grader_state`](Self::with_grader_state).
+    #[must_use]
+    pub fn with_grader_state_schema<S>(mut self) -> Self
+    where
+        S: Serialize + serde::de::DeserializeOwned + JsonSchema + Default + Send + Sync + 'static,
+    {
+        self.configure.push(Arc::new(|builder: AgentBuilder| builder.state_schema::<S>()));
+        self
+    }
+
+    /// Declares the type of the grader's run context, Deep Agents'
+    /// `grader_context_schema` (see [`AgentBuilder::context_schema`]). The
+    /// grader runs inside the agent's run and sees the same context.
+    #[must_use]
+    pub fn with_grader_context_schema<C: Send + Sync + 'static>(mut self) -> Self {
+        self.configure.push(Arc::new(|builder: AgentBuilder| builder.context_schema::<C>()));
+        self
+    }
+
+    /// Sets fields of the grader's state for each pass, Deep Agents'
+    /// `build_grader_state`: called with the agent's state and the index of
+    /// the pass, its update starts the grader's run, after the prompt. Declare
+    /// the fields with
+    /// [`with_grader_state_schema`](Self::with_grader_state_schema); messages
+    /// it adds are dropped.
+    #[must_use]
+    pub fn with_grader_state<S: Serialize>(
+        mut self,
+        build: impl Fn(&AgentState, u32) -> Result<S> + Send + Sync + 'static,
+    ) -> Self {
+        self.build_state = Some(Arc::new(move |state: &AgentState, iteration: u32| {
+            AgentUpdate::default().set_state(&build(state, iteration)?)
+        }));
+        self
+    }
+
+    /// Changes the messages the grader sees before the transcript is made
+    /// from them, Deep Agents' `prepare_messages_for_grader`, for example to
+    /// leave out tool output or to redact. It runs for every pass.
+    #[must_use]
+    pub fn with_prepare_messages(
+        mut self,
+        prepare: impl Fn(Vec<Message>) -> Vec<Message> + Send + Sync + 'static,
+    ) -> Self {
+        self.prepare_messages = Some(Arc::new(prepare));
         self
     }
 
@@ -273,7 +359,7 @@ impl RubricMiddleware {
     /// Whether a message is feedback this middleware added.
     pub fn is_feedback(message: &Message) -> bool {
         match message {
-            Message::Human { content } => matches!(
+            Message::Human { content, .. } => matches!(
                 content.first(),
                 Some(ContentBlock::Text { text }) if text.starts_with(RUBRIC_FEEDBACK_MARKER)
             ),
@@ -293,10 +379,17 @@ impl RubricMiddleware {
             }
         };
         let mut builder = Agent::builder(Arc::clone(&self.model))
+            .name("rubric_grader")
             .system(prompt)
             .response_format(OutputSchema::of::<GraderResponse>(VERDICT)?);
         for tool in &self.tools {
             builder = builder.agent_tool(Arc::clone(tool));
+        }
+        for middleware in &self.middleware {
+            builder = builder.shared_middleware(Arc::clone(middleware));
+        }
+        for configure in &self.configure {
+            builder = configure(builder);
         }
         let grader = builder.build()?;
         // Another call may have built one meanwhile; either will do.
@@ -304,9 +397,16 @@ impl RubricMiddleware {
     }
 
     /// Runs the grader once.
-    async fn ask(&self, context: &Context, name: &str, prompt: String) -> Result<GraderResponse> {
+    async fn ask(
+        &self,
+        context: &Context,
+        name: &str,
+        prompt: String,
+        extra: &AgentUpdate,
+    ) -> Result<GraderResponse> {
         let grader = self.grader()?;
-        let input = Agent::new_run(vec![Message::human(prompt)]);
+        let mut input = Agent::new_run(vec![Message::human(prompt)]);
+        input.merge(AgentUpdate { messages: Vec::new(), ..extra.clone() });
         let state = context.invoke(grader.graph(), name, input).await?;
         if state.finish != Some(Finish::Completed) {
             let finish = state.finish.unwrap_or(Finish::Stopped);
@@ -328,10 +428,19 @@ impl RubricMiddleware {
         context: &Context,
         rubric: &str,
         frozen: Option<&[String]>,
-        messages: &[Message],
+        state: &AgentState,
+        iteration: u32,
     ) -> Result<GraderResponse> {
-        let prompt = grader_prompt(rubric, frozen, messages);
-        let first = self.ask(context, "rubric_grader", prompt.clone()).await?;
+        let messages = match &self.prepare_messages {
+            Some(prepare) => prepare(state.messages.clone()),
+            None => state.messages.clone(),
+        };
+        let extra = match &self.build_state {
+            Some(build) => build(state, iteration)?,
+            None => AgentUpdate::default(),
+        };
+        let prompt = grader_prompt(rubric, frozen, &messages);
+        let first = self.ask(context, "rubric_grader", prompt.clone(), &extra).await?;
         if covers(&first, frozen) {
             return Ok(first);
         }
@@ -341,7 +450,7 @@ impl RubricMiddleware {
              Judge every criterion of the rubric, one entry each.",
             first.criteria.len()
         );
-        match self.ask(context, "rubric_grader_retry", correction).await {
+        match self.ask(context, "rubric_grader_retry", correction, &extra).await {
             Err(error @ (Error::Interrupted | Error::Handoff)) => Err(error),
             Ok(second)
                 if covers(&second, frozen) || second.criteria.len() > first.criteria.len() =>
@@ -362,6 +471,11 @@ impl RubricMiddleware {
 #[async_trait]
 impl Middleware for RubricMiddleware {
     fn state_schema(&self) -> Result<Option<StateSchema>> {
+        if self.max_iterations == 0 {
+            return Err(Error::Config(
+                "RubricMiddleware: `max_iterations` must be positive, got 0.".into(),
+            ));
+        }
         StateSchema::of::<RubricState>().map(Some)
     }
 
@@ -381,10 +495,9 @@ impl Middleware for RubricMiddleware {
     }
 
     async fn after_agent(&self, state: &AgentState, context: &Context) -> Result<Hook> {
-        // Only a completed run can be sent back; others keep their reason.
-        if state.finish != Some(Finish::Completed) {
-            return Ok(Hook::default());
-        }
+        // Runs that ended at a limit are graded too, but only a completed
+        // run can be sent back: the agent does not go past its limits.
+        let completed = state.finish == Some(Finish::Completed);
         let mut current: RubricState = state.extra()?;
         let Some(rubric) = given(&current).map(str::to_owned) else {
             return Ok(Hook::default());
@@ -403,7 +516,7 @@ impl Middleware for RubricMiddleware {
         }))?;
 
         let graded =
-            self.grade(context, &rubric, current.criteria.as_deref(), &state.messages).await;
+            self.grade(context, &rubric, current.criteria.as_deref(), state, iteration).await;
         let evaluation = match graded {
             Err(error @ (Error::Interrupted | Error::Handoff)) => return Err(error),
             Err(error) => RubricEvaluation {
@@ -455,7 +568,9 @@ impl Middleware for RubricMiddleware {
         }
         let mut hook = hook;
         hook.update.messages.push(Message::human(feedback));
-        hook.jump = Some(Jump::Model);
+        if completed {
+            hook.jump = Some(Jump::Model);
+        }
         Ok(hook)
     }
 }
@@ -629,11 +744,13 @@ fn transcript(messages: &[Message]) -> String {
 
 fn render(message: &Message) -> String {
     let (label, blocks, text) = match message {
-        Message::System { content } => ("system".to_owned(), None, content.clone()),
-        Message::Human { content } if RubricMiddleware::is_feedback(message) => {
+        Message::System { content, .. } => ("system".to_owned(), None, content.clone()),
+        Message::Human { content, .. } if RubricMiddleware::is_feedback(message) => {
             ("rubric_grader".to_owned(), Some(content.as_slice()), String::new())
         }
-        Message::Human { content } => ("user".to_owned(), Some(content.as_slice()), String::new()),
+        Message::Human { content, .. } => {
+            ("user".to_owned(), Some(content.as_slice()), String::new())
+        }
         Message::Ai(reply) => {
             ("assistant".to_owned(), Some(reply.content.as_slice()), String::new())
         }

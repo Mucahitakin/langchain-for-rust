@@ -28,6 +28,7 @@ pub(crate) const COMPAT: Compatibility = Compatibility {
     legacy_max_tokens: true,
     stream_usage_option: false,
     reasoning_field: Some("reasoning_content"),
+    message_names: false,
     ..Compatibility::openai()
 };
 

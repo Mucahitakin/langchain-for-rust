@@ -128,6 +128,7 @@ impl WireResponse {
             model: Some(model.to_owned()),
             stop_reason: self.finish_reason.map(stop_reason),
             usage: self.usage.map(|u| u.total()),
+            name: None,
         }
     }
 }

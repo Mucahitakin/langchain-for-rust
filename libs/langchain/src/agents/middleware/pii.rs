@@ -1,217 +1,193 @@
-//! Keeping personal data away from the model.
+//! Keeping personal data away from the model, Python's `PIIMiddleware`.
 
 use std::borrow::Cow;
-use std::hash::{BuildHasher, RandomState};
+use std::fmt;
 
 use async_trait::async_trait;
-use langchain_core::{AiMessage, ContentBlock, Error, Message, Result};
+use langchain_core::{ContentBlock, Error, Message, Result};
 use langgraph::Context;
-use regex::{Captures, Regex, RegexBuilder};
 
-use super::{Hook, Middleware, ModelRequest, NextModel, NextTool, ToolRequest};
-use crate::agents::{AgentState, AgentUpdate, ToolOutput};
+use super::redaction::{PiiMatch, RedactionRule, RedactionStrategy, ResolvedRule};
+use super::{Hook, Middleware};
+use crate::agents::{AgentState, AgentUpdate};
 
-/// Data that can be recognized by its form. Names and addresses cannot.
+/// The built-in kinds of data, Python's `pii_type` literals. A [`Pii`] takes
+/// them or any other type name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PiiKind {
-    /// Email addresses.
+    /// Email addresses (`"email"`).
     Email,
-    /// Card numbers with a valid check digit.
+    /// Card numbers with a valid check digit (`"credit_card"`).
     CreditCard,
-    /// IPv4 addresses.
+    /// IPv4 addresses (`"ip"`).
     Ip,
-    /// Hardware addresses.
+    /// Hardware addresses (`"mac_address"`).
     Mac,
-    /// Web addresses.
+    /// Web addresses, with or without a scheme (`"url"`).
     Url,
 }
 
 impl PiiKind {
-    fn pattern(self) -> &'static str {
-        match self {
-            Self::Email => r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}",
-            Self::CreditCard => r"\b(?:[0-9][ -]?){12,18}[0-9]\b",
-            Self::Ip => {
-                r"\b(?:(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\b"
-            }
-            Self::Mac => r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b",
-            Self::Url => r#"(?i)\bhttps?://[^\s<>"']+"#,
-        }
-    }
-
-    /// Used in redacted text.
-    fn label(self) -> &'static str {
-        match self {
-            Self::Email => "email",
-            Self::CreditCard => "credit card",
-            Self::Ip => "IP address",
-            Self::Mac => "MAC address",
-            Self::Url => "URL",
-        }
-    }
-
-    /// Used in hash tokens.
-    fn tag(self) -> &'static str {
+    /// The type name, as in Python.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Email => "email",
             Self::CreditCard => "credit_card",
             Self::Ip => "ip",
-            Self::Mac => "mac",
+            Self::Mac => "mac_address",
             Self::Url => "url",
         }
     }
 }
 
-/// What is looked for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Detector {
-    Builtin(PiiKind),
-    /// A name given by the user, checked to be a short identifier.
-    Custom(String),
-}
-
-impl Detector {
-    fn label(&self) -> &str {
-        match self {
-            Self::Builtin(kind) => kind.label(),
-            Self::Custom(name) => name,
-        }
-    }
-
-    fn tag(&self) -> &str {
-        match self {
-            Self::Builtin(kind) => kind.tag(),
-            Self::Custom(name) => name,
-        }
+impl From<PiiKind> for String {
+    fn from(kind: PiiKind) -> Self {
+        kind.as_str().to_owned()
     }
 }
 
-/// Largest compiled size of a custom pattern, so that a pattern cannot use
-/// unbounded memory.
-const PATTERN_SIZE_LIMIT: usize = 1 << 20;
+/// What to do with found data; the same as [`RedactionStrategy`], Python's
+/// `strategy` of `PIIMiddleware`.
+pub type PiiStrategy = RedactionStrategy;
 
-/// What to do with a match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PiiStrategy {
-    /// End the run with an error.
-    Block,
-    /// Replace it with its kind.
-    Redact,
-    /// Replace all but the last four letters and digits.
-    Mask,
-    /// Replace it with a token such as `<email_hash:1a2b3c4d>`, the same for the
-    /// same value, so the model can still tell values apart and match them.
-    ///
-    /// The token comes from SipHash with a random key per middleware value
-    /// (clones share it), so it cannot be computed back from short values such
-    /// as phone numbers without the key. It is keyed but not a cryptographic
-    /// MAC, and a new key is drawn on every [`Pii::new`], so tokens differ
-    /// between agents and between runs of the program. Tokens have 32 bits;
-    /// different values can rarely share one.
-    Hash,
-}
-
-/// Finds personal data before the model sees it and before it is saved: by
-/// default in user messages and tool results, optionally in model replies.
+/// Detects personal data and blocks, redacts, masks or hashes it, Python's
+/// `PIIMiddleware`.
 ///
-/// This reduces what leaks; it does not guarantee that nothing does. The input
-/// checkpoint of a saved thread still holds the original message.
-#[derive(Debug, Clone)]
+/// Before each model call it checks the last user message (with
+/// [`apply_to_input`](Self::apply_to_input), on by default) and the tool
+/// results after the last model reply (with
+/// [`apply_to_tool_results`](Self::apply_to_tool_results), off by default);
+/// after each model call it checks the text of the reply (with
+/// [`apply_to_output`](Self::apply_to_output), off by default). Changed
+/// messages replace the originals in the state. Only text is checked, not
+/// tool call arguments or other blocks. With [`RedactionStrategy::Block`] the
+/// run fails with [`Error::InvalidInput`] carrying the text of Python's
+/// `PIIDetectionError`, such as `Detected 1 instance(s) of email in text
+/// content`.
+///
+/// Built-in types are `email`, `credit_card`, `ip`, `mac_address` and `url`
+/// (see [`RedactionRule`]); other types need a pattern
+/// ([`custom`](Self::custom)) or a function ([`with_detector`](Self::with_detector)).
+///
+/// This reduces what leaks; it does not guarantee that nothing does. Streamed
+/// tokens are sent before the reply is checked, and the input checkpoint of a
+/// saved thread still holds the original message.
+#[derive(Clone)]
 pub struct Pii {
-    detector: Detector,
-    strategy: PiiStrategy,
-    pattern: Regex,
-    key: RandomState,
+    rule: ResolvedRule,
     input: bool,
     output: bool,
     tool_results: bool,
 }
 
+impl fmt::Debug for Pii {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pii")
+            .field("pii_type", &self.rule.pii_type)
+            .field("strategy", &self.rule.strategy())
+            .field("apply_to_input", &self.input)
+            .field("apply_to_output", &self.output)
+            .field("apply_to_tool_results", &self.tool_results)
+            .finish()
+    }
+}
+
 impl Pii {
-    /// Creates the middleware for one kind of data.
-    pub fn new(kind: PiiKind, strategy: PiiStrategy) -> Result<Self> {
-        let pattern =
-            Regex::new(kind.pattern()).map_err(|e| Error::Config(format!("bad pattern: {e}")))?;
-        Ok(Self::with_detector(Detector::Builtin(kind), pattern, strategy))
+    /// Creates the middleware for a built-in type, such as [`PiiKind::Email`]
+    /// or `"email"`, Python's `PIIMiddleware(pii_type, strategy=...)`. Other
+    /// type names fail, as in Python, unless a detector is given.
+    pub fn new(pii_type: impl Into<String>, strategy: RedactionStrategy) -> Result<Self> {
+        Self::from_rule(RedactionRule::new(pii_type).strategy(strategy))
     }
 
-    /// Creates the middleware for data found by a regular expression. `name`
-    /// (1 to 64 ASCII letters, digits, `_` or `-`) appears in redacted text and
-    /// tokens. The pattern's compiled size is limited.
-    pub fn custom(name: impl Into<String>, pattern: &str, strategy: PiiStrategy) -> Result<Self> {
-        let name = name.into();
-        let valid = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-        if name.is_empty() || name.len() > 64 || !name.chars().all(valid) {
-            return Err(Error::Config(format!("bad detector name: {name:?}")));
-        }
-        let pattern = RegexBuilder::new(pattern)
-            .size_limit(PATTERN_SIZE_LIMIT)
-            .dfa_size_limit(PATTERN_SIZE_LIMIT)
-            .build()
-            .map_err(|e| Error::Config(format!("bad pattern for {name}: {e}")))?;
-        Ok(Self::with_detector(Detector::Custom(name), pattern, strategy))
+    /// Creates the middleware for values matching a regular expression,
+    /// Python's `PIIMiddleware(pii_type, detector="<regex>")`. The type name
+    /// appears in redacted text and hashes. The pattern's compiled size is
+    /// limited.
+    pub fn custom(
+        pii_type: impl Into<String>,
+        pattern: &str,
+        strategy: RedactionStrategy,
+    ) -> Result<Self> {
+        Self::from_rule(RedactionRule::new(pii_type).pattern(pattern).strategy(strategy))
     }
 
-    fn with_detector(detector: Detector, pattern: Regex, strategy: PiiStrategy) -> Self {
-        let key = RandomState::new();
-        Self { detector, strategy, pattern, key, input: true, output: false, tool_results: true }
+    /// Creates the middleware for values a function finds, Python's
+    /// `PIIMiddleware(pii_type, detector=<callable>)`; see
+    /// [`RedactionRule::detector`].
+    pub fn with_detector(
+        pii_type: impl Into<String>,
+        detector: impl Fn(&str) -> Vec<PiiMatch> + Send + Sync + 'static,
+        strategy: RedactionStrategy,
+    ) -> Result<Self> {
+        Self::from_rule(RedactionRule::new(pii_type).detector(detector).strategy(strategy))
     }
 
-    /// Whether to check user messages. On by default.
+    /// Creates the middleware from a rule.
+    pub fn from_rule(rule: RedactionRule) -> Result<Self> {
+        Ok(Self { rule: rule.resolve()?, input: true, output: false, tool_results: false })
+    }
+
+    /// Whether to check the last user message before each model call. On by
+    /// default.
     #[must_use]
     pub fn apply_to_input(mut self, apply: bool) -> Self {
         self.input = apply;
         self
     }
 
-    /// Whether to check the text of model replies before they are saved. Off by
-    /// default. Streamed tokens have already been sent by then, and tool call
-    /// arguments are not changed.
+    /// Whether to check the text of each model reply after the call. Off by
+    /// default. Streamed tokens have already been sent by then.
     #[must_use]
     pub fn apply_to_output(mut self, apply: bool) -> Self {
         self.output = apply;
         self
     }
 
-    /// Whether to check tool results. On by default.
+    /// Whether to check the results of the tools called by the last model
+    /// reply, before the next model call. Off by default. The tools have
+    /// already run by then.
     #[must_use]
     pub fn apply_to_tool_results(mut self, apply: bool) -> Self {
         self.tool_results = apply;
         self
     }
 
-    /// Returns the cleaned text, borrowed if nothing was found.
+    /// The type of data, Python's `pii_type`.
+    pub fn pii_type(&self) -> &str {
+        &self.rule.pii_type
+    }
+
+    /// What happens to found data, Python's `strategy`.
+    pub fn strategy(&self) -> RedactionStrategy {
+        self.rule.strategy()
+    }
+
+    /// The name of the middleware, Python's `name`: `PIIMiddleware[<type>]`.
+    pub fn name(&self) -> String {
+        format!("PIIMiddleware[{}]", self.rule.pii_type)
+    }
+
+    /// The data found in a text, Python's `detector`.
+    pub fn detect(&self, text: &str) -> Vec<PiiMatch> {
+        self.rule.detect(text)
+    }
+
+    /// Applies the strategy to a text: the cleaned text, borrowed if nothing
+    /// was found, or under [`RedactionStrategy::Block`] an error if something
+    /// was.
     pub fn clean<'a>(&self, text: &'a str) -> Result<Cow<'a, str>> {
-        let card = self.detector == Detector::Builtin(PiiKind::CreditCard);
-        let matches = |found: &str| !card || valid_card(found);
-        if self.strategy == PiiStrategy::Block {
-            if self.pattern.find_iter(text).any(|found| matches(found.as_str())) {
-                return Err(Error::InvalidInput(format!(
-                    "the text contains a {}, which is not allowed",
-                    self.detector.label()
-                )));
-            }
+        let matches = self.rule.detect(text);
+        if matches.is_empty() {
             return Ok(Cow::Borrowed(text));
         }
-        Ok(self.pattern.replace_all(text, |found: &Captures<'_>| match &found[0] {
-            other if !matches(other) => other.to_owned(),
-            value => match self.strategy {
-                PiiStrategy::Mask => mask(value),
-                PiiStrategy::Hash => self.token(value),
-                PiiStrategy::Block | PiiStrategy::Redact => {
-                    format!("[{} removed]", self.detector.label())
-                }
-            },
-        }))
+        super::redaction::apply_strategy(text, &matches, self.rule.strategy())
+            .map(Cow::Owned)
+            .map_err(|blocked| Error::InvalidInput(blocked.to_string()))
     }
 
-    fn token(&self, value: &str) -> String {
-        let tag = self.detector.tag();
-        let hash = self.key.hash_one((tag, value));
-        format!("<{tag}_hash:{:08x}>", hash >> 32)
-    }
-
-    /// Cleans the text blocks of a message in place; whether anything changed.
+    /// Python's `_process_content` for block content: the text of each text
+    /// block. Whether anything changed.
     fn clean_blocks(&self, content: &mut [ContentBlock]) -> Result<bool> {
         let mut changed = false;
         for block in content {
@@ -223,113 +199,150 @@ impl Pii {
         }
         Ok(changed)
     }
+
+    /// Cleans one message in place; whether anything changed.
+    fn clean_message(&self, message: &mut Message) -> Result<bool> {
+        match message {
+            Message::Human { content, .. } => self.clean_blocks(content),
+            Message::Ai(reply) => self.clean_blocks(&mut reply.content),
+            Message::Tool(result) => match self.clean(&result.content)? {
+                Cow::Borrowed(_) => Ok(false),
+                Cow::Owned(clean) => {
+                    result.content = clean;
+                    Ok(true)
+                }
+            },
+            Message::System { .. } => Ok(false),
+        }
+    }
+
+    /// Cleans the messages at these positions; the new conversation if
+    /// anything changed.
+    fn clean_at(
+        &self,
+        messages: &[Message],
+        positions: impl IntoIterator<Item = usize>,
+    ) -> Result<Option<Vec<Message>>> {
+        let mut updated: Option<Vec<Message>> = None;
+        for i in positions {
+            let Some(original) = messages.get(i) else { continue };
+            let mut message = original.clone();
+            if self.clean_message(&mut message)? {
+                updated.get_or_insert_with(|| messages.to_vec())[i] = message;
+            }
+        }
+        Ok(updated)
+    }
 }
 
-/// The check digit rule of card numbers.
-fn valid_card(number: &str) -> bool {
-    let digits = number.bytes().rev().filter(u8::is_ascii_digit).map(|b| u32::from(b - b'0'));
-    let sum: u32 = digits
-        .enumerate()
-        .map(|(i, digit)| match (i % 2, digit) {
-            (0, digit) => digit,
-            (_, digit @ 5..) => digit * 2 - 9,
-            (_, digit) => digit * 2,
-        })
-        .sum();
-    sum.is_multiple_of(10)
+fn last_ai(messages: &[Message]) -> Option<usize> {
+    messages.iter().rposition(|m| matches!(m, Message::Ai(_)))
 }
 
-fn mask(value: &str) -> String {
-    let hidden = value.chars().filter(|c| c.is_alphanumeric()).count().saturating_sub(4);
-    let mut seen = 0;
-    let hide = |c: char| {
-        seen += usize::from(c.is_alphanumeric());
-        if c.is_alphanumeric() && seen <= hidden { '*' } else { c }
-    };
-    value.chars().map(hide).collect()
+fn replace(messages: Option<Vec<Message>>) -> Hook {
+    match messages {
+        None => Hook::default(),
+        Some(messages) => {
+            AgentUpdate { replace_messages: Some(messages), ..AgentUpdate::default() }.into()
+        }
+    }
 }
 
 #[async_trait]
 impl Middleware for Pii {
-    async fn before_agent(&self, state: &AgentState, _: &Context) -> Result<Hook> {
-        if !self.input {
+    /// Python's `before_model`: the last user message and the tool results
+    /// after the last model reply.
+    async fn before_model(&self, state: &AgentState, _: &Context) -> Result<Hook> {
+        let messages = &state.messages;
+        if (!self.input && !self.tool_results) || messages.is_empty() {
             return Ok(Hook::default());
         }
-        let mut messages = Cow::Borrowed(&state.messages);
-        for (i, message) in state.messages.iter().enumerate() {
-            let Message::Human { content } = message else { continue };
-            for (j, block) in content.iter().enumerate() {
-                let ContentBlock::Text { text } = block else { continue };
-                if let Cow::Owned(clean) = self.clean(text)?
-                    && let Message::Human { content } = &mut messages.to_mut()[i]
-                {
-                    content[j] = ContentBlock::text(clean);
-                }
-            }
+        let mut positions = Vec::new();
+        if self.input
+            && let Some(i) = messages.iter().rposition(|m| matches!(m, Message::Human { .. }))
+        {
+            positions.push(i);
         }
-        Ok(match messages {
-            Cow::Borrowed(_) => Hook::default(),
-            Cow::Owned(messages) => {
-                AgentUpdate { replace_messages: Some(messages), ..Default::default() }.into()
-            }
-        })
+        if self.tool_results
+            && let Some(last) = last_ai(messages)
+        {
+            let tools =
+                (last + 1..messages.len()).filter(|&i| matches!(messages[i], Message::Tool(_)));
+            positions.extend(tools);
+        }
+        Ok(replace(self.clean_at(messages, positions)?))
     }
 
-    async fn wrap_model_call(
-        &self,
-        request: ModelRequest,
-        next: NextModel<'_>,
-    ) -> Result<AiMessage> {
-        let mut reply = next.run(request).await?;
-        if self.output {
-            self.clean_blocks(&mut reply.content)?;
+    /// Python's `after_model`: the text of the last model reply.
+    async fn after_model(&self, state: &AgentState, _: &Context) -> Result<Hook> {
+        if !self.output {
+            return Ok(Hook::default());
         }
-        Ok(reply)
-    }
-
-    async fn wrap_tool_call(&self, request: ToolRequest, next: NextTool<'_>) -> Result<ToolOutput> {
-        let mut output = next.run(request).await?;
-        if !self.tool_results {
-            return Ok(output);
-        }
-        match self.clean(&output.content) {
-            Ok(Cow::Borrowed(_)) => {}
-            Ok(Cow::Owned(clean)) => output.content = clean,
-            // The tool has already run, so its effects must not be lost.
-            Err(error) => {
-                output.content = format!("the result was withheld: {error}");
-                output.is_error = true;
-            }
-        }
-        Ok(output)
+        let Some(last) = last_ai(&state.messages) else { return Ok(Hook::default()) };
+        Ok(replace(self.clean_at(&state.messages, [last])?))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
+    fn clean(kind: PiiKind, strategy: RedactionStrategy, text: &str) -> Result<String> {
+        Pii::new(kind, strategy).unwrap().clean(text).map(Cow::into_owned)
+    }
+
     #[test]
-    fn finds_what_it_should_and_nothing_else() {
-        let clean = |kind, strategy, text: &str| {
-            Pii::new(kind, strategy).unwrap().clean(text).map(Cow::into_owned)
-        };
+    fn formats_match_python() {
         use PiiKind::*;
-        use PiiStrategy::*;
+        use RedactionStrategy::*;
         let redacted = [
-            (Email, "yaz: ali.veli@ornek.com.tr!", "yaz: [email removed]!"),
-            (Ip, "from 10.0.0.255, v1.2.3", "from [IP address removed], v1.2.3"),
-            (Mac, "00:1A:2b:3c:4d:5e", "[MAC address removed]"),
-            (Url, "see https://a.example/x?y=1 ok", "see [URL removed] ok"),
-            (CreditCard, "4242 4242 4242 4242", "[credit card removed]"),
+            (Email, "yaz: ali.veli@ornek.com.tr!", "yaz: [REDACTED_EMAIL]!"),
+            (Ip, "from 10.0.0.255, v1.2.3", "from [REDACTED_IP], v1.2.3"),
+            (Mac, "00:1A:2b:3c:4d:5e", "[REDACTED_MAC_ADDRESS]"),
+            (Url, "see https://a.example/x?y=1 ok", "see [REDACTED_URL] ok"),
+            (CreditCard, "4242 4242 4242 4242", "[REDACTED_CREDIT_CARD]"),
             (CreditCard, "order 4242424242424243", "order 4242424242424243"),
         ];
         for (kind, text, expected) in redacted {
             assert_eq!(clean(kind, Redact, text).unwrap(), expected);
         }
-        let masked = clean(CreditCard, Mask, "4242-4242-4242-4242").unwrap();
-        assert_eq!(masked, "****-****-****-4242");
-        assert!(clean(Email, Block, "a@b.co").is_err());
+        assert_eq!(clean(CreditCard, Mask, "4242-4242-4242-4242").unwrap(), "****-****-****-4242");
+        assert_eq!(clean(Email, Mask, "a.b@mail.ex.com").unwrap(), "a.b@****.com");
+        // The digest itself is checked in `redaction`.
+        let hashed = clean(Email, Hash, "abc@example.com").unwrap();
+        assert!(hashed.starts_with("<email_hash:") && hashed.len() == "<email_hash:>".len() + 8);
+        assert_eq!(hashed, clean(Email, Hash, "abc@example.com").unwrap());
+        let blocked = clean(Email, Block, "a@b.co").unwrap_err();
+        assert!(blocked.to_string().contains("Detected 1 instance(s) of email in text content"));
         assert!(clean(Email, Block, "a at b").is_ok());
+    }
+
+    #[test]
+    fn options_match_python() {
+        let pii = Pii::new("email", RedactionStrategy::Redact).unwrap();
+        assert_eq!(pii.name(), "PIIMiddleware[email]");
+        assert!(pii.input && !pii.output && !pii.tool_results);
+        assert!(Pii::new("ssn", RedactionStrategy::Redact).is_err());
+        let ssn = Pii::custom("ssn", r"\d{3}-\d{2}-\d{4}", RedactionStrategy::Redact).unwrap();
+        assert_eq!(ssn.clean("id 123-45-6789").unwrap(), "id [REDACTED_SSN]");
+        let word = Pii::with_detector(
+            "secret",
+            |text: &str| {
+                text.find("hunter2")
+                    .map(|at| PiiMatch {
+                        pii_type: String::new(),
+                        value: "hunter2".into(),
+                        start: at,
+                        end: at + 7,
+                    })
+                    .into_iter()
+                    .collect()
+            },
+            RedactionStrategy::Mask,
+        )
+        .unwrap();
+        assert_eq!(word.clean("pw hunter2").unwrap(), "pw ****ter2");
     }
 }

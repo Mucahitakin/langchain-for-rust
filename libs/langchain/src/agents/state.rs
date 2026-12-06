@@ -121,6 +121,7 @@ impl AgentState {
                     name: name.clone(),
                     content: "cancelled: this call was not run".into(),
                     is_error: true,
+                    artifact: None,
                 })
             })
             .collect();

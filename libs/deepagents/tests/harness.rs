@@ -139,6 +139,7 @@ fn open_tool_calls_get_results() {
         name: "ls".into(),
         content: "x".into(),
         is_error: false,
+        artifact: None,
     });
     let messages = vec![Message::human("hi"), reply, result, Message::human("later")];
     let patched = patch_tool_calls(&messages).unwrap();
@@ -170,7 +171,7 @@ async fn the_completion_callback_hears_the_end() {
 
 fn media(request: &langchain::ChatRequest) -> Vec<ContentBlock> {
     let blocks = request.messages.iter().flat_map(|message| match message {
-        Message::Human { content } => content.clone(),
+        Message::Human { content, .. } => content.clone(),
         _ => Vec::new(),
     });
     blocks
@@ -218,7 +219,7 @@ async fn binary_content_moves_to_blobs() {
         .build()
         .unwrap();
     let audio = ContentBlock::Media { media_type: "audio/wav".into(), data: encode(b"RIFFwav") };
-    let input = Message::Human { content: vec![ContentBlock::text("listen"), audio.clone()] };
+    let input = Message::human_blocks(vec![ContentBlock::text("listen"), audio.clone()]);
     let outcome = agent.invoke(vec![input], &RunConfig::default()).await.unwrap();
 
     // The model got everything.

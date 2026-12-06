@@ -56,6 +56,7 @@ async fn sends_a_tool_conversation() {
             name: "t".into(),
             content: "no".into(),
             is_error: true,
+            artifact: None,
         }),
     ])
     .with_tools(vec![ToolDefinition {
@@ -257,4 +258,37 @@ async fn custom_paths_clients_and_tool_choice_option() {
     for bad in ["chat", "//evil.com/x", "/a/../b", "/a#b", "/a b"] {
         assert!(ChatOpenAi::new("m", &"k".into()).unwrap().with_path(bad).is_err(), "{bad}");
     }
+}
+
+#[tokio::test]
+async fn sends_message_names_but_never_artifacts() {
+    let (server, model) = serve(ResponseTemplate::new(200).set_body_json(json!({
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]
+    })))
+    .await;
+    let call = ToolCall { id: "c".into(), name: "t".into(), args: json!({}) };
+    let reply = AiMessage {
+        content: vec![ContentBlock::ToolCall(call)],
+        name: Some("agent".into()),
+        ..Default::default()
+    };
+    let request = ChatRequest::new(vec![
+        Message::system("s").with_name("rules"),
+        Message::human("h").with_name("ada"),
+        Message::Ai(reply),
+        Message::Tool(ToolMessage {
+            tool_call_id: "c".into(),
+            name: "t".into(),
+            content: "done".into(),
+            artifact: Some(json!({"secret": 1})),
+            ..Default::default()
+        }),
+    ]);
+    model.generate(&request).await.unwrap();
+    let messages = &sent(&server).await["messages"];
+    assert_eq!(messages[0]["name"], "rules");
+    assert_eq!(messages[1]["name"], "ada");
+    assert_eq!(messages[2]["name"], "agent");
+    // As in LangChain's ChatOpenAI, tool messages carry neither name nor artifact.
+    assert_eq!(messages[3], json!({"role": "tool", "content": "done", "tool_call_id": "c"}));
 }

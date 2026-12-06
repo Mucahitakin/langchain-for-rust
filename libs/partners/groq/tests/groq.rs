@@ -73,9 +73,10 @@ async fn calls_tools_without_message_names() {
     .await;
     let earlier = ToolCall { id: "c0".into(), name: "add".into(), args: json!({}) };
     let request = ChatRequest::new(vec![
-        Message::human("h"),
+        Message::human("h").with_name("ada"),
         Message::Ai(AiMessage {
             content: vec![ContentBlock::ToolCall(earlier)],
+            name: Some("agent".into()),
             ..Default::default()
         }),
         Message::Tool(ToolMessage {
@@ -83,6 +84,7 @@ async fn calls_tools_without_message_names() {
             name: "add".into(),
             content: "0".into(),
             is_error: false,
+            artifact: None,
         }),
     ])
     .with_tools(vec![ToolDefinition {
@@ -99,7 +101,10 @@ async fn calls_tools_without_message_names() {
     let body = sent(&server).await;
     assert_eq!(body["tool_choice"], "required");
     assert_eq!(body["max_completion_tokens"], 9);
-    assert!(body["messages"][2].get("name").is_none());
+    // LangChain's ChatGroq sends no message names either.
+    for message in body["messages"].as_array().unwrap() {
+        assert!(message.get("name").is_none(), "{message}");
+    }
 }
 
 #[tokio::test]

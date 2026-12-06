@@ -51,6 +51,10 @@ pub struct Compatibility {
     pub stream_usage_option: bool,
     /// Adds the tool name to `tool` messages.
     pub tool_message_names: bool,
+    /// Sends the optional `name` of system, user and assistant messages, as
+    /// LangChain's `ChatOpenAI` does. Servers whose LangChain integration
+    /// leaves it out turn it off.
+    pub message_names: bool,
     /// Rewrites tool call ids the server would reject, for example ids written
     /// by another provider. It must be deterministic, because the same id is
     /// rewritten in the assistant message and in the tool result that answers it.
@@ -91,6 +95,7 @@ impl Compatibility {
             legacy_max_tokens: false,
             stream_usage_option: true,
             tool_message_names: false,
+            message_names: true,
             tool_call_ids: None,
             required_choice: "required",
             native_structured_output: true,

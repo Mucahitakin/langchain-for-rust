@@ -136,6 +136,9 @@ pub struct NextModel<'a> {
     pub(crate) chain: &'a [Arc<dyn Middleware>],
     /// Structured-answer tools, added after all middleware.
     pub(crate) respond: &'a [ToolDefinition],
+    /// The agent's name, set on the model's reply, Python's
+    /// `output.name = name` in `_execute_model_sync`.
+    pub(crate) name: Option<&'a str>,
 }
 
 impl NextModel<'_> {
@@ -158,7 +161,11 @@ impl NextModel<'_> {
         if !request.system.is_empty() {
             request.chat.messages.insert(0, Message::system(request.system.join("\n\n")));
         }
-        request.context.generate(&*request.model, &request.chat).await
+        let mut reply = request.context.generate(&*request.model, &request.chat).await?;
+        if let Some(name) = self.name.filter(|name| !name.is_empty()) {
+            reply.name = Some(name.to_owned());
+        }
+        Ok(reply)
     }
 }
 

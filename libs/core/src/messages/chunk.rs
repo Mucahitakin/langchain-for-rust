@@ -57,6 +57,9 @@ pub struct AiMessageChunk {
     /// Cumulative token counts; a later value replaces an earlier one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    /// Name of the author, once known; see [`AiMessage::name`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl AiMessageChunk {
@@ -87,6 +90,7 @@ impl From<AiMessage> for AiMessageChunk {
             model: message.model,
             stop_reason: message.stop_reason,
             usage: message.usage,
+            name: message.name,
         }
     }
 }
@@ -171,6 +175,7 @@ impl MessageAccumulator {
         m.model = chunk.model.or(m.model.take());
         m.stop_reason = chunk.stop_reason.or(m.stop_reason.take());
         m.usage = chunk.usage.or(m.usage);
+        m.name = chunk.name.or(m.name.take());
         Ok(())
     }
 

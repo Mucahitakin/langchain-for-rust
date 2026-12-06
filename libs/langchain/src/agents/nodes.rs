@@ -27,6 +27,11 @@ const MODEL: &str = "model";
 const AFTER: &str = "after_model";
 const TOOLS: &str = "tools";
 const FINISH: &str = "after_agent";
+/// Data key a tool sets to end the run after its step, Python's `jump_to`.
+pub(crate) const JUMP_KEY: &str = "jump_to";
+
+/// Names of the nodes of an agent, for interrupts before and after them.
+pub(crate) const NODES: [&str; 6] = [BEGIN, BEFORE, MODEL, AFTER, TOOLS, FINISH];
 
 /// Everything the steps need.
 pub(crate) struct Parts {
@@ -43,6 +48,10 @@ pub(crate) struct Parts {
     pub structured: Structured,
     /// Tools that give the structured answer, if the strategy uses tools.
     pub response_tools: Vec<ToolDefinition>,
+    /// The declared type of the run's context, with its name.
+    pub context_schema: Option<(std::any::TypeId, &'static str)>,
+    /// The agent's name, set on every reply of the model.
+    pub name: Option<String>,
 }
 
 /// Argument of one run of the tools node.
@@ -129,8 +138,15 @@ macro_rules! hooks {
 
 impl Parts {
     async fn begin(&self, state: Arc<AgentState>, context: Context) -> Step {
+        if let (Some((expected, name)), Some(given)) = (self.context_schema, context.context_any())
+            && (*given).type_id() != expected
+        {
+            return Err(langchain_core::Error::InvalidInput(format!(
+                "the agent's run context has to be a `{name}`"
+            )));
+        }
         // A structured answer belongs to the run that gave it.
-        let stale: Vec<&str> = [RESPONSE_KEY, RETRIES_KEY]
+        let stale: Vec<&str> = [RESPONSE_KEY, RETRIES_KEY, JUMP_KEY]
             .into_iter()
             .filter(|key| state.data.get(*key).is_some_and(|value| !value.is_null()))
             .collect();
@@ -155,6 +171,14 @@ impl Parts {
     }
 
     async fn before_model(&self, state: Arc<AgentState>, context: Context) -> Step {
+        // A tool asked to end the run, or every tool just run answers directly.
+        if state.data.get(JUMP_KEY).is_some_and(|jump| !jump.is_null()) {
+            let clear = AgentUpdate::default().set(JUMP_KEY, Value::Null)?;
+            return Ok(end(clear, Finish::Completed));
+        }
+        if self.returned_directly(&state) {
+            return Ok(end(AgentUpdate::default(), Finish::Completed));
+        }
         let limit = if state.run.model_calls >= self.limits.max_turns as u64 {
             Some(Finish::TurnLimit)
         } else if self.limits.max_total_tokens.is_some_and(|max| state.run.usage.total() >= max) {
@@ -170,6 +194,19 @@ impl Parts {
             Some(Jump::End) => end(hooked.update, Finish::Stopped),
             _ => Command::update(hooked.update).then(MODEL),
         })
+    }
+
+    /// Whether the last step ran tools and every one of them answers
+    /// directly, LangChain's `return_direct`.
+    fn returned_directly(&self, state: &AgentState) -> bool {
+        if !matches!(state.messages.last(), Some(Message::Tool(_))) {
+            return false;
+        }
+        let Some(reply) = state.last_reply() else {
+            return false;
+        };
+        let mut tools = reply.tool_calls().filter_map(|call| self.tools.get(&call.name)).peekable();
+        tools.peek().is_some() && tools.all(|tool| tool.return_direct())
     }
 
     async fn call_model(&self, state: Arc<AgentState>, context: Context) -> Step {
@@ -190,7 +227,8 @@ impl Parts {
             provider = %self.model.provider(),
             model = %self.model.model_name(),
         );
-        let reply = NextModel { chain: &self.middleware, respond: &self.response_tools }
+        let name = self.name.as_deref();
+        let reply = NextModel { chain: &self.middleware, respond: &self.response_tools, name }
             .run(request)
             .instrument(span)
             .await?;
@@ -243,7 +281,7 @@ impl Parts {
                 let retries = state.data.get(RETRIES_KEY).and_then(Value::as_u64).unwrap_or(0);
                 match strategy.judge(&calls, retries)? {
                     Judgement::Accepted { name, value, message } => {
-                        let mut messages = vec![Message::Tool(message)];
+                        let mut messages = vec![Message::Tool(*message)];
                         messages.extend(unanswered(&content).map(|(id, name)| {
                             let text = "not run: the run ended with the structured answer";
                             Message::Tool(failure(id, name, text.into()))
@@ -362,11 +400,20 @@ impl Parts {
             None => output.content,
         };
         let mut update = output.update;
+        if output.goto == Some(Jump::End) {
+            update = update.set(JUMP_KEY, "end")?;
+        }
         // Only tools that exist are counted; other names are made up by the model.
         if self.tools.contains_key(&name) {
             *update.work.tool_calls.entry(name.clone()).or_default() += 1;
         }
-        let result = ToolMessage { tool_call_id: id, name, content, is_error: output.is_error };
+        let result = ToolMessage {
+            tool_call_id: id,
+            name,
+            content,
+            is_error: output.is_error,
+            artifact: output.artifact,
+        };
         events.tool_ended(&result);
         update.messages.insert(0, result.into());
         Ok(update.into())
@@ -446,5 +493,11 @@ fn unanswered(content: &[ContentBlock]) -> impl Iterator<Item = (&str, &str)> {
 }
 
 fn failure(id: &str, name: &str, content: String) -> ToolMessage {
-    ToolMessage { tool_call_id: id.into(), name: name.into(), content, is_error: true }
+    ToolMessage {
+        tool_call_id: id.into(),
+        name: name.into(),
+        content,
+        is_error: true,
+        artifact: None,
+    }
 }

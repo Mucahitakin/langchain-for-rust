@@ -195,11 +195,11 @@ async fn falls_back_and_retries() {
 #[tokio::test]
 async fn personal_data_does_not_reach_the_model() {
     let model = fake(vec![echoes(&["reach c@d.org"]), says("done")]);
-    let pii = Pii::new(PiiKind::Email, PiiStrategy::Redact).unwrap();
+    let pii = Pii::new(PiiKind::Email, PiiStrategy::Redact).unwrap().apply_to_tool_results(true);
     let agent = Agent::builder(model.clone()).tool(echo()).middleware(pii).build().unwrap();
     let outcome = agent.run("I am a@b.com").await.unwrap();
-    assert_eq!(outcome.messages()[0].text(), "I am [email removed]");
-    assert_eq!(tool_texts(&model.requests()[1].messages), ["reach [email removed]"]);
+    assert_eq!(outcome.messages()[0].text(), "I am [REDACTED_EMAIL]");
+    assert_eq!(tool_texts(&model.requests()[1].messages), ["reach [REDACTED_EMAIL]"]);
 }
 
 #[tokio::test]

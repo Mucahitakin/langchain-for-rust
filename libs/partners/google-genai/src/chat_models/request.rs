@@ -118,7 +118,7 @@ impl<'a> WireRequest<'a> {
             .messages
             .iter()
             .filter_map(|message| match message {
-                Message::System { content } if !content.is_empty() => Some(text(content)),
+                Message::System { content, .. } if !content.is_empty() => Some(text(content)),
                 _ => None,
             })
             .collect();
@@ -174,7 +174,9 @@ fn contents<'a>(messages: &'a [Message], provider: &str) -> Vec<WireContent<'a>>
     for message in messages {
         let (role, parts) = match message {
             Message::System { .. } => continue,
-            Message::Human { content } => ("user", content.iter().filter_map(human_part).collect()),
+            Message::Human { content, .. } => {
+                ("user", content.iter().filter_map(human_part).collect())
+            }
             Message::Ai(reply) => ("model", model_parts(reply, provider)),
             Message::Tool(result) => ("user", vec![function_response(result)]),
         };

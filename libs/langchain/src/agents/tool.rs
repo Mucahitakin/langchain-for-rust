@@ -5,14 +5,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use langchain_core::tools::{Tool, ToolDefinition};
+use langchain_core::tools::{self, Tool, ToolCommand, ToolDefinition};
 use langchain_core::{Error, Result};
-use langgraph::Context;
+use langgraph::{Context, END, Store};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use super::middleware::Jump;
 use super::{AgentState, AgentUpdate};
 
 /// What a tool knows about the run it is part of.
@@ -43,6 +44,46 @@ impl ToolRuntime {
     {
         self.state.extra()
     }
+
+    /// The run's context, passed with
+    /// [`RunConfig::with_context`](langgraph::RunConfig::with_context),
+    /// if it is of type `C`; LangChain's `runtime.context`. See
+    /// [`AgentBuilder::context_schema`](super::AgentBuilder::context_schema).
+    pub fn run_context<C: 'static>(&self) -> Option<&C> {
+        self.context.context::<C>()
+    }
+
+    /// Long-term memory, if the agent or the graph around it has a store;
+    /// LangChain's `runtime.store`.
+    pub fn store(&self) -> Option<&Arc<dyn Store>> {
+        self.context.store()
+    }
+
+    /// Sends a custom event to whoever streams the run with
+    /// [`StreamMode::Custom`](langgraph::StreamMode::Custom); LangChain's
+    /// `runtime.stream_writer`.
+    pub fn write(&self, value: impl Serialize) -> Result<()> {
+        self.context.emit(value)
+    }
+
+    /// The runtime a plain [`Tool`] gets through
+    /// [`Tool::call_with_runtime`]: the state as an object with `messages`
+    /// and the entries of [`AgentState::data`], which hold the fields of the
+    /// state schema, like the state dictionary of a LangChain agent.
+    pub fn to_tool_runtime(&self) -> Result<tools::ToolRuntime> {
+        let state = Arc::new(state_json(&self.state)?);
+        Ok(self.context.tool_runtime(&self.call_id, state))
+    }
+}
+
+/// The state of an agent as LangChain shows it to tools.
+pub(crate) fn state_json(state: &AgentState) -> Result<Value> {
+    let mut object: Map<String, Value> =
+        state.data.iter().map(|(key, value)| (key.clone(), value.clone())).collect();
+    let messages = serde_json::to_value(&state.messages)
+        .map_err(|e| Error::InvalidInput(format!("the conversation is not JSON: {e}")))?;
+    object.insert("messages".into(), messages);
+    Ok(Value::Object(object))
 }
 
 /// Result of a tool.
@@ -54,8 +95,17 @@ pub struct ToolOutput {
     pub is_error: bool,
     /// Whether trying again could help.
     pub retryable: bool,
+    /// Data kept in the [`ToolMessage`](langchain_core::ToolMessage) but not
+    /// shown to the model, LangChain's `artifact` (a tool with
+    /// `response_format="content_and_artifact"` returns `(content, artifact)`).
+    pub artifact: Option<Value>,
     /// Change to the agent's state.
     pub update: AgentUpdate,
+    /// Where the agent goes after this step, like `goto` of a `Command` from
+    /// a tool: [`Jump::End`] finishes the run as completed, after the other
+    /// calls of the step, with the tool's answer as the last message;
+    /// [`Jump::Model`] is the usual next step.
+    pub goto: Option<Jump>,
 }
 
 impl ToolOutput {
@@ -64,17 +114,75 @@ impl ToolOutput {
         Self { content: content.into(), is_error: true, ..Self::default() }
     }
 
+    /// Also keeps an artifact in the answer; see [`artifact`](Self::artifact).
+    #[must_use]
+    pub fn with_artifact(mut self, artifact: Value) -> Self {
+        self.artifact = Some(artifact);
+        self
+    }
+
     /// Also changes the state.
     #[must_use]
     pub fn with_update(mut self, update: AgentUpdate) -> Self {
         self.update = update;
         self
     }
+
+    /// Also picks the next step; see [`goto`](Self::goto).
+    #[must_use]
+    pub fn with_goto(mut self, jump: Jump) -> Self {
+        self.goto = Some(jump);
+        self
+    }
+
+    /// Turns what a plain tool returned into an output: `update["messages"]`
+    /// are added after the answer, every other field of the update is set
+    /// (see [`AgentUpdate::set`]), and `goto` may name `"end"` (or
+    /// [`END`]) and `"model"`.
+    pub fn from_command(command: ToolCommand) -> Result<Self> {
+        let mut update = AgentUpdate::messages(command.extra_messages()?);
+        for (key, value) in command.update {
+            if key != "messages" {
+                update = update.set(key, value)?;
+            }
+        }
+        let mut goto = None;
+        for node in &command.goto {
+            let jump = match node.as_str() {
+                "end" | END => Jump::End,
+                "model" | "before_model" => Jump::Model,
+                other => {
+                    return Err(Error::InvalidInput(format!(
+                        "a tool of an agent can go to `end` or `model`, not `{other}`"
+                    )));
+                }
+            };
+            // Ending wins over going on.
+            if goto != Some(Jump::End) {
+                goto = Some(jump);
+            }
+        }
+        Ok(Self {
+            content: command.content,
+            is_error: command.is_error,
+            retryable: false,
+            artifact: command.artifact,
+            update,
+            goto,
+        })
+    }
 }
 
 impl From<String> for ToolOutput {
     fn from(content: String) -> Self {
         Self { content, ..Self::default() }
+    }
+}
+
+/// Content and artifact, LangChain's `response_format="content_and_artifact"`.
+impl From<(String, Value)> for ToolOutput {
+    fn from((content, artifact): (String, Value)) -> Self {
+        Self { content, artifact: Some(artifact), ..Self::default() }
     }
 }
 
@@ -93,6 +201,12 @@ pub trait AgentTool: Send + Sync {
     /// Whether the agent's time limit for tools does not apply, because the tool
     /// has limits of its own.
     fn unbounded(&self) -> bool {
+        false
+    }
+
+    /// Whether the run ends once this tool answered; see
+    /// [`Tool::return_direct`].
+    fn return_direct(&self) -> bool {
         false
     }
 
@@ -120,8 +234,13 @@ impl AgentTool for PlainTool {
         self.0.requires_approval()
     }
 
-    async fn call(&self, args: Value, _: ToolRuntime) -> Result<ToolOutput> {
-        self.0.call(args).await.map(ToolOutput::from)
+    fn return_direct(&self) -> bool {
+        self.0.return_direct()
+    }
+
+    async fn call(&self, args: Value, runtime: ToolRuntime) -> Result<ToolOutput> {
+        let runtime = runtime.to_tool_runtime()?;
+        ToolOutput::from_command(self.0.call_with_runtime(args, runtime).await?)
     }
 }
 
@@ -133,6 +252,7 @@ pub struct FnAgentTool {
     definition: ToolDefinition,
     handler: Handler,
     requires_approval: bool,
+    return_direct: bool,
 }
 
 impl FnAgentTool {
@@ -158,13 +278,20 @@ impl FnAgentTool {
             })
         });
         let definition = ToolDefinition::of::<A>(name, description)?;
-        Ok(Self { definition, handler, requires_approval: false })
+        Ok(Self { definition, handler, requires_approval: false, return_direct: false })
     }
 
     /// Requires approval before every call.
     #[must_use]
     pub fn with_approval(mut self) -> Self {
         self.requires_approval = true;
+        self
+    }
+
+    /// Ends the run once this tool answered; see [`Tool::return_direct`].
+    #[must_use]
+    pub fn with_return_direct(mut self) -> Self {
+        self.return_direct = true;
         self
     }
 }
@@ -177,6 +304,10 @@ impl AgentTool for FnAgentTool {
 
     fn requires_approval(&self, _: &Value) -> bool {
         self.requires_approval
+    }
+
+    fn return_direct(&self) -> bool {
+        self.return_direct
     }
 
     async fn call(&self, args: Value, runtime: ToolRuntime) -> Result<ToolOutput> {

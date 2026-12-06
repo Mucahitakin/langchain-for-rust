@@ -202,6 +202,7 @@ fn answer_calls(reply: &AiMessage, handoff: &str, target: &str) -> Vec<Message> 
                 name: name.clone(),
                 content,
                 is_error: !mine,
+                artifact: None,
             })
         })
         .collect()
@@ -309,7 +310,13 @@ fn hand_back(worker: &str, finish: Option<Finish>, task_id: &str) -> [Message; 2
             format!("{worker} stopped ({reason:?}) and transferred back to supervisor")
         }
     };
-    let result = ToolMessage { tool_call_id: id, name: BACK.into(), content, is_error: false };
+    let result = ToolMessage {
+        tool_call_id: id,
+        name: BACK.into(),
+        content,
+        is_error: false,
+        artifact: None,
+    };
     [Message::Ai(reply), Message::Tool(result)]
 }
 
@@ -331,6 +338,7 @@ pub(super) fn team_agent(
         graph,
         max_parallel_tools: AgentLimits::default().max_parallel_tools,
         state_schema: Arc::default(),
+        name: None,
     })
 }
 

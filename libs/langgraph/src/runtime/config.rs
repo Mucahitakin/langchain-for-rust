@@ -151,6 +151,17 @@ impl RunConfig {
         self
     }
 
+    /// The name given with [`with_run_name`](Self::with_run_name).
+    pub fn run_name(&self) -> Option<&str> {
+        self.run_name.as_deref()
+    }
+
+    /// The data given with [`with_context`](Self::with_context), whatever
+    /// its type.
+    pub fn context_any(&self) -> Option<&Arc<dyn Any + Send + Sync>> {
+        self.context.as_ref()
+    }
+
     /// Whether anyone receives events of the run besides a stream.
     pub(crate) fn has_callbacks(&self) -> bool {
         !self.callbacks.is_empty()

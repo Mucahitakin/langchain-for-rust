@@ -386,7 +386,7 @@ async fn redaction_hides_values_from_the_model_and_restores_them() {
         }
     }
     let first = model.requests()[0].messages[0].text();
-    assert_eq!(first, "Look up [REDACTED_EMPLOYEE_ID_1], ssn [ssn removed]");
+    assert_eq!(first, "Look up [REDACTED_EMPLOYEE_ID_1], ssn [REDACTED_SSN]");
 }
 
 // ---------------------------------------------------------------- moderation

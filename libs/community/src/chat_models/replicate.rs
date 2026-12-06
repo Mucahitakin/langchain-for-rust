@@ -141,6 +141,7 @@ impl Prediction {
             model: Some(model.to_owned()),
             stop_reason: Some(StopReason::EndTurn),
             usage,
+            name: None,
         })
     }
 }
@@ -388,9 +389,9 @@ fn flatten(messages: &[Message], separate_system: bool) -> Result<(Option<String
     let mut turns = Vec::new();
     for message in messages {
         match message {
-            Message::System { content } if separate_system => system.push(content.clone()),
-            Message::System { content } => turns.push(("System", content.clone())),
-            Message::Human { content } => turns.push(("Human", text_of(content)?)),
+            Message::System { content, .. } if separate_system => system.push(content.clone()),
+            Message::System { content, .. } => turns.push(("System", content.clone())),
+            Message::Human { content, .. } => turns.push(("Human", text_of(content)?)),
             Message::Ai(reply) => turns.push(("AI", reply.text())),
             Message::Tool(result) => turns.push(("Tool result", result.content.clone())),
         }

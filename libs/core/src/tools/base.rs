@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::{ToolCommand, ToolRuntime};
 use crate::utils::plain_schema;
 use crate::{Error, Result};
 
@@ -67,4 +68,23 @@ pub trait Tool: Send + Sync {
     /// Only the text of [`Error::Tool`] and [`Error::InvalidInput`] reaches the
     /// model; other errors are replaced by a generic message.
     async fn call(&self, args: Value) -> Result<String>;
+
+    /// Whether the agent ends its run once this tool answered, with the
+    /// tool's answer as the last message, LangChain's `return_direct`. The
+    /// run ends only when every call of the reply was to such a tool.
+    fn return_direct(&self) -> bool {
+        false
+    }
+
+    /// Runs the tool with access to the run that calls it, and may change
+    /// that run's state; see [`ToolCommand`]. Graph nodes and agents call
+    /// this; by default it calls [`call`](Self::call).
+    ///
+    /// Override it for a tool that reads the state, the run's context, or
+    /// the store, or that updates the state; [`call`](Self::call) then
+    /// usually runs it with [`ToolRuntime::default`].
+    async fn call_with_runtime(&self, args: Value, runtime: ToolRuntime) -> Result<ToolCommand> {
+        let _ = runtime;
+        self.call(args).await.map(ToolCommand::from)
+    }
 }

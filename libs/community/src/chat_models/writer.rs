@@ -32,6 +32,7 @@ const COMPAT: Compatibility = Compatibility {
     provider: PROVIDER,
     legacy_max_tokens: true,
     native_structured_output: false,
+    message_names: false,
     ..Compatibility::openai()
 };
 

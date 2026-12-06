@@ -531,8 +531,8 @@ async fn bash_needs_approval_and_keeps_its_session() {
         .build()
         .unwrap();
     let r = results(&agent.run("go").await.unwrap());
-    assert_eq!(r["show"], ("kept".into(), false));
-    assert_eq!(r["restart"].0, "The shell session was restarted.");
+    assert_eq!(r["show"], ("kept\n".into(), false));
+    assert_eq!(r["restart"].0, "Shell session restarted.");
     let _ = std::fs::remove_dir_all(dir);
 }
 

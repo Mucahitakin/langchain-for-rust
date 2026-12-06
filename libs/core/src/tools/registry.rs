@@ -106,6 +106,7 @@ impl ToolRegistry {
             name: call.name.clone(),
             content: self.limits.truncate(content),
             is_error,
+            artifact: None,
         }
     }
 }

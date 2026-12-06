@@ -217,3 +217,97 @@ async fn an_unchecked_criterion_is_not_a_pass() {
     assert_eq!(grader.requests().len(), 3);
     assert!(last_human(&grader.requests()[2].messages).contains("previous verdict judged 1"));
 }
+
+/// A plain agent with only the rubric middleware.
+fn plain_agent(
+    worker: Arc<FakeChatModel>,
+    rubric: RubricMiddleware,
+    limits: langchain::agents::AgentLimits,
+) -> langchain::Result<langchain::agents::Agent> {
+    let echo = langchain::tools::FnTool::new(
+        "echo",
+        "Echoes.",
+        |args: serde_json::Map<String, Value>| async move { Ok(Value::Object(args).to_string()) },
+    )?;
+    langchain::agents::create_agent(worker)
+        .tool(echo)
+        .middleware(rubric)
+        .limits(limits)
+        .checkpointer(Arc::new(InMemorySaver::new()))
+        .build()
+}
+
+#[tokio::test]
+async fn zero_iterations_fail_the_build() {
+    let rubric = RubricMiddleware::new(fake(Vec::new())).with_max_iterations(0);
+    let built = plain_agent(fake(Vec::new()), rubric, Default::default());
+    let error = built.err().unwrap().to_string();
+    assert!(error.contains("must be positive, got 0"), "{error}");
+}
+
+#[tokio::test]
+async fn a_run_that_hit_a_limit_is_graded_and_goes_on_with_the_next_input() {
+    let worker = fake(vec![calls(&[("echo", json!({"a": 1}))]), says("waves\non the\nsea")]);
+    let grader = fake(vec![needs_revision("No sea."), satisfied()]);
+    let limits = langchain::agents::AgentLimits { max_turns: 1, ..Default::default() };
+    let agent = plain_agent(worker.clone(), RubricMiddleware::new(grader.clone()), limits).unwrap();
+    let outcome = ask(&agent, Some(RUBRIC)).await;
+
+    // Graded, but not sent back past the limit.
+    assert_eq!(outcome.finish, Finish::TurnLimit);
+    assert_eq!(worker.requests().len(), 1);
+    let state: RubricState = outcome.extra().unwrap();
+    assert_eq!(state.status, Some(RubricStatus::NeedsRevision));
+    assert_eq!(state.iterations, 1);
+    assert!(outcome.messages().last().is_some_and(RubricMiddleware::is_feedback));
+
+    // The next input continues the same grading run.
+    let next = ask(&agent, None).await;
+    let after: RubricState = next.extra().unwrap();
+    assert_eq!(next.finish, Finish::Completed);
+    assert_eq!(after.status, Some(RubricStatus::Satisfied));
+    assert_eq!((after.iterations, after.grading_run_id), (2, state.grading_run_id));
+}
+
+/// Notes what the grader's state holds before each of its model calls.
+struct Counting(Arc<Mutex<Vec<u32>>>);
+
+#[async_trait::async_trait]
+impl langchain::agents::middleware::Middleware for Counting {
+    async fn before_model(
+        &self,
+        state: &langchain::agents::AgentState,
+        _: &langgraph::Context,
+    ) -> Result<langchain::agents::middleware::Hook> {
+        self.0.lock().unwrap().push(state.extra::<GraderNotes>()?.pass_index);
+        Ok(Default::default())
+    }
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+struct GraderNotes {
+    #[serde(default)]
+    pass_index: u32,
+}
+
+#[tokio::test]
+async fn the_grader_takes_middleware_state_and_prepared_messages() {
+    let calls_seen = Arc::new(Mutex::new(Vec::new()));
+    let grader = fake(vec![satisfied()]);
+    let rubric = RubricMiddleware::new(grader.clone())
+        .with_grader_middleware(Counting(Arc::clone(&calls_seen)))
+        .with_grader_state_schema::<GraderNotes>()
+        .with_grader_state(|_, iteration| Ok(GraderNotes { pass_index: iteration + 7 }))
+        .with_prepare_messages(|messages| {
+            messages.into_iter().filter(|m| !m.text().contains("secret")).collect()
+        });
+    let worker = fake(vec![says("the secret plan"), says("unused")]);
+    let agent = plain_agent(worker, rubric, Default::default()).unwrap();
+    let outcome = ask(&agent, Some(RUBRIC)).await;
+
+    assert_eq!(outcome.finish, Finish::Completed);
+    assert_eq!(*calls_seen.lock().unwrap(), [7]);
+    let prompt = last_human(&grader.requests()[0].messages);
+    assert!(prompt.contains("[user]\nWrite a poem"));
+    assert!(!prompt.contains("secret"));
+}

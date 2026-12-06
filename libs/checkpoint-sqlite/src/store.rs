@@ -6,8 +6,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use langchain_core::{Error, Result};
-use langgraph_checkpoint::store::index::{best_score, matches_filter, rank};
-use langgraph_checkpoint::{Item, PutOptions, SearchItem, SearchQuery, Store, StoreConfig};
+use langgraph_checkpoint::store::index::{
+    best_score, list_namespaces_in, literal_prefix, matches_filter, rank,
+};
+use langgraph_checkpoint::store::{validate_namespace_labels, validate_put, validate_search};
+use langgraph_checkpoint::{
+    Item, ListNamespacesOp, PutOptions, SearchItem, SearchQuery, Store, StoreConfig, TtlConfig,
+};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use serde_json::Value;
@@ -39,15 +44,17 @@ CREATE TABLE IF NOT EXISTS store_vectors (
 ) WITHOUT ROWID;";
 
 const COLUMNS: &str = "SELECT namespace, key, value, created_at_ms, updated_at_ms, ttl_ms
-    FROM store_items WHERE namespace >= ?1 AND (expires_at_ms IS NULL OR expires_at_ms > ?2)";
+    FROM store_items WHERE namespace >= ?1 AND (NOT ?2 OR expires_at_ms IS NULL OR expires_at_ms > ?3)";
 
 /// Keeps long-term memory in SQLite with the semantics of
 /// [`InMemoryStore`](langgraph_checkpoint::InMemoryStore). Cloning shares the
 /// connection.
 ///
-/// Filters and similarity are computed in Rust over every live item under the
+/// Filters and similarity are computed in Rust over every item under the
 /// prefix, so ranked or filtered searches take time linear in those items.
-/// Expired items are never returned; [`Store::sweep`] deletes them.
+/// Expired items are deleted by [`Store::sweep`] (or a
+/// [`TtlSweeper`](langgraph_checkpoint::TtlSweeper)); until then they are
+/// still returned unless [`TtlConfig::omit_expired`] is set, as in Python.
 #[derive(Clone)]
 pub struct SqliteStore {
     connection: Arc<Mutex<Connection>>,
@@ -94,6 +101,7 @@ impl Store for SqliteStore {
         value: Value,
         options: PutOptions,
     ) -> Result<()> {
+        validate_put(self, namespace, &value, options.ttl)?;
         let vectors = self.config.embed_value(&value, &options.index).await?;
         let now = self.config.now();
         let ttl = self.config.ttl_ms(options.ttl);
@@ -106,8 +114,6 @@ impl Store for SqliteStore {
                 .prepare_cached(
                     "INSERT INTO store_items VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)
                      ON CONFLICT (namespace, key) DO UPDATE SET
-                         created_at_ms = CASE WHEN store_items.expires_at_ms <= excluded.updated_at_ms
-                             THEN excluded.created_at_ms ELSE store_items.created_at_ms END,
                          value = excluded.value,
                          updated_at_ms = excluded.updated_at_ms,
                          ttl_ms = excluded.ttl_ms,
@@ -130,7 +136,9 @@ impl Store for SqliteStore {
                 .map_err(database)?;
             for (seq, vector) in vectors.iter().enumerate() {
                 let blob: Vec<u8> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
-                insert.execute(params![namespace, key, sql_int(seq as u64), blob]).map_err(database)?;
+                insert
+                    .execute(params![namespace, key, sql_int(seq as u64), blob])
+                    .map_err(database)?;
             }
             drop(insert);
             transaction.commit().map_err(database)
@@ -139,8 +147,19 @@ impl Store for SqliteStore {
     }
 
     async fn get(&self, namespace: &[String], key: &str) -> Result<Option<Item>> {
+        self.get_with(namespace, key, None).await
+    }
+
+    async fn get_with(
+        &self,
+        namespace: &[String],
+        key: &str,
+        refresh_ttl: Option<bool>,
+    ) -> Result<Option<Item>> {
+        validate_namespace_labels(namespace)?;
         let now = self.config.now();
-        let refresh = self.config.ttl.refresh_on_read;
+        let refresh = self.config.refresh(refresh_ttl);
+        let omit = self.config.ttl.omit_expired;
         let (encoded, key) = (encode(namespace), key.to_owned());
         run(&self.connection, move |connection| {
             let transaction = connection.transaction().map_err(database)?;
@@ -157,9 +176,7 @@ impl Store for SqliteStore {
                 .map_err(database)?;
             let Some((row, expires)) = row else { return Ok(None) };
             let expires: Option<i64> = expires;
-            if expires.is_some_and(|at| at <= sql_int(now)) {
-                delete_item(&transaction, &encoded, &key)?;
-                transaction.commit().map_err(database)?;
+            if omit && expires.is_some_and(|at| at <= sql_int(now)) {
                 return Ok(None);
             }
             if refresh {
@@ -172,6 +189,7 @@ impl Store for SqliteStore {
     }
 
     async fn delete(&self, namespace: &[String], key: &str) -> Result<()> {
+        validate_namespace_labels(namespace)?;
         let (namespace, key) = (encode(namespace), key.to_owned());
         run(&self.connection, move |connection| {
             let transaction = connection.transaction().map_err(database)?;
@@ -187,9 +205,11 @@ impl Store for SqliteStore {
     }
 
     async fn search_with(&self, query: &SearchQuery) -> Result<Vec<SearchItem>> {
+        validate_search(query)?;
         let vector = self.config.embed_query(query.query.as_deref()).await?;
-        let refresh = query.refresh_ttl.unwrap_or(self.config.ttl.refresh_on_read);
+        let refresh = self.config.refresh(query.refresh_ttl);
         let now = self.config.now();
+        let omit = self.config.ttl.omit_expired;
         let query = query.clone();
         run(&self.connection, move |connection| {
             let transaction = connection.transaction().map_err(database)?;
@@ -198,12 +218,16 @@ impl Store for SqliteStore {
             // Without filter or ranking the database can paginate by itself.
             let in_sql = query.filter.is_none() && vector.is_none();
             let mut sql = String::from(COLUMNS);
-            let mut args = vec![SqlValue::Blob(low), SqlValue::Integer(sql_int(now))];
+            let mut args = vec![
+                SqlValue::Blob(low),
+                SqlValue::Integer(i64::from(omit)),
+                SqlValue::Integer(sql_int(now)),
+            ];
             if let Some(high) = high {
-                sql.push_str(" AND namespace < ?3");
+                sql.push_str(" AND namespace < ?4");
                 args.push(SqlValue::Blob(high));
             }
-            sql.push_str(" ORDER BY namespace, key");
+            sql.push_str(" ORDER BY updated_at_ms DESC, namespace, key");
             if in_sql {
                 sql.push_str(&format!(" LIMIT ?{} OFFSET ?{}", args.len() + 1, args.len() + 2));
                 args.push(SqlValue::Integer(sql_int(query.limit as u64)));
@@ -235,7 +259,8 @@ impl Store for SqliteStore {
                 }
             }
             let found = if in_sql {
-                rank(candidates, false, 0, usize::MAX)
+                // Already ordered and cut by the database.
+                candidates.into_iter().map(|(item, score)| SearchItem { item, score }).collect()
             } else {
                 rank(candidates, vector.is_some(), query.offset, query.limit)
             };
@@ -251,6 +276,39 @@ impl Store for SqliteStore {
             Ok(found)
         })
         .await
+    }
+
+    async fn list_namespaces(&self, op: &ListNamespacesOp) -> Result<Vec<Vec<String>>> {
+        op.match_conditions.iter().try_for_each(|c| validate_namespace_labels(&c.path))?;
+        let now = sql_int(self.config.now());
+        let omit = self.config.ttl.omit_expired;
+        let low = encode(&literal_prefix(op));
+        let high = upper_bound(&low);
+        let encoded = run(&self.connection, move |connection| {
+            connection
+                .prepare_cached(
+                    "SELECT DISTINCT namespace FROM store_items
+                     WHERE namespace >= ?1 AND (?2 IS NULL OR namespace < ?2)
+                       AND (NOT ?3 OR expires_at_ms IS NULL OR expires_at_ms > ?4)
+                     ORDER BY namespace",
+                )
+                .and_then(|mut q| {
+                    q.query_map(params![low, high, omit, now], |row| row.get::<_, Vec<u8>>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .map_err(database)
+        })
+        .await?;
+        let namespaces = encoded.iter().map(|ns| decode(ns)).collect::<Result<Vec<_>>>()?;
+        Ok(list_namespaces_in(namespaces, op))
+    }
+
+    fn supports_ttl(&self) -> bool {
+        true
+    }
+
+    fn ttl_config(&self) -> Option<TtlConfig> {
+        Some(self.config.ttl)
     }
 
     async fn sweep(&self) -> Result<usize> {

@@ -1,0 +1,26 @@
+# A throwaway PostgreSQL with pgvector for this crate's tests.
+#
+#   docker compose -f libs/checkpoint-postgres/docker-compose.yml up -d --wait
+#   export LANGGRAPH_TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:55432/postgres
+#   cargo test -p langgraph-checkpoint-postgres
+#   docker compose -f libs/checkpoint-postgres/docker-compose.yml down
+#
+# Without LANGGRAPH_TEST_POSTGRES_URL the database tests print a note and
+# pass without running. Each test works in its own schema and drops it.
+# The credentials are for local testing only.
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:55432:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 30

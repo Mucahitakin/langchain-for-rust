@@ -67,6 +67,11 @@ pub struct AiMessage {
     /// Token counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    /// Optional name of the author, LangChain's `name`; an agent made with a
+    /// name sets it on its replies. Providers that support it (such as
+    /// OpenAI) send it with the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl AiMessage {

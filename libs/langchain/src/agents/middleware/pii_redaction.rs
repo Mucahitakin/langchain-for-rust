@@ -25,10 +25,15 @@ struct Rule {
 /// original values back where the model's reply uses the markers, in text and
 /// in tool call arguments.
 ///
+/// Python LangChain has no such middleware; this is the counterpart of
+/// LangChain.js's `piiRedactionMiddleware`. For Python's `PIIMiddleware` use
+/// [`Pii`].
+///
 /// The saved conversation keeps the original values; only the model never sees
 /// them. The same value gets the same marker within one model call. Rules added
 /// with [`rule_with`](Self::rule_with) instead apply a [`PiiStrategy`] that is
-/// not undone (and [`PiiStrategy::Block`] fails the call). This complements
+/// not undone, with the output formats of [`Pii`] (and
+/// [`PiiStrategy::Block`] fails the call). This complements
 /// [`Pii`], which changes the saved conversation. Values the model writes out
 /// in some other form are not found again.
 #[derive(Debug, Clone, Default)]
@@ -75,6 +80,7 @@ impl PiiRedaction {
     /// Adds a rule whose matches are changed by `strategy` and not restored.
     /// These rules apply before the restorable ones.
     pub fn rule_with(mut self, name: &str, pattern: &str, strategy: PiiStrategy) -> Result<Self> {
+        check_name(name)?;
         self.fixed.push(Pii::custom(name, pattern, strategy)?);
         Ok(self)
     }
@@ -161,12 +167,12 @@ impl PiiRedaction {
 
     fn redact_message(&self, message: &mut Message, markers: &mut Markers) -> Result<()> {
         match message {
-            Message::System { content } => {
+            Message::System { content, .. } => {
                 if let Cow::Owned(clean) = self.redact(content, markers)? {
                     *content = clean;
                 }
             }
-            Message::Human { content } => self.redact_blocks(content, markers)?,
+            Message::Human { content, .. } => self.redact_blocks(content, markers)?,
             Message::Ai(reply) => self.redact_blocks(&mut reply.content, markers)?,
             Message::Tool(result) => {
                 if let Cow::Owned(clean) = self.redact(&result.content, markers)? {

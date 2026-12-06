@@ -254,3 +254,65 @@ async fn each_message_of_a_saved_conversation_is_routed_on_its_own() {
     // The agent started afresh: it saw only the new question.
     assert_eq!(texts(&math_model.requests()[1].messages), ["2+2?"]);
 }
+
+#[tokio::test]
+async fn with_history_the_router_remembers_earlier_turns() {
+    let router_model = fake(vec![
+        classified(&[("github", "Which PRs touch auth?")]),
+        classified(&[("github", "Who reviewed PR #12?")]),
+    ]);
+    let (github_model, github) = specialist(vec![says("PR #12."), says("Ada did.")]);
+    let (_, notion) = specialist(vec![]);
+    let router = Router::new(router_model.clone())
+        .agent("github", "Code, issues, and pull requests.", github)
+        .agent("notion", "Internal documentation.", notion)
+        .with_history()
+        .checkpointer(Arc::new(InMemorySaver::new()))
+        .build()
+        .unwrap();
+    let thread = RunConfig::thread("t").unwrap();
+    let first = router.invoke(vec![Message::human("Which PRs touch auth?")], &thread).await;
+    assert_eq!(first.unwrap().text(), "PR #12.");
+    let second = router.invoke(vec![Message::human("Who reviewed it?")], &thread).await.unwrap();
+
+    assert_eq!(second.text(), "Ada did.");
+    assert_eq!(
+        texts(second.messages()),
+        ["Which PRs touch auth?", "PR #12.", "Who reviewed it?", "Ada did."]
+    );
+    // The first turn has no history; the second gets the earlier turn.
+    assert_eq!(texts(&github_model.requests()[0].messages), ["Which PRs touch auth?"]);
+    assert_eq!(
+        texts(&github_model.requests()[1].messages),
+        ["Which PRs touch auth?", "PR #12.", "Who reviewed PR #12?"]
+    );
+    let prompt = router_model.requests()[1].messages.last().unwrap().text();
+    assert!(prompt.contains("Earlier conversation"));
+    assert!(prompt.contains("PR #12."));
+    assert!(!router_model.requests()[0].messages.last().unwrap().text().contains("Earlier"));
+}
+
+#[tokio::test]
+async fn history_can_be_chosen_per_agent_and_classified_by_a_function() {
+    let (github_model, github) = specialist(vec![says("one"), says("two")]);
+    let router = Router::with_conversation_classifier(|messages| {
+        // Follow-ups go where the conversation already is.
+        let query = messages.last().map(Message::text).unwrap_or_default();
+        let query = if messages.len() > 1 { format!("{query} (follow-up)") } else { query };
+        Ok(vec![Classification::new("github", query)])
+    })
+    .agent("github", "Code.", github)
+    .select_history(|earlier, classification| {
+        assert_eq!(classification.agent, "github");
+        // Only the earlier user inputs.
+        earlier.iter().filter(|m| matches!(m, Message::Human { .. })).cloned().collect()
+    })
+    .checkpointer(Arc::new(InMemorySaver::new()))
+    .build()
+    .unwrap();
+    let thread = RunConfig::thread("t").unwrap();
+    let _ = router.invoke(vec![Message::human("a")], &thread).await.unwrap();
+    let second = router.invoke(vec![Message::human("b")], &thread).await.unwrap();
+    assert_eq!(second.text(), "two");
+    assert_eq!(texts(&github_model.requests()[1].messages), ["a", "b (follow-up)"]);
+}

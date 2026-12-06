@@ -149,6 +149,7 @@ async fn calls_tools_and_sends_results_back() {
             name: "weather".into(),
             content: "sunny".into(),
             is_error: false,
+            artifact: None,
         }),
     ])
     .with_tools(vec![tool()]);

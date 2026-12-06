@@ -79,7 +79,7 @@ impl Cache {
         let mut changed = false;
         let mut result = Vec::with_capacity(messages.len());
         for message in messages {
-            let Message::Human { content } = message else {
+            let Message::Human { content, name } = message else {
                 result.push(message.clone());
                 continue;
             };
@@ -107,7 +107,7 @@ impl Cache {
                     None => blocks.push(block.clone()),
                 }
             }
-            result.push(Message::Human { content: blocks });
+            result.push(Message::Human { content: blocks, name: name.clone() });
         }
         changed.then_some(result)
     }
@@ -120,7 +120,7 @@ impl Cache {
         run: Run<'_>,
     ) {
         for message in messages {
-            let Message::Human { content } = message else { continue };
+            let Message::Human { content, .. } = message else { continue };
             for block in content.iter_mut() {
                 let ContentBlock::Provider { provider, data } = block else { continue };
                 if provider != PROVIDER {

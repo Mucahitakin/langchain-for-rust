@@ -92,6 +92,7 @@ impl WireResponse {
             model: self.model,
             stop_reason: self.stop_reason.map(stop_reason),
             usage: self.usage.map(|u| u.total()),
+            name: None,
         }
     }
 }

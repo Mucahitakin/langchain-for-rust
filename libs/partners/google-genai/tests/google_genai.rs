@@ -59,6 +59,7 @@ fn result(id: &str, content: &str, is_error: bool) -> Message {
         name: "t".into(),
         content: content.into(),
         is_error,
+        artifact: None,
     })
 }
 
@@ -107,6 +108,7 @@ async fn sends_a_tool_conversation_and_replays_signatures() {
                     source: ImageSource::Url { url: "https://x.test/a.JPG?s=1".into() },
                 },
             ],
+            name: None,
         },
         Message::Ai(earlier),
         result("lc_0_ab", "fine", false),

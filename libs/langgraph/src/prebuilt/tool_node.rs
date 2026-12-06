@@ -8,12 +8,15 @@ use std::sync::Arc;
 use futures::future::{BoxFuture, Either, ready};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use langchain_core::messages::ToolMessage;
-use langchain_core::tools::{ToolLimits, ToolRegistry, visible_error};
+use langchain_core::tools::{ToolCommand, ToolLimits, ToolRegistry, ToolRuntime, visible_error};
 use langchain_core::{ContentBlock, Error, Message, Result, Tool, ToolCall};
+use langgraph_checkpoint::Store;
+use serde::Deserialize as _;
+use serde_json::{Map, Value};
 
 use super::MessagesState;
 use crate::graph::{END, State};
-use crate::runtime::Context;
+use crate::runtime::{Command, Context, Goto, Route};
 
 /// A state that holds a conversation, so that [`ToolNode`] and
 /// [`tools_condition`] can work with it.
@@ -23,6 +26,68 @@ pub trait HasMessages: State {
 
     /// An update that appends `messages` to the conversation.
     fn append_messages(messages: Vec<Message>) -> Self::Update;
+
+    /// The update for the changes tools of one step returned in
+    /// [`ToolCommand::update`], by field, with `messages` holding the answers
+    /// to the calls and the messages the tools added, in order.
+    ///
+    /// By default an update with only `messages` appends them, and any other
+    /// is deserialized from the fields into [`State::Update`]; override it
+    /// for a state whose update type has another shape.
+    fn from_tool_update(update: Map<String, Value>) -> Result<Self::Update> {
+        if update.keys().all(|key| key == "messages") {
+            let messages = match update.get("messages") {
+                Some(messages) => Vec::<Message>::deserialize(messages)
+                    .map_err(|e| Error::InvalidInput(format!("malformed messages: {e}")))?,
+                None => Vec::new(),
+            };
+            return Ok(Self::append_messages(messages));
+        }
+        serde_json::from_value(Value::Object(update)).map_err(|e| {
+            Error::InvalidInput(format!("a tool's update does not fit the state: {e}"))
+        })
+    }
+}
+
+/// What tools reach through a [`ToolRuntime`] given by a graph: the node's
+/// [`Context`], and through it the store and the thread, like `runtime.store`
+/// and `runtime.config` of LangChain's `ToolRuntime`.
+pub trait ToolRuntimeExt {
+    /// The context of the node that runs the tool, if a graph runs it.
+    fn graph_context(&self) -> Option<&Context>;
+
+    /// Long-term memory of the graph, if configured, like `InjectedStore`.
+    fn store(&self) -> Option<&Arc<dyn Store>> {
+        self.graph_context()?.store()
+    }
+
+    /// Identifier of the conversation, if it is saved.
+    fn thread_id(&self) -> Option<&str> {
+        self.graph_context()?.thread_id()
+    }
+}
+
+impl ToolRuntimeExt for ToolRuntime {
+    fn graph_context(&self) -> Option<&Context> {
+        self.host::<Context>()
+    }
+}
+
+/// The answer to one call by [`ToolNode`], with the changes its tool asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolAnswer {
+    /// Answers the call.
+    pub message: ToolMessage,
+    /// Further changes to the state, by field; see [`ToolCommand::update`].
+    pub update: Map<String, Value>,
+    /// Nodes to run next; see [`ToolCommand::goto`].
+    pub goto: Vec<String>,
+}
+
+impl ToolAnswer {
+    fn plain(message: ToolMessage) -> Self {
+        Self { message, update: Map::new(), goto: Vec::new() }
+    }
 }
 
 impl HasMessages for MessagesState {
@@ -85,9 +150,13 @@ impl fmt::Debug for ToolErrors {
 /// Started with [`Goto::send`](crate::Goto::send) and a [`ToolCall`] as
 /// argument, the node runs only that call, for one task per call.
 ///
-/// Tools of [`langchain_core`] return text only, so a tool cannot update
-/// other parts of the state or pick the next node; write a node of your own
-/// for that.
+/// Each tool gets a [`ToolRuntime`] with the state, the run's context, a
+/// stream writer, and the node's [`Context`] (see [`ToolRuntimeExt`]). A
+/// tool that returns a [`ToolCommand`] with changes, like a `Command` from a
+/// tool in LangGraph, has them applied with its answer
+/// (see [`HasMessages::from_tool_update`]), and the nodes in its `goto` run
+/// next as well. Two tools of one step may not set the same field, other
+/// than `messages`.
 ///
 /// The classic agent loop, a model that calls tools until it answers:
 ///
@@ -206,43 +275,94 @@ impl ToolNode {
 
     /// Answers the tool calls of the last message, which must be a model
     /// reply, or the call given as argument of the task. A reply without
-    /// calls gets no answers.
+    /// calls gets no answers. Changes the tools asked for are left out; see
+    /// [`answer_calls`](Self::answer_calls).
     pub async fn run<S: HasMessages>(&self, state: &S, ctx: &Context) -> Result<Vec<ToolMessage>> {
+        let answers = self.answer_calls(state, ctx).await?;
+        Ok(answers.into_iter().map(|answer| answer.message).collect())
+    }
+
+    /// Like [`run`](Self::run), keeping the changes each tool asked for.
+    pub async fn answer_calls<S: HasMessages>(
+        &self,
+        state: &S,
+        ctx: &Context,
+    ) -> Result<Vec<ToolAnswer>> {
+        let json =
+            Arc::new(serde_json::to_value(state).map_err(|e| Error::InvalidInput(e.to_string()))?);
         if ctx.task.arg.is_some() {
             let call: ToolCall = ctx.arg()?;
-            return self.run_blocks(vec![ContentBlock::ToolCall(call)], ctx).await;
+            return self.run_blocks(vec![ContentBlock::ToolCall(call)], json, ctx).await;
         }
         let Some(Message::Ai(reply)) = state.messages().last() else {
             return Err(Error::InvalidInput(
                 "the tool node needs a model reply as the last message".into(),
             ));
         };
-        self.run_blocks(reply.content.clone(), ctx).await
+        self.run_blocks(reply.content.clone(), json, ctx).await
     }
 
-    /// Answers these calls, in their order.
+    /// Answers these calls, in their order. The tools see a `null` state.
     pub async fn run_calls(&self, calls: Vec<ToolCall>, ctx: &Context) -> Result<Vec<ToolMessage>> {
-        self.run_blocks(calls.into_iter().map(ContentBlock::ToolCall).collect(), ctx).await
+        let blocks = calls.into_iter().map(ContentBlock::ToolCall).collect();
+        let answers = self.run_blocks(blocks, Arc::new(Value::Null), ctx).await?;
+        Ok(answers.into_iter().map(|answer| answer.message).collect())
+    }
+
+    /// Combines answers into the command of the node: one update with every
+    /// answer and change, and the nodes the tools asked for.
+    pub fn command<S: HasMessages>(answers: Vec<ToolAnswer>) -> Result<Command<S::Update>> {
+        let mut messages = Vec::new();
+        let mut fields = Map::new();
+        let mut goto = Vec::new();
+        for answer in answers {
+            let name = answer.message.name.clone();
+            messages.push(to_json(&Message::Tool(answer.message))?);
+            for (key, value) in answer.update {
+                if key == "messages" {
+                    match value {
+                        Value::Array(more) => messages.extend(more),
+                        Value::Null => {}
+                        other => messages.push(other),
+                    }
+                } else if fields.insert(key.clone(), value).is_some() {
+                    return Err(Error::InvalidInput(format!(
+                        "two tools of one step set the state field `{key}` (the second was `{name}`)"
+                    )));
+                }
+            }
+            for node in answer.goto {
+                if !goto.contains(&node) {
+                    goto.push(node);
+                }
+            }
+        }
+        fields.insert("messages".into(), Value::Array(messages));
+        let update = S::from_tool_update(fields)?;
+        Ok(Command::update(update).then(Route(goto.into_iter().map(Goto::Node).collect())))
     }
 
     async fn run_blocks(
         &self,
         blocks: Vec<ContentBlock>,
+        state: Arc<Value>,
         ctx: &Context,
-    ) -> Result<Vec<ToolMessage>> {
+    ) -> Result<Vec<ToolAnswer>> {
         let limit = self.max_concurrency.unwrap_or(ctx.scope.max_concurrency).max(1);
         let answers = blocks.into_iter().filter_map(|block| match block {
-            ContentBlock::ToolCall(call) => Some(Either::Left(self.answer(call, ctx))),
+            ContentBlock::ToolCall(call) => {
+                Some(Either::Left(self.answer(call, Arc::clone(&state), ctx)))
+            }
             ContentBlock::InvalidToolCall { id, name, error, .. } => {
                 let text = format!("Error: the arguments were not valid JSON: {error}");
-                Some(Either::Right(ready(Ok(failure(id, name, text)))))
+                Some(Either::Right(ready(Ok(ToolAnswer::plain(failure(id, name, text))))))
             }
             _ => None,
         });
         stream::iter(answers).buffered(limit).try_collect().await
     }
 
-    async fn answer(&self, call: ToolCall, ctx: &Context) -> Result<ToolMessage> {
+    async fn answer(&self, call: ToolCall, state: Arc<Value>, ctx: &Context) -> Result<ToolAnswer> {
         let Some(tool) = self.tools.get(&call.name) else {
             let known: Vec<&str> = self.tool_names().collect();
             let text = format!(
@@ -250,12 +370,21 @@ impl ToolNode {
                 call.name,
                 known.join(", ")
             );
-            return Ok(failure(call.id, call.name, text));
+            return Ok(ToolAnswer::plain(failure(call.id, call.name, text)));
         };
-        match ctx.call_tool(&**tool, &call, &self.limits).await {
-            Ok(content) => {
-                Ok(ToolMessage { tool_call_id: call.id, name: call.name, content, is_error: false })
-            }
+        let runtime = ctx.tool_runtime(&call.id, state);
+        match ctx.call_tool_with_runtime(&**tool, &call, &self.limits, runtime).await {
+            Ok(ToolCommand { content, is_error, artifact, update, goto }) => Ok(ToolAnswer {
+                message: ToolMessage {
+                    tool_call_id: call.id,
+                    name: call.name,
+                    content,
+                    is_error,
+                    artifact,
+                },
+                update,
+                goto,
+            }),
             Err(error @ (Error::Interrupted | Error::Handoff)) => Err(error),
             Err(error) => {
                 let text = match &self.errors {
@@ -266,30 +395,37 @@ impl ToolNode {
                     ToolErrors::Text(text) => text.clone(),
                     ToolErrors::With(make) => make(&call, &error),
                 };
-                Ok(failure(call.id, call.name, self.limits.truncate(text)))
+                Ok(ToolAnswer::plain(failure(call.id, call.name, self.limits.truncate(text))))
             }
         }
     }
 
     /// The node for [`StateGraph::add_node`](crate::StateGraph::add_node),
-    /// which appends the answers to the conversation.
+    /// which appends the answers to the conversation, applies the changes the
+    /// tools asked for, and runs the nodes they asked for; see
+    /// [`command`](Self::command).
+    #[allow(clippy::type_complexity)]
     pub fn node<S: HasMessages>(
         self,
-    ) -> impl Fn(Arc<S>, Context) -> BoxFuture<'static, Result<S::Update>> + Send + Sync + 'static
+    ) -> impl Fn(Arc<S>, Context) -> BoxFuture<'static, Result<Command<S::Update>>> + Send + Sync + 'static
     {
         let node = Arc::new(self);
         move |state: Arc<S>, ctx: Context| {
             let node = Arc::clone(&node);
             Box::pin(async move {
-                let answers = node.run(&*state, &ctx).await?;
-                Ok(S::append_messages(answers.into_iter().map(Message::Tool).collect()))
+                let answers = node.answer_calls(&*state, &ctx).await?;
+                Self::command::<S>(answers)
             })
         }
     }
 }
 
+fn to_json(message: &Message) -> Result<Value> {
+    serde_json::to_value(message).map_err(|e| Error::InvalidInput(e.to_string()))
+}
+
 fn failure(id: String, name: String, content: String) -> ToolMessage {
-    ToolMessage { tool_call_id: id, name, content, is_error: true }
+    ToolMessage { tool_call_id: id, name, content, is_error: true, artifact: None }
 }
 
 /// Whether the last message is a model reply with tool calls.

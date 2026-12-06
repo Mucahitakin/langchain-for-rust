@@ -8,7 +8,7 @@ use futures::StreamExt;
 use langchain_core::callbacks::{EventData, EventType};
 use langchain_core::language_models::collect_stream;
 use langchain_core::messages::{ToolCall, ToolMessage};
-use langchain_core::tools::ToolLimits;
+use langchain_core::tools::{ToolCommand, ToolLimits, ToolRuntime};
 use langchain_core::{AiMessage, ChatModel, ChatRequest, Document, Error, Result, Retriever, Tool};
 use langgraph_checkpoint::{CheckpointSaver, Interrupt, Store, Task, ThreadKey};
 use serde::Serialize;
@@ -165,6 +165,30 @@ impl Context {
         self.scope.context.as_deref()?.downcast_ref()
     }
 
+    /// Data passed with [`RunConfig::with_context`](super::RunConfig::with_context),
+    /// whatever its type.
+    pub fn context_any(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.scope.context.clone()
+    }
+
+    /// The [`ToolRuntime`] of a tool call this node runs: the call's
+    /// identifier, `state` as JSON, the run's context, a stream writer that
+    /// sends custom events like [`emit`](Self::emit), and this context as
+    /// host, so that the tool can reach the store through
+    /// [`ToolRuntimeExt`](crate::prebuilt::ToolRuntimeExt).
+    pub fn tool_runtime(&self, tool_call_id: &str, state: Arc<Value>) -> ToolRuntime {
+        let writer = self.clone();
+        ToolRuntime {
+            tool_call_id: tool_call_id.to_owned(),
+            state,
+            run_context: self.context_any(),
+            stream_writer: Some(Arc::new(move |value| {
+                let _ = writer.emit(value);
+            })),
+            host: Some(Arc::new(self.clone())),
+        }
+    }
+
     /// Long-term memory, if configured.
     pub fn store(&self) -> Option<&Arc<dyn Store>> {
         self.scope.store.as_ref()
@@ -224,6 +248,7 @@ impl Context {
             name: call.name.clone(),
             content: visible_text(error),
             is_error: true,
+            artifact: None,
         };
         if let Some(trace) = self.end_tool_run(&call.id) {
             let data =
@@ -262,6 +287,36 @@ impl Context {
                 name: call.name.clone(),
                 content: text.clone(),
                 is_error: false,
+                artifact: None,
+            }),
+            Err(error) => self.tool_failed(call, error),
+        }
+        result
+    }
+
+    /// Like [`call_tool`](Self::call_tool), through
+    /// [`Tool::call_with_runtime`], so that the tool can read `runtime` and
+    /// return changes to the state.
+    pub async fn call_tool_with_runtime(
+        &self,
+        tool: &dyn Tool,
+        call: &ToolCall,
+        limits: &ToolLimits,
+        runtime: ToolRuntime,
+    ) -> Result<ToolCommand> {
+        self.tool_started(call);
+        let result =
+            limits.guard(tool.call_with_runtime(call.args.clone(), runtime)).await.map(|mut c| {
+                c.content = limits.truncate(c.content);
+                c
+            });
+        match &result {
+            Ok(command) => self.tool_ended(&ToolMessage {
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
+                content: command.content.clone(),
+                is_error: command.is_error,
+                artifact: command.artifact.clone(),
             }),
             Err(error) => self.tool_failed(call, error),
         }

@@ -107,6 +107,7 @@ async fn sends_reasoning_back_during_a_tool_turn() {
             name: call.name,
             content: "sunny".into(),
             is_error: false,
+            artifact: None,
         }),
     ])
     .with_tools(vec![tool()]);

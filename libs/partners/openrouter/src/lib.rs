@@ -32,5 +32,6 @@ const COMPAT: Compatibility = Compatibility {
     provider: "openrouter",
     native_structured_output: false,
     reasoning_field: Some("reasoning"),
+    message_names: false,
     ..Compatibility::openai()
 };

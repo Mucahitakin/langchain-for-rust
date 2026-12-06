@@ -19,9 +19,11 @@ mod pii;
 mod pii_redaction;
 mod provider;
 mod provider_tool_search;
+mod redaction;
 mod retry;
 mod safety_guard;
 mod shell;
+mod shell_policy;
 mod summarization;
 mod todo;
 mod tokens;
@@ -53,9 +55,17 @@ pub use openai_moderation::{ModerationExit, OpenAiModeration};
 pub use pii::{Pii, PiiKind, PiiStrategy};
 pub use pii_redaction::PiiRedaction;
 pub use provider_tool_search::{AnthropicToolSearch, ProviderToolSearch};
+pub use redaction::{
+    PiiDetectionError, PiiDetector, PiiMatch, RedactionRule, RedactionStrategy, apply_strategy,
+    detect_credit_card, detect_email, detect_ip, detect_mac_address, detect_url,
+};
 pub use retry::{ModelRetry, ToolRetry};
 pub use safety_guard::SafetyGuard;
-pub use shell::{ExecutionPolicy, Shell};
+pub use shell::Shell;
+pub use shell_policy::{
+    CodexPlatform, CodexSandboxExecutionPolicy, DockerExecutionPolicy, ExecutionPolicy,
+    HostExecutionPolicy,
+};
 pub use summarization::{Archive, Summarization, transcript};
 pub use todo::{Todo, TodoList, TodoStatus};
 pub use tokens::{estimate_text_tokens, estimate_tokens};

@@ -1,5 +1,6 @@
 //! Putting an agent together.
 
+use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -50,6 +51,9 @@ pub struct AgentBuilder {
     response_format: Option<ResponseFormat>,
     /// The declared extra state, or why it cannot be one.
     state_schema: Option<std::result::Result<StateSchema, String>>,
+    /// The type of the run's context, with its name for errors.
+    context_schema: Option<(TypeId, &'static str)>,
+    name: Option<String>,
     options: CompileOptions,
 }
 
@@ -66,6 +70,8 @@ impl AgentBuilder {
             limits: AgentLimits::default(),
             response_format: None,
             state_schema: None,
+            context_schema: None,
+            name: None,
             options: CompileOptions::default(),
         }
     }
@@ -216,6 +222,48 @@ impl AgentBuilder {
         self
     }
 
+    /// Declares the type of the run's context, LangChain's `context_schema`:
+    /// data that is passed to each run with
+    /// [`RunConfig::with_context`](langgraph::RunConfig::with_context) and
+    /// never saved, such as the current user. Tools read it with
+    /// [`ToolRuntime::run_context`](super::ToolRuntime::run_context) (or
+    /// [`ToolRuntime::context`](langchain_core::tools::ToolRuntime::context)
+    /// for a plain tool) and middleware with
+    /// [`Context::context`](langgraph::Context::context). A run whose
+    /// context has another type fails; a run without one is allowed, as in
+    /// LangChain.
+    pub fn context_schema<C: Send + Sync + 'static>(mut self) -> Self {
+        self.context_schema = Some((TypeId::of::<C>(), std::any::type_name::<C>()));
+        self
+    }
+
+    /// Pauses the run before these steps, LangChain's `interrupt_before`;
+    /// continue with [`Agent::resume`](super::Agent::resume) and
+    /// [`Input::Continue`](langgraph::Input::Continue). The steps are
+    /// `before_agent`, `before_model`, `model`, `after_model`, `tools`, and
+    /// `after_agent`. Requires a checkpointer, here or in the graph around
+    /// the agent, and is ignored when the agent runs inside another graph.
+    pub fn interrupt_before<'a>(mut self, nodes: impl IntoIterator<Item = &'a str>) -> Self {
+        self.options.interrupt_before.extend(nodes.into_iter().map(str::to_owned));
+        self
+    }
+
+    /// Pauses the run after these steps, LangChain's `interrupt_after`; see
+    /// [`interrupt_before`](Self::interrupt_before).
+    pub fn interrupt_after<'a>(mut self, nodes: impl IntoIterator<Item = &'a str>) -> Self {
+        self.options.interrupt_after.extend(nodes.into_iter().map(str::to_owned));
+        self
+    }
+
+    /// Names the agent, LangChain's `name`: the name of its runs in events,
+    /// the metadata `lc_agent_name` of everything in them, and the
+    /// [`name`](langchain_core::AiMessage::name) of every reply of its model
+    /// (set before `wrap_model_call` middleware sees the reply, as in Python).
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
     /// Checks the settings and creates the agent.
     pub fn build(self) -> Result<Agent> {
         let mut state_schema = StateSchema::default();
@@ -248,6 +296,13 @@ impl AgentBuilder {
         if let Some(name) = self.approve_tools.keys().find(|name| !tools.contains_key(*name)) {
             return Err(Error::Config(format!("there is no tool `{name}` to approve")));
         }
+        let steps = self.options.interrupt_before.iter().chain(&self.options.interrupt_after);
+        if let Some(step) = steps.into_iter().find(|step| !nodes::NODES.contains(&step.as_str())) {
+            return Err(Error::Config(format!(
+                "an agent has no step `{step}` to interrupt; it has {}",
+                nodes::NODES.join(", ")
+            )));
+        }
         let names = tools.keys().map(String::as_str).collect();
         let structured = Structured::resolve(self.response_format, &*self.model, &names)?;
         let parts = Parts {
@@ -263,12 +318,15 @@ impl AgentBuilder {
             limits: self.limits,
             response_tools: structured.tools(),
             structured,
+            context_schema: self.context_schema,
+            name: self.name.clone(),
         };
         let graph = nodes::build(parts, self.options)?;
         Ok(Agent {
             graph,
             max_parallel_tools: self.limits.max_parallel_tools,
             state_schema: Arc::new(state_schema),
+            name: self.name,
         })
     }
 }

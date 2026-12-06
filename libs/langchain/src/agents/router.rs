@@ -94,11 +94,27 @@ pub fn router_results(state: &AgentState) -> Vec<RouteResult> {
 }
 
 type ClassifyFn = dyn Fn(&str) -> Result<Vec<Classification>> + Send + Sync;
+type ConversationFn = dyn Fn(&[Message]) -> Result<Vec<Classification>> + Send + Sync;
+type SelectFn = dyn Fn(&[Message], &Classification) -> Vec<Message> + Send + Sync;
 
 #[derive(Clone)]
 enum Classifier {
     Model { model: Arc<dyn ChatModel>, instructions: String },
     Function(Arc<ClassifyFn>),
+    Conversation(Arc<ConversationFn>),
+}
+
+/// What of the earlier conversation a [`Router`] passes on.
+#[derive(Clone, Default)]
+enum History {
+    /// Nothing: each input is routed on its own.
+    #[default]
+    Off,
+    /// The earlier inputs and answers, to the classifier and every agent.
+    All,
+    /// The earlier inputs and answers to the classifier, and what a function
+    /// picks to each agent.
+    Select(Arc<SelectFn>),
 }
 
 /// Reply of the classifying model.
@@ -117,6 +133,7 @@ struct Task {
 /// Settings shared by the nodes.
 struct Shared {
     classifier: Classifier,
+    history: History,
     descriptions: Vec<(String, String)>,
     single: bool,
     synthesizer: Option<Arc<dyn ChatModel>>,
@@ -135,13 +152,20 @@ struct Shared {
 ///
 /// * **Classify:** a model ([`Router::new`]) or a function
 ///   ([`Router::with_classifier`]) turns the latest user message into
-///   [`Classification`]s: which agent, and what to ask it. Each run is routed
-///   on its own; earlier messages are not sent to the classifier or the
-///   agents. A name that is not one of the agents fails the run.
+///   [`Classification`]s: which agent, and what to ask it. By default each
+///   run is routed on its own; earlier messages are not sent to the
+///   classifier or the agents. A name that is not one of the agents fails
+///   the run.
 /// * **Run:** each chosen agent runs on a new conversation that holds only its
 ///   question, as a separate task of the graph, so several run in parallel.
 ///   The router's checkpointer saves them too. Their answers are kept in the
 ///   data; see [`router_results`].
+/// * **History:** with a checkpointer and a thread, the router's own
+///   conversation keeps every input and final answer.
+///   [`with_history`](Self::with_history) makes it the router with full
+///   persistence of LangChain's docs: the classifier sees the earlier inputs
+///   and answers, and each agent gets them before its question;
+///   [`select_history`](Self::select_history) chooses per agent what it gets.
 /// * **Synthesize:** with one answer, that answer is the router's reply. With
 ///   several, the synthesizer model (by default the classifying model)
 ///   combines them; without one, they are listed one after another. With
@@ -156,6 +180,7 @@ pub struct Router {
     classifier: Classifier,
     agents: Vec<(String, String, Agent)>,
     single: bool,
+    history: History,
     synthesizer: Option<Arc<dyn ChatModel>>,
     synthesis_prompt: String,
     no_match: String,
@@ -179,11 +204,21 @@ impl Router {
         Self::with(Classifier::Function(Arc::new(classify)), None)
     }
 
+    /// Classifies with a function of the whole conversation, the latest
+    /// input last, for rule-based routing that takes earlier turns into
+    /// account. Usually combined with [`with_history`](Self::with_history).
+    pub fn with_conversation_classifier(
+        classify: impl Fn(&[Message]) -> Result<Vec<Classification>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with(Classifier::Conversation(Arc::new(classify)), None)
+    }
+
     fn with(classifier: Classifier, synthesizer: Option<Arc<dyn ChatModel>>) -> Self {
         Self {
             classifier,
             agents: Vec::new(),
             single: false,
+            history: History::Off,
             synthesizer,
             synthesis_prompt: SYNTHESIS_PROMPT.to_owned(),
             no_match: NO_MATCH.to_owned(),
@@ -218,6 +253,29 @@ impl Router {
     /// is for. A classification with another number of agents fails the run.
     pub fn single(mut self) -> Self {
         self.single = true;
+        self
+    }
+
+    /// Keeps the router's state across turns and uses it, the router with
+    /// full persistence of LangChain's docs: the classifying model sees the
+    /// earlier inputs and answers of the conversation, and each agent gets
+    /// them before its question, so follow-up questions can refer to earlier
+    /// turns. Needs a [`checkpointer`](Self::checkpointer) (here or in a
+    /// graph around the router) and the same thread for every turn.
+    pub fn with_history(mut self) -> Self {
+        self.history = History::All;
+        self
+    }
+
+    /// Like [`with_history`](Self::with_history), choosing which earlier
+    /// messages each agent gets, as context engineering: `select` gets the
+    /// earlier inputs and answers, oldest first, and the classification of
+    /// the agent, and returns the messages to put before its question.
+    pub fn select_history(
+        mut self,
+        select: impl Fn(&[Message], &Classification) -> Vec<Message> + Send + Sync + 'static,
+    ) -> Self {
+        self.history = History::Select(Arc::new(select));
         self
     }
 
@@ -264,6 +322,7 @@ impl Router {
         unique(&names)?;
         let shared = Arc::new(Shared {
             classifier: self.classifier,
+            history: self.history.clone(),
             descriptions: self.agents.iter().map(|(n, d, _)| (n.clone(), d.clone())).collect(),
             single: self.single,
             synthesizer: self.synthesizer,
@@ -284,8 +343,8 @@ impl Router {
             .add_edge(START, CLASSIFY)
             .add_edge(SYNTHESIZE, END);
         for (name, _, agent) in self.agents {
-            graph =
-                graph.add_node(name.clone(), node(name.clone(), agent)).add_edge(&name, SYNTHESIZE);
+            let node = node(name.clone(), agent, self.history.clone());
+            graph = graph.add_node(name.clone(), node).add_edge(&name, SYNTHESIZE);
         }
         team_agent(graph, self.checkpointer)
     }
@@ -297,18 +356,38 @@ type Node = Box<
         + Sync,
 >;
 
-fn node(name: String, agent: Agent) -> Node {
-    let (name, agent) = (Arc::new(name), Arc::new(agent));
-    Box::new(move |_, context| {
-        let (name, agent) = (Arc::clone(&name), Arc::clone(&agent));
-        Box::pin(async move { run_agent(&name, &agent, context).await })
+fn node(name: String, agent: Agent, history: History) -> Node {
+    let (name, agent, history) = (Arc::new(name), Arc::new(agent), Arc::new(history));
+    Box::new(move |state, context| {
+        let (name, agent, history) = (Arc::clone(&name), Arc::clone(&agent), Arc::clone(&history));
+        Box::pin(async move { run_agent(&name, &agent, &history, &state, context).await })
     })
 }
 
+/// The router's conversation before the latest user message.
+fn earlier(messages: &[Message]) -> &[Message] {
+    let latest = messages.iter().rposition(|m| matches!(m, Message::Human { .. }));
+    &messages[..latest.unwrap_or(messages.len())]
+}
+
 /// Runs one agent on its question.
-async fn run_agent(name: &str, agent: &Agent, context: Context) -> Result<Command<AgentUpdate>> {
+async fn run_agent(
+    name: &str,
+    agent: &Agent,
+    history: &History,
+    state: &AgentState,
+    context: Context,
+) -> Result<Command<AgentUpdate>> {
     let task: Task = context.arg()?;
-    let input = Agent::new_run(vec![Message::human(task.query.clone())]);
+    let mut messages = match history {
+        History::Off => Vec::new(),
+        History::All => earlier(&state.messages).to_vec(),
+        History::Select(select) => {
+            select(earlier(&state.messages), &Classification::new(name, task.query.clone()))
+        }
+    };
+    messages.push(Message::human(task.query.clone()));
+    let input = Agent::new_run(messages);
     let done = context.invoke(agent.graph(), name, input).await?;
     let result = RouteResult {
         agent: name.to_owned(),
@@ -333,10 +412,16 @@ impl Shared {
             .map(Message::text)
             .ok_or_else(|| Error::InvalidInput("the router needs a user message".into()))?;
         let mut work = Counters::default();
+        let earlier = match self.history {
+            History::Off => &[][..],
+            History::All | History::Select(_) => earlier(&state.messages),
+        };
         let classifications = match &self.classifier {
             Classifier::Function(classify) => classify(&query)?,
+            Classifier::Conversation(classify) => classify(&state.messages)?,
             Classifier::Model { model, instructions } => {
-                let reply = model.generate(&self.classify_request(&query, instructions)).await?;
+                let request = self.classify_request(&query, earlier, instructions);
+                let reply = model.generate(&request).await?;
                 if let Some(usage) = reply.usage {
                     work.usage.accumulate(usage);
                 }
@@ -373,7 +458,12 @@ impl Shared {
         Ok(if gotos.is_empty() { command.then(SYNTHESIZE) } else { command.then(gotos) })
     }
 
-    fn classify_request(&self, query: &str, instructions: &str) -> ChatRequest {
+    fn classify_request(
+        &self,
+        query: &str,
+        earlier: &[Message],
+        instructions: &str,
+    ) -> ChatRequest {
         let mut system = format!(
             "{CLASSIFY_PROMPT} {}",
             if self.single { SINGLE_PROMPT } else { MULTIPLE_PROMPT }
@@ -386,6 +476,22 @@ impl Shared {
             let _ = writeln!(prompt, "- {name}: {description}");
         }
         // JSON keeps the message from imitating the structure of the prompt.
+        if !earlier.is_empty() {
+            let turns: Vec<Value> = earlier
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Human { .. } => Some(json!({"role": "user", "text": message.text()})),
+                    Message::Ai(reply) => Some(json!({"role": "assistant", "text": reply.text()})),
+                    _ => None,
+                })
+                .collect();
+            let _ = write!(
+                prompt,
+                "\nEarlier conversation, oldest first (JSON; use it to understand the \
+                 message, and write each question so that it stands on its own): {}\n",
+                Value::from(turns)
+            );
+        }
         let _ = write!(prompt, "\nMessage (JSON string): {}", Value::from(query));
         let names: Vec<&str> = self.descriptions.iter().map(|(name, _)| name.as_str()).collect();
         let schema = json!({

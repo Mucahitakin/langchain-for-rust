@@ -11,8 +11,9 @@ pub use checkpoint::{
     TaskProgress, ThreadKey,
 };
 pub use store::{
-    Clock, InMemoryStore, IndexConfig, Indexing, Item, PutOptions, SearchItem, SearchQuery, Store,
-    StoreConfig, Ttl, TtlConfig,
+    AsyncBatchedStore, Clock, GetOp, InMemoryStore, IndexConfig, Indexing, Item, ListNamespacesOp,
+    MatchCondition, NamespaceMatchType, Op, OpResult, PutOp, PutOptions, SearchItem, SearchOp,
+    SearchQuery, Store, StoreConfig, Ttl, TtlConfig, TtlSweeper,
 };
 
 use std::time::{SystemTime, UNIX_EPOCH};

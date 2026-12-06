@@ -250,9 +250,17 @@ fn plain<'a>(role: &'static str, text: Cow<'a, str>) -> WireMessage<'a> {
 }
 
 fn wire_message<'a>(message: &'a Message, compat: &Compatibility) -> WireMessage<'a> {
+    let mut wire = wire_message_body(message, compat);
+    if compat.message_names && !matches!(message, Message::Tool(_)) {
+        wire.name = message.name();
+    }
+    wire
+}
+
+fn wire_message_body<'a>(message: &'a Message, compat: &Compatibility) -> WireMessage<'a> {
     match message {
-        Message::System { content } => plain("system", content.into()),
-        Message::Human { content } => match content.as_slice() {
+        Message::System { content, .. } => plain("system", content.into()),
+        Message::Human { content, .. } => match content.as_slice() {
             [ContentBlock::Text { text }] => plain("user", text.into()),
             blocks => WireMessage {
                 content: Some(Content::Parts(blocks.iter().filter_map(part).collect())),

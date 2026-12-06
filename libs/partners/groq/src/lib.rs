@@ -29,5 +29,6 @@ const COMPAT: Compatibility = Compatibility {
     provider: "groq",
     native_structured_output: false,
     reasoning_field: Some("reasoning"),
+    message_names: false,
     ..Compatibility::openai()
 };

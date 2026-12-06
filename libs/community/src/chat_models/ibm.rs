@@ -60,6 +60,7 @@ const COMPAT: Compatibility = Compatibility {
     stream_usage_option: false,
     native_structured_output: false,
     tool_choice_option: true,
+    message_names: false,
     ..Compatibility::openai()
 };
 

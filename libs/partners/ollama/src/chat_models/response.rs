@@ -93,7 +93,7 @@ impl WireResponse {
             content.push(ContentBlock::text(self.message.content));
         }
         content.extend(self.message.tool_calls.into_iter().flatten().map(Call::into_block));
-        Ok(AiMessage { content, id: None, model: self.model, stop_reason, usage })
+        Ok(AiMessage { content, id: None, model: self.model, stop_reason, usage, name: None })
     }
 }
 
@@ -130,6 +130,7 @@ impl ChunkDecoder for Decoder {
             model: wire.model,
             stop_reason,
             usage,
+            name: None,
         }))
     }
 

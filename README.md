@@ -313,8 +313,8 @@ cargo run --release -p langchain --example speed
 - Dosya araçları verilen klasörün dışına çıkamaz; `..`, sürücü adları ve linkler reddedilir.
 - Komut çalıştırma kapalıdır. Açılırsa (`UnsandboxedShell`, `Shell` middleware'i) her komut
   onay ister; `Shell` varsayılan olarak ortam değişkenlerinden yalnızca güvenli birkaçını
-  aktarır. İkisi de sandbox değildir: onaylanan komut, kullanıcının yapabildiği her şeyi
-  yapabilir.
+  aktarır. Host modunda sandbox yoktur: onaylanan komut, kullanıcının yapabildiği her şeyi
+  yapabilir. Yalıtım için `DockerExecutionPolicy` kullanın.
 - Agent'ın tur, token ve paralellik sınırları vardır. Yarım kalan yanıttaki araçlar çalışmaz.
 
 Sizin sağlamanız gerekenler:
@@ -415,13 +415,32 @@ denenmedi. Sunucu gerektiren testler `LANGCHAIN_TEST_*_URL` değişkenleri veril
 
 Bunlar da yalnızca sahte sunucuyla test edildi.
 
+## Python eşitliği turu
+
+- **Store** (`langgraph.store` referansına göre): `$eq/$ne/$gt/$gte/$lt/$lte` filtreleri, `TtlConfig`
+  (`omit_expired`, `refresh_on_read`) ve `TtlSweeper`, `list_namespaces` (`MatchCondition`,
+  `max_depth`), `batch` ve `GetOp`/`PutOp`/`SearchOp`/`ListNamespacesOp`, alan yolları (`a.b`,
+  `arr[*].x`), `AsyncBatchedStore`. Postgres'te `AnnIndexConfig` (HNSW, IVFFlat, `halfvec`) ve
+  `DistanceType`. Postgres testleri `libs/checkpoint-postgres/docker-compose.yml` ile gerçek
+  pgvector'e karşı çalışır (`LANGGRAPH_TEST_POSTGRES_URL`).
+- **Shell:** `HostExecutionPolicy`, `DockerExecutionPolicy` (ağ kapalı, isteğe bağlı salt okunur kök,
+  CPU/bellek sınırı), `CodexSandboxExecutionPolicy`; `RedactionRule`, açılış/kapanış komutları,
+  `powershell()`. Docker testleri `LANGCHAIN_TEST_DOCKER=1` ile gerçek konteynerde çalışır.
+  `ClaudeBash` aynı politikaları kullanır.
+- **Araçlar:** her araç `ToolRuntime` (durum, context, store, yazıcı) görebilir ve `ToolCommand` ile
+  durum güncellemesi, `goto` ve artifact döndürebilir; `return_direct`, `content_and_artifact`.
+- **Agent:** `interrupt_before` / `interrupt_after`, `name` (cevaplara yazılır), `context_schema`;
+  mesajlarda `name`, `ToolMessage.artifact`. `Pii` çıktıları Python'la aynıdır (`[REDACTED_EMAIL]`,
+  SHA-256 hash). Router geçmişli kullanım (`with_history`), Rubric'te grader middleware/durum
+  seçenekleri.
+
 ## Henüz yok
 
-- **langgraph:** Düğüm önbelleği yalnızca bellekte tutulur. Postgres crate'i gerçek bir
-  veritabanına karşı henüz test edilmedi (`LANGGRAPH_TEST_POSTGRES_URL` ile çalışır). Store filtreleri yalnızca eşitlik destekler; süresi dolanlar `sweep()` ile silinir.
+- **langgraph:** Düğüm önbelleği yalnızca bellekte tutulur. Store'da `PoolConfig.min_size` yok;
+  `embed` sağlayıcı adı olarak değil `Embeddings` nesnesi olarak verilir.
 - **langchain:** LangSmith'e gönderim (izleme `tracing` ve `CallbackHandler` ile yapılır).
-  Araçlar durum güncellemesi (`Command`) yalnızca `AgentTool` ile döndürebilir; düz `Tool`
-  sadece metin döndürür. `Shell` yalnızca bilgisayarın kendisinde çalışır (Docker yok).
+  `Pii` akan token'ları gizlemez (Python'daki stream transformer karşılığı yok); MCP araçlarının
+  `structuredContent`'i artifact olarak değil metin içinde döner.
 - **langchain-community:** JS paketinde olup burada olmayanlar var (Apify, Figma, GitBook, Google
   Places/Scholar/Trends, SearchApi vb.); tarayıcı gerektiren yükleyiciler eklenmeyecek.
 - **deepagents:** hazır sandbox sağlayıcıları (Modal, Daytona, E2B vb.); `SandboxBackend` ve

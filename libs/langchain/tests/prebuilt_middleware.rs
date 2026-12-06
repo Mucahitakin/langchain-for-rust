@@ -144,7 +144,7 @@ fn token_of(text: &str) -> &str {
 }
 
 #[tokio::test]
-async fn hash_tokens_are_stable_within_an_agent_and_differ_across_agents() {
+async fn hash_tokens_are_the_sha256_of_the_value_as_in_python() {
     let run = |main: Arc<FakeChatModel>| async move {
         let pii = Pii::new(PiiKind::Email, PiiStrategy::Hash).unwrap();
         agent_with(main, pii).run("mail a@b.com or a@b.com, not c@d.com").await.unwrap()
@@ -153,34 +153,34 @@ async fn hash_tokens_are_stable_within_an_agent_and_differ_across_agents() {
     let first = run(main).await;
     let text = first.messages()[0].text();
     assert!(!text.contains("a@b.com"));
+    // hashlib.sha256(b"a@b.com").hexdigest()[:8], and the same for c@d.com.
     let token = token_of(&text);
-    assert_eq!(token.len(), "<email_hash:12345678>".len());
+    assert_eq!(token, "<email_hash:fb98d44a>");
     assert_eq!(text.matches(token).count(), 2);
-    assert_eq!(text.matches("<email_hash:").count(), 3);
+    assert!(text.contains("<email_hash:d10560d1>"));
 
+    // The same in every agent and every run.
     let second = run(fake(vec![says("done")])).await;
-    assert_ne!(token_of(&second.messages()[0].text()), token);
-
-    // Clones share the key, so they agree.
-    let pii = Pii::new(PiiKind::Email, PiiStrategy::Hash).unwrap();
-    let copy = pii.clone();
-    assert_eq!(pii.clean("x@y.org").unwrap(), copy.clean("x@y.org").unwrap());
+    assert_eq!(token_of(&second.messages()[0].text()), token);
 }
 
 #[tokio::test]
 async fn custom_detectors_redact_tool_results_and_replies() {
     let phone = r"\b\d{3}-\d{4}\b";
     let main = fake(vec![calls(&["alpha"], "555-9876"), says("call 555-1234")]);
-    let pii = Pii::custom("phone", phone, PiiStrategy::Redact).unwrap().apply_to_output(true);
+    let pii = Pii::custom("phone", phone, PiiStrategy::Redact)
+        .unwrap()
+        .apply_to_output(true)
+        .apply_to_tool_results(true);
     let mut builder = Agent::builder(main.clone());
     let leaky =
         FnTool::new("alpha", "", |args: Text| async move { Ok(format!("dial {}", args.text)) });
     builder = builder.tool(leaky.unwrap());
     let agent = builder.middleware(pii).build().unwrap();
     let outcome = agent.run("my number is 555-0000").await.unwrap();
-    assert_eq!(outcome.messages()[0].text(), "my number is [phone removed]");
-    assert_eq!(tool_texts(&main.requests()[1].messages), ["dial [phone removed]"]);
-    assert_eq!(outcome.text(), "call [phone removed]");
+    assert_eq!(outcome.messages()[0].text(), "my number is [REDACTED_PHONE]");
+    assert_eq!(tool_texts(&main.requests()[1].messages), ["dial [REDACTED_PHONE]"]);
+    assert_eq!(outcome.text(), "call [REDACTED_PHONE]");
 
     // Each place can be switched off.
     let main = fake(vec![calls(&["alpha"], "x"), says("done")]);
@@ -192,6 +192,8 @@ async fn custom_detectors_redact_tool_results_and_replies() {
     assert_eq!(outcome.messages()[0].text(), "beta ran");
     assert_eq!(tool_texts(outcome.messages()), ["alpha ran"]);
 
-    assert!(Pii::custom("bad name", "x", PiiStrategy::Redact).is_err());
+    // Any type name works, as in Python; unknown built-in types do not.
+    assert!(Pii::custom("bad name", "x", PiiStrategy::Redact).is_ok());
+    assert!(Pii::new("phone", PiiStrategy::Redact).is_err());
     assert!(Pii::custom("big", r"(?:\w{100}){100}", PiiStrategy::Redact).is_err());
 }

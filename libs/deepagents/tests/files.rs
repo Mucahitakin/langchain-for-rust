@@ -249,7 +249,7 @@ async fn images_are_shown_after_the_tool_results() {
     assert!(results[1].starts_with("! ") && results[1].contains("not a PNG"), "{results:?}");
 
     let sent = &model.requests()[1].messages;
-    let Message::Human { content } = sent.last().unwrap() else { panic!("expected the image") };
+    let Message::Human { content, .. } = sent.last().unwrap() else { panic!("expected the image") };
     let image = content.iter().find_map(|block| match block {
         langchain::ContentBlock::Image { source } => Some(source.clone()),
         _ => None,

@@ -133,6 +133,7 @@ impl WireResponse {
             model: self.model,
             stop_reason: stop,
             usage: self.usage.map(Into::into),
+            name: None,
         })
     }
 }

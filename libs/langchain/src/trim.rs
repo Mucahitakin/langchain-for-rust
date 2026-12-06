@@ -191,6 +191,7 @@ mod tests {
             name: "t".into(),
             content: "ok".into(),
             is_error: false,
+            artifact: None,
         })
     }
 

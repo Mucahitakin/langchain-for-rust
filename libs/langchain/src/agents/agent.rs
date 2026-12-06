@@ -21,6 +21,7 @@ pub struct Agent {
     pub(super) graph: Graph<AgentState>,
     pub(super) max_parallel_tools: usize,
     pub(super) state_schema: Arc<StateSchema>,
+    pub(super) name: Option<String>,
 }
 
 /// Starts describing an agent around a chat model, LangChain's `createAgent`
@@ -174,6 +175,11 @@ impl Agent {
         &self.state_schema
     }
 
+    /// The name given with [`AgentBuilder::name`].
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
     /// The graph behind the agent, for state, history, and nesting.
     pub fn graph(&self) -> &Graph<AgentState> {
         &self.graph
@@ -181,7 +187,17 @@ impl Agent {
 
     /// Turns are limited by the agent itself, so steps need no limit.
     fn config(&self, config: &RunConfig) -> RunConfig {
-        config.clone().with_step_limit(usize::MAX).with_max_concurrency(self.max_parallel_tools)
+        let mut config = config
+            .clone()
+            .with_step_limit(usize::MAX)
+            .with_max_concurrency(self.max_parallel_tools);
+        if let Some(name) = &self.name {
+            if config.run_name().is_none() {
+                config = config.with_run_name(name.clone());
+            }
+            config = config.with_metadata("lc_agent_name", name.clone());
+        }
+        config
     }
 }
 

@@ -40,6 +40,7 @@ fn result(id: &str, is_error: bool) -> Message {
         name: "t".into(),
         content: "r".into(),
         is_error,
+        artifact: None,
     })
 }
 

@@ -30,6 +30,18 @@
 //! Data is not encrypted at rest by this crate; protect the database like the
 //! conversations themselves, and connect over TLS (`sslmode=require`) when the
 //! server is not on the same machine.
+//!
+//! # Testing
+//!
+//! The tests that need a database read its URL from
+//! `LANGGRAPH_TEST_POSTGRES_URL` and pass without running when it is unset.
+//! `docker-compose.yml` in this crate starts a suitable server with pgvector:
+//!
+//! ```text
+//! docker compose -f libs/checkpoint-postgres/docker-compose.yml up -d --wait
+//! LANGGRAPH_TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:55432/postgres //!     cargo test -p langgraph-checkpoint-postgres
+//! docker compose -f libs/checkpoint-postgres/docker-compose.yml down
+//! ```
 
 mod connect;
 mod migrate;
@@ -39,7 +51,10 @@ mod store;
 pub use connect::{ConnectOptions, connect_pool};
 pub use deadpool_postgres::Pool;
 pub use saver::{MAX_ID, MAX_NAMESPACE, MAX_THREAD_ID, PostgresSaver};
-pub use store::{MAX_KEY, MAX_STORE_NAMESPACE, PostgresStore, VectorSearch};
+pub use store::{
+    AnnIndexConfig, AnnIndexKind, DistanceType, MAX_KEY, MAX_STORE_NAMESPACE, PostgresStore,
+    VectorSearch, VectorType,
+};
 
 use langchain_core::Error;
 use serde_json::Value;

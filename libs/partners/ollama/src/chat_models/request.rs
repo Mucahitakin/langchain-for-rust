@@ -93,8 +93,8 @@ fn wire_message(message: &Message) -> Result<WireMessage<'_>> {
         tool_name: None,
     };
     Ok(match message {
-        Message::System { content } => plain("system", content.into()),
-        Message::Human { content } => WireMessage {
+        Message::System { content, .. } => plain("system", content.into()),
+        Message::Human { content, .. } => WireMessage {
             images: content.iter().filter_map(image).collect::<Result<_>>()?,
             ..plain("user", message.text().into())
         },

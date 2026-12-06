@@ -29,6 +29,7 @@ const COMPAT: Compatibility = Compatibility {
     required_choice: "any",
     // Mistral has `json_schema`, but whether it is enforced depends on the model.
     native_structured_output: false,
+    message_names: false,
     ..Compatibility::openai()
 };
 

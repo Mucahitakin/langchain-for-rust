@@ -335,6 +335,7 @@ async fn nodes_report_tool_progress() {
                 name: "search".into(),
                 content: "found".into(),
                 is_error: false,
+                artifact: None,
             });
             assert!(ctx.tool_progress("too late").is_err());
             Ok("done".to_owned())

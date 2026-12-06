@@ -48,6 +48,7 @@ fn tool_turn(id: &str) -> [Message; 2] {
             name: "t".into(),
             content: "ok".into(),
             is_error: false,
+            artifact: None,
         }),
     ]
 }

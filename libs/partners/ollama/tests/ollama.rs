@@ -36,12 +36,13 @@ async fn sends_images_tools_and_results() {
     let server = serve("/api/chat", ResponseTemplate::new(200).set_body_json(reply)).await;
     let source = ImageSource::Base64 { media_type: "image/png".into(), data: "AAAA".into() };
     let mut request = ChatRequest::new(vec![
-        Message::Human { content: vec![ContentBlock::text("h"), ContentBlock::Image { source }] },
+        Message::human_blocks(vec![ContentBlock::text("h"), ContentBlock::Image { source }]),
         Message::Tool(ToolMessage {
             tool_call_id: "c".into(),
             name: "t".into(),
             content: "r".into(),
             is_error: false,
+            artifact: None,
         }),
     ])
     .with_tools(vec![ToolDefinition {

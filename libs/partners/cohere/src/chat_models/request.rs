@@ -227,8 +227,8 @@ fn wire_messages(messages: &[Message]) -> Vec<WireMessage<'_>> {
     messages
         .iter()
         .filter_map(|message| match message {
-            Message::System { content } => Some(WireMessage::System { content }),
-            Message::Human { content } => {
+            Message::System { content, .. } => Some(WireMessage::System { content }),
+            Message::Human { content, .. } => {
                 let content = user_parts(content);
                 (!content.is_empty()).then_some(WireMessage::User { content })
             }

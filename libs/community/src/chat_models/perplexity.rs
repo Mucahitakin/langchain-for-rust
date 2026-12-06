@@ -41,6 +41,7 @@ const COMPAT: Compatibility = Compatibility {
     legacy_max_tokens: true,
     stream_usage_option: false,
     response_fields: &["citations", "search_results", "images", "related_questions", "videos"],
+    message_names: false,
     ..Compatibility::openai()
 };
 

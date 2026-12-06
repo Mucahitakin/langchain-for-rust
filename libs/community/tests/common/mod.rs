@@ -144,6 +144,7 @@ pub async fn check_tool_call(model: &dyn ChatModel, server: &MockServer) -> Valu
             name: call.name,
             content: "sunny".into(),
             is_error: false,
+            artifact: None,
         }),
     ])
     .with_tools(vec![tool()]);

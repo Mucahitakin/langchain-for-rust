@@ -79,7 +79,7 @@ impl ChatModel for FakeChatModel {
 
 /// Splits a reply into chunks with text pieces of at most `chars` characters.
 fn split_reply(message: AiMessage, chars: usize) -> Vec<AiMessageChunk> {
-    let AiMessage { content, id, model, stop_reason, usage } = message;
+    let AiMessage { content, id, model, stop_reason, usage, name } = message;
     let mut chunks = Vec::new();
     for (index, block) in (0..).zip(content) {
         match block {
@@ -107,6 +107,7 @@ fn split_reply(message: AiMessage, chars: usize) -> Vec<AiMessageChunk> {
         last.model = model;
         last.stop_reason = stop_reason;
         last.usage = usage;
+        last.name = name;
     }
     chunks
 }

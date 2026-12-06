@@ -256,7 +256,7 @@ impl Middleware for Filesystem {
                 });
                 done.insert(key.clone(), Value::Null);
             }
-            update.messages.push(Message::Human { content });
+            update.messages.push(Message::human_blocks(content));
             update = update.with_data(IMAGES, Value::Object(done));
         }
         Ok(Hook::from(update))

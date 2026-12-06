@@ -201,8 +201,8 @@ fn replace_text(message: &mut Message, text: String) {
         content.insert(0, ContentBlock::text(text));
     };
     match message {
-        Message::System { content } => *content = text,
-        Message::Human { content } => replace_blocks(content, text),
+        Message::System { content, .. } => *content = text,
+        Message::Human { content, .. } => replace_blocks(content, text),
         Message::Ai(reply) => replace_blocks(&mut reply.content, text),
         Message::Tool(result) => result.content = text,
     }

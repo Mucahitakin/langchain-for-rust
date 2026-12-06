@@ -211,16 +211,17 @@ async fn shell_session_persists_restarts_and_times_out() {
     let outcome = agent.run("go").await.unwrap();
     assert_eq!(outcome.finish, Finish::Completed);
     let results = results(&outcome);
-    assert_eq!(results["echo"], ("hello".into(), false));
-    assert_eq!(results["show"].0, "kept");
-    assert_eq!(results["restart"].0, "The shell session was restarted.");
-    assert_ne!(results["after"].0, "kept");
+    // Python's formats: output as printed, `Exit code: N`, a timeout message.
+    assert_eq!(results["echo"], ("hello\n".into(), false));
+    assert_eq!(results["show"].0, "kept\n");
+    assert_eq!(results["restart"].0, "Shell session restarted.");
+    assert_ne!(results["after"].0, "kept\n");
     assert!(results["fail"].1);
-    assert!(results["fail"].0.contains("[exit code"), "{}", results["fail"].0);
+    assert!(results["fail"].0.contains("\n\nExit code: "), "{}", results["fail"].0);
     assert!(results["fail"].0.contains("[stderr]"), "{}", results["fail"].0);
     assert!(results["slow"].1);
-    assert!(results["slow"].0.contains("restarted"), "{}", results["slow"].0);
-    assert_eq!(results["recovered"], ("back".into(), false));
+    assert_eq!(results["slow"].0, "Error: Command timed out after 2.0 seconds.");
+    assert_eq!(results["recovered"], ("back\n".into(), false));
     assert!(results["nothing"].1);
     // Windows may still hold the directory for a moment after the shell ends.
     let _ = std::fs::remove_dir_all(dir);
@@ -240,7 +241,8 @@ async fn shell_without_approval_caps_output_and_filters_commands() {
         .allowed_commands(["echo"]);
     let agent = create_agent(model).middleware(shell).build().unwrap();
     let results = results(&agent.run("go").await.unwrap());
-    assert!(results["long"].0.starts_with("0123456789\n... output truncated"));
+    // As in Python, a line past the byte limit is dropped whole.
+    assert_eq!(results["long"].0, "<no output>\n\n... Output truncated at 10 bytes (observed 41).");
     assert!(results["blocked"].1);
     assert!(results["blocked"].0.contains("`whoami` is not an allowed command"));
     let _ = std::fs::remove_dir_all(dir);

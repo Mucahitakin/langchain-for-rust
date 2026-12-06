@@ -257,8 +257,8 @@ pub fn count_tokens_approximately(messages: &[Message]) -> usize {
     };
     let bytes = messages.iter().fold(0usize, |total, message| {
         let size = match message {
-            Message::System { content } => content.len(),
-            Message::Human { content } => content.iter().map(block).sum(),
+            Message::System { content, .. } => content.len(),
+            Message::Human { content, .. } => content.iter().map(block).sum(),
             Message::Ai(reply) => reply.content.iter().map(block).sum(),
             Message::Tool(result) => result.content.len(),
         };
@@ -286,6 +286,7 @@ mod tests {
             name: name.into(),
             content: "ok".into(),
             is_error: false,
+            artifact: None,
         })
     }
 
@@ -361,11 +362,9 @@ mod tests {
         assert_eq!(count_text_tokens_approximately("abcde"), 2);
         // 16 overhead + 8 text bytes.
         assert_eq!(count_tokens_approximately(&[Message::human("12345678")]), 6);
-        let image = Message::Human {
-            content: vec![ContentBlock::Image {
-                source: ImageSource::Url { url: "https://example.com/a.png".into() },
-            }],
-        };
+        let image = Message::human_blocks(vec![ContentBlock::Image {
+            source: ImageSource::Url { url: "https://example.com/a.png".into() },
+        }]);
         assert_eq!(count_tokens_approximately(&[image]), (16 + 6000) / 4);
         assert!(count_tokens_approximately(&conversation()) > 6 * 4);
     }
