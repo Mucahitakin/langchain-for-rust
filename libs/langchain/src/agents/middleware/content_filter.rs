@@ -134,6 +134,10 @@ impl ContentFilter {
 
 #[async_trait]
 impl Middleware for ContentFilter {
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE.with_before_agent().with_after_model()
+    }
+
     async fn before_agent(&self, state: &AgentState, _: &Context) -> Result<Hook> {
         if !self.input {
             return Ok(Hook::default());

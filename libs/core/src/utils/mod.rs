@@ -1,5 +1,6 @@
-//! Secrets, retries, and JSON Schema helpers.
+//! Secrets, retries, JSON Schema helpers, and Python-compatible rendering.
 
+pub mod python;
 mod retry;
 mod schema;
 mod secret;

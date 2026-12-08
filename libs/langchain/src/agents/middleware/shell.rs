@@ -527,6 +527,14 @@ impl Shell {
 
 #[async_trait]
 impl Middleware for Shell {
+    fn name(&self) -> String {
+        "ShellToolMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE.with_before_agent().with_after_agent()
+    }
+
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         Ok(vec![self.tool_named(&self.config.tool_name)?])
     }

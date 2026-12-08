@@ -29,6 +29,11 @@ const COMPAT: Compatibility = Compatibility {
     legacy_max_tokens: true,
     stream_usage_option: false,
     reasoning_field: Some("reasoning_content"),
+    // Its LangChain integration sends no tool extras.
+    tool_extras: &[],
+    // Images only, as before; its LangChain integration sends them as
+    // `image_url` parts.
+    media_types: langchain_openai::IMAGE_MEDIA_TYPES,
     ..Compatibility::openai()
 };
 

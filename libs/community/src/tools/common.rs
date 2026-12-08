@@ -212,7 +212,75 @@ macro_rules! approval_setter {
     };
 }
 
-pub(crate) use {approval_setter, tool_setters};
+/// Arguments of the tools that take one search query, like the
+/// `BaseTool`s of LangChain Python whose `_run` takes `query`.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QueryInput {
+    /// The search query.
+    pub query: String,
+}
+
+/// Defines a tool `$tool` with one `query` argument that calls `run` (or
+/// `$method`) of the API wrapper `$wrapper`, like the `*QueryRun` tools of LangChain
+/// Python.
+macro_rules! query_run_tool {
+    ($(#[$doc:meta])* $tool:ident, $wrapper:ty, $name:expr, $description:expr) => {
+        $crate::tools::common::query_run_tool!(
+            $(#[$doc])* $tool, $wrapper, $name, $description, run
+        );
+    };
+    ($(#[$doc:meta])* $tool:ident, $wrapper:ty, $name:expr, $description:expr, $method:ident) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone)]
+        pub struct $tool {
+            definition: langchain_core::tools::ToolDefinition,
+            api_wrapper: $wrapper,
+            max_output_chars: usize,
+        }
+
+        $crate::tools::common::tool_setters!($tool);
+
+        impl $tool {
+            #[doc = concat!("The tool `", $name, "` over `api_wrapper`.")]
+            pub fn new(api_wrapper: $wrapper) -> Self {
+                Self {
+                    definition: $crate::tools::common::definition::<
+                        $crate::tools::common::QueryInput,
+                    >($name, $description),
+                    api_wrapper,
+                    max_output_chars: $crate::tools::common::DEFAULT_MAX_OUTPUT_CHARS,
+                }
+            }
+
+            /// The API wrapper the tool calls.
+            pub fn api_wrapper(&self) -> &$wrapper {
+                &self.api_wrapper
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl langchain_core::tools::Tool for $tool {
+            fn definition(&self) -> &langchain_core::tools::ToolDefinition {
+                &self.definition
+            }
+
+            async fn call(&self, args: serde_json::Value) -> langchain_core::Result<String> {
+                let $crate::tools::common::QueryInput { query } =
+                    $crate::tools::common::parse_args(args)?;
+                let query = $crate::tools::common::required("query", &query)?;
+                let text = self
+                    .api_wrapper
+                    .$method(query)
+                    .await
+                    .map_err($crate::tools::common::visible)?;
+                Ok($crate::tools::common::limit_chars(text, self.max_output_chars))
+            }
+        }
+    };
+}
+
+pub(crate) use {approval_setter, query_run_tool, tool_setters};
 
 #[cfg(test)]
 mod tests {

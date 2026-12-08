@@ -133,9 +133,44 @@ fn environment(connection: &StdioConnection) -> Vec<(String, OsString)> {
         }
     }
     for (name, value) in &connection.env {
-        set(name, value.into());
+        set(name, expand_env_vars(value).into());
     }
     env
+}
+
+/// Replaces `${NAME}` with the variable `NAME` of this process, Python's
+/// `_expand_env_vars`: only the braced form, and unknown names are left as
+/// they are (with a warning).
+fn expand_env_vars(value: &str) -> String {
+    let mut expanded = String::with_capacity(value.len());
+    let mut rest = value;
+    let mut unexpanded = false;
+    while let Some(start) = rest.find("${") {
+        expanded.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        match after.find('}').filter(|&end| end > 0) {
+            Some(end) => {
+                let name = &after[..end];
+                match std::env::var(name) {
+                    Ok(found) => expanded.push_str(&found),
+                    Err(_) => {
+                        unexpanded = true;
+                        expanded.push_str(&rest[start..start + 2 + end + 1]);
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            None => {
+                expanded.push_str("${");
+                rest = after;
+            }
+        }
+    }
+    expanded.push_str(rest);
+    if unexpanded {
+        tracing::warn!("an environment value of an MCP server refers to an unset variable");
+    }
+    expanded
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -224,6 +259,15 @@ mod tests {
         if std::env::var_os("CARGO_PKG_NAME").is_some() {
             assert!(get("CARGO_PKG_NAME").is_some());
         }
+    }
+
+    #[test]
+    fn expands_braced_variables() {
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(expand_env_vars("a ${PATH} b"), format!("a {path} b"));
+        assert_eq!(expand_env_vars("$PATH ${} ${"), "$PATH ${} ${");
+        let unset = "${LANGCHAIN_MCP_SURELY_UNSET_VARIABLE}";
+        assert_eq!(expand_env_vars(unset), unset);
     }
 
     #[test]

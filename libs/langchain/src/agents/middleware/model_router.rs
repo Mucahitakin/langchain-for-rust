@@ -128,7 +128,7 @@ impl ModelRouter {
         let chat = ChatRequest::new(vec![Message::system(system), Message::human(prompt)])
             .with_output_schema(schema);
         let reply = model.generate(&chat).await?;
-        let choice: Choice = JsonOutputParser::new().parse(&reply.text())?;
+        let choice: Choice = JsonOutputParser::new().parse_lenient(&reply.text())?;
         self.resolve(&choice.route)?;
         Ok(choice.route)
     }
@@ -136,6 +136,14 @@ impl ModelRouter {
 
 #[async_trait]
 impl Middleware for ModelRouter {
+    fn name(&self) -> String {
+        "ModelRouterMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE.with_before_agent()
+    }
+
     async fn before_agent(&self, state: &AgentState, _: &Context) -> Result<Hook> {
         if self.routes.is_empty() {
             return Err(Error::Config("the model router needs at least one route".into()));

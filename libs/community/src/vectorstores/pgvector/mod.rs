@@ -34,6 +34,7 @@
 //! and quoted.
 
 mod filter;
+mod translator;
 
 use std::sync::Arc;
 
@@ -44,6 +45,7 @@ use langchain_core::vectorstores::{Filter, ScoredDocument, ScoredVector, VectorC
 use langchain_core::{Document, Embeddings, Error, Result, VectorStore};
 use serde_json::{Map, Value};
 use tokio_postgres::types::ToSql;
+pub use translator::PGVectorTranslator;
 
 use super::common::{OVERFETCH, check_vector, check_vectors, fresh_id, shorten};
 use crate::postgres::{database, pool_error};

@@ -197,7 +197,10 @@ async fn streams_everything_in_order_and_ends() {
     assert_eq!(
         kinds,
         [
+            // Values after the input of each graph, like Python.
+            r#" state ["in"]"#,
             "a started",
+            r#"sub/ state [""]"#,
             "sub/deep started",
             "sub/deep custom \"from below\"",
             "sub/deep update \"deep\"",
@@ -259,7 +262,7 @@ async fn failed_node_goes_to_its_error_handler_and_attempts_are_counted() {
 async fn cached_node_runs_once_per_state() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&calls);
-    let policy = CachePolicy { ttl: Some(Duration::from_secs(60)) };
+    let policy = CachePolicy::new().with_ttl(Duration::from_secs(60));
     let graph = Built::new()
         .add_node_with("slow", NodeOptions::new().cache(policy), move |_, _| {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -293,7 +296,8 @@ async fn remaining_steps_count_down() {
         .unwrap();
     let config = RunConfig::default().with_step_limit(10);
     let output = graph.invoke("in".into(), &config).await.unwrap();
-    assert_eq!(output.state.0, ["in", "10", "9", "8"]);
+    // Python's `RemainingSteps`: the input's own step was the first.
+    assert_eq!(output.state.0, ["in", "9", "8", "7"]);
 }
 
 #[test]
@@ -359,7 +363,8 @@ async fn a_subgraph_hands_over_to_its_parent() {
     let config = RunConfig::default();
     let output = parent.invoke("my bill".into(), &config).await.unwrap();
     // The edge after `front` is followed too, as for any update of `front`.
-    assert_eq!(output.state.0, ["my bill", "triage: billing", "billing", "after"]);
+    // Both run in the next step; their writes apply by node name, as in Python.
+    assert_eq!(output.state.0, ["my bill", "triage: billing", "after", "billing"]);
     let output = parent.invoke("hello".into(), &config).await.unwrap();
     assert_eq!(output.state.0, ["hello", "front saw 3", "after"]);
 

@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use langchain_core::messages::{ToolCall, ToolMessage};
 use langchain_core::{Error, Result};
-use langgraph::checkpoint::{Checkpoint, SavedCheckpoint, Source, TaskProgress, ThreadKey};
+use langgraph::checkpoint::{ChannelVersions, Checkpoint, CheckpointTuple, Source};
 use langgraph::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -40,32 +40,41 @@ struct Slow {
 
 #[async_trait]
 impl CheckpointSaver for Slow {
-    async fn put(&self, key: &ThreadKey, checkpoint: &Checkpoint) -> Result<()> {
+    async fn put(
+        &self,
+        config: &CheckpointConfig,
+        checkpoint: &Checkpoint,
+        metadata: &CheckpointMetadata,
+        new_versions: &ChannelVersions,
+    ) -> Result<CheckpointConfig> {
         tokio::time::sleep(self.delay).await;
         let count = self.puts.fetch_add(1, Ordering::SeqCst);
         if self.fail_from.is_some_and(|from| count >= from) {
             return Err(Error::Transport { message: "disk full".into(), retryable: false });
         }
-        self.inner.put(key, checkpoint).await
+        self.inner.put(config, checkpoint, metadata, new_versions).await
     }
 
-    async fn put_progress(
+    async fn put_writes(
         &self,
-        key: &ThreadKey,
-        checkpoint_id: &str,
+        config: &CheckpointConfig,
+        writes: &[(String, serde_json::Value)],
         task_id: &str,
-        progress: &TaskProgress,
+        task_path: &str,
     ) -> Result<()> {
-        tokio::time::sleep(self.delay).await;
-        self.inner.put_progress(key, checkpoint_id, task_id, progress).await
+        self.inner.put_writes(config, writes, task_id, task_path).await
     }
 
-    async fn get(&self, key: &ThreadKey, id: Option<&str>) -> Result<Option<SavedCheckpoint>> {
-        self.inner.get(key, id).await
+    async fn get_tuple(&self, config: &CheckpointConfig) -> Result<Option<CheckpointTuple>> {
+        self.inner.get_tuple(config).await
     }
 
-    async fn list(&self, key: &ThreadKey, limit: usize) -> Result<Vec<SavedCheckpoint>> {
-        self.inner.list(key, limit).await
+    async fn list(
+        &self,
+        config: Option<&CheckpointConfig>,
+        options: &ListOptions,
+    ) -> Result<Vec<CheckpointTuple>> {
+        self.inner.list(config, options).await
     }
 
     async fn delete_thread(&self, thread_id: &str) -> Result<()> {
@@ -110,20 +119,22 @@ async fn async_writes_overlap_the_next_step_and_exit_writes_once() {
         assert_eq!(output.state.0, ["in", "a", "b", "c"]);
         // Everything is written before the run returns.
         let history = graph.history(&thread(mode), 10).await.unwrap();
-        let steps: Vec<u64> = history.iter().map(|snapshot| snapshot.step).collect();
+        let steps: Vec<i64> = history.iter().map(|snapshot| snapshot.step).collect();
         match mode {
             Durability::Exit => {
                 assert_eq!(steps, [3]);
                 assert_eq!(history[0].parent_id, None);
             }
-            _ => assert_eq!(steps, [3, 2, 1, 0]),
+            // The input is saved first, at step -1, like Python.
+            _ => assert_eq!(steps, [3, 2, 1, 0, -1]),
         }
         assert_eq!(history[0].state.0, ["in", "a", "b", "c"]);
     }
-    // Four writes and three nodes of 100 ms each: one after the other when
-    // synchronous, side by side in the background, a single write at exit.
+    // Five writes (the input first) and three nodes of 100 ms each: one after
+    // the other when synchronous, writes chained in the background while the
+    // nodes run, a single write at exit.
     assert!(took[0] >= Duration::from_millis(700), "{took:?}");
-    assert!(took[1] < Duration::from_millis(450), "{took:?}");
+    assert!(took[1] < Duration::from_millis(650), "{took:?}");
     assert!(took[2] < Duration::from_millis(450), "{took:?}");
 }
 
@@ -155,7 +166,8 @@ async fn interrupts_resume_in_every_mode() {
             assert_eq!(history.len(), 2);
             assert_eq!(history[0].parent_id.as_ref(), Some(&history[1].checkpoint_id));
         } else {
-            assert_eq!(history.len(), 4);
+            // Input, `a`, `ask` (interrupted), resume input and `c`.
+            assert_eq!(history.len(), 5);
         }
     }
 }
@@ -186,7 +198,8 @@ async fn failures_are_saved_and_continued_in_every_mode() {
         assert_eq!((state.state.0.len(), state.errors.len()), (1, 1), "{mode:?}");
         broken.store(false, Ordering::SeqCst);
         let done = graph.run(Input::Continue, &thread(mode)).await.unwrap();
-        assert_eq!(done.state.0, ["in", "good", "bad"]);
+        // Writes apply in task order, by node name, as in Python.
+        assert_eq!(done.state.0, ["in", "bad", "good"]);
         // The finished sibling was saved and is not repeated.
         assert_eq!(runs.load(Ordering::SeqCst), 1, "{mode:?}");
     }
@@ -285,23 +298,24 @@ async fn debug_mode_reports_checkpoints_and_tasks() {
     assert_eq!(
         events,
         [
-            r#"checkpoint 0 Input ["in"] next ["a"]"#,
-            "start a 0 None",
-            "result a 0 Some(Null) None 0",
+            r#"checkpoint -1 Input [] next ["__start__"]"#,
+            r#"checkpoint 0 Loop ["in"] next ["a"]"#,
+            "start a 1 None",
+            "result a 1 Some(Null) None 0",
             r#"checkpoint 1 Loop ["in"] next ["b"]"#,
-            "start b 1 Some(Number(5))",
-            r#"result b 1 Some(String("b5")) None 0"#,
+            "start b 2 Some(Number(5))",
+            r#"result b 2 Some(String("b5")) None 0"#,
             r#"checkpoint 2 Loop ["in","b5"] next ["ask"]"#,
-            "start ask 2 None",
-            "result ask 2 None None 1",
+            "start ask 3 None",
+            "result ask 3 None None 1",
             "interrupt ask",
         ]
     );
     // Identifiers tie tasks to the checkpoints that scheduled them.
-    assert_eq!(checkpoints[1].parent_id.as_ref(), Some(&checkpoints[0].checkpoint_id));
-    assert_eq!(started[1], checkpoints[1].next[0].id);
+    assert_eq!(checkpoints[2].parent_id.as_ref(), Some(&checkpoints[1].checkpoint_id));
+    assert_eq!(started[1], checkpoints[2].next[0].id);
     let latest = graph.get_state(&config).await.unwrap().unwrap();
-    assert_eq!(latest.checkpoint_id, checkpoints[2].checkpoint_id);
+    assert_eq!(latest.checkpoint_id, checkpoints[3].checkpoint_id);
 
     // Failures carry the error.
     let broken = StateGraph::<Log>::new()
@@ -317,7 +331,7 @@ async fn debug_mode_reports_checkpoints_and_tasks() {
         Ok(StreamItem::Event(event)) => Some(describe(event)),
         _ => None,
     });
-    assert_eq!(last.unwrap(), r#"result broken 0 None Some("tool error: down") 0"#);
+    assert_eq!(last.unwrap(), r#"result broken 1 None Some("tool error: down") 0"#);
     assert!(items.last().unwrap().is_err());
 }
 
@@ -334,6 +348,7 @@ async fn nodes_report_tool_progress() {
                 tool_call_id: "c1".into(),
                 name: "search".into(),
                 content: "found".into(),
+                content_blocks: Vec::new(),
                 is_error: false,
                 artifact: None,
             });

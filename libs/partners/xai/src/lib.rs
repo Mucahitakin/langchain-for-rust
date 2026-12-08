@@ -28,5 +28,8 @@ const BASE_URL: &str = "https://api.x.ai/v1";
 const COMPAT: Compatibility = Compatibility {
     provider: "xai",
     reasoning_field: Some("reasoning_content"),
+    // Images only, as before; its LangChain integration sends them as
+    // `image_url` parts.
+    media_types: langchain_openai::IMAGE_MEDIA_TYPES,
     ..Compatibility::openai()
 };

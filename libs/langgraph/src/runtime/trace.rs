@@ -183,6 +183,22 @@ impl Trace {
         }
     }
 
+    /// The same run with more tags and metadata, which its own events carry,
+    /// like the local tags and metadata of a LangChain tool.
+    pub fn tagged(mut self, tags: &[String], metadata: Option<&Map<String, Value>>) -> Self {
+        if !tags.is_empty() {
+            let mut all = self.tags.to_vec();
+            all.extend(tags.iter().filter(|tag| !self.tags.contains(tag)).cloned());
+            self.tags = all.into();
+        }
+        if let Some(metadata) = metadata.filter(|m| !m.is_empty()) {
+            let mut merged = Map::clone(&self.metadata);
+            merged.extend(metadata.iter().map(|(key, value)| (key.clone(), value.clone())));
+            self.metadata = Arc::new(merged);
+        }
+        self
+    }
+
     /// The same run, for a graph whose own events are not shown.
     pub fn quiet(&self) -> Self {
         Self { quiet: true, ..self.clone() }

@@ -23,6 +23,14 @@ impl Default for ContextEditing {
 
 #[async_trait]
 impl Middleware for ContextEditing {
+    fn name(&self) -> String {
+        "ContextEditingMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_model_call(
         &self,
         mut request: ModelRequest,
@@ -34,7 +42,7 @@ impl Middleware for ContextEditing {
                 _ => None,
             });
             for result in results.skip(self.keep) {
-                result.content = "[cleared]".into();
+                result.set_text("[cleared]");
             }
         }
         next.run(request).await

@@ -105,6 +105,7 @@ async fn calls_tools_and_sends_the_raw_parts_back() {
             tool_call_id: call_made.id,
             name: "weather".into(),
             content: "sunny".into(),
+            content_blocks: Vec::new(),
             is_error: false,
             artifact: None,
         }),
@@ -385,4 +386,39 @@ fn rejects_names_that_would_change_the_url() {
     assert!(ChatVertexAi::new("gemini-x", "../other", "us-central1", &credentials).is_err());
     assert!(ChatVertexAi::new("a/b:x", "my-proj", "us-central1", &credentials).is_err());
     assert!(ChatVertexAi::new("gemini-x", "my-proj", "global", &credentials).is_ok());
+}
+
+#[tokio::test]
+async fn data_blocks_go_as_chat_vertex_ai_sends_them() {
+    use langchain_core::messages::DataContent;
+    let server = serve_chat(TOKEN, text_reply("ok")).await;
+    let model = model(&server, &static_token());
+    let blocks = vec![
+        ContentBlock::image_url("gs://b/a.png"),
+        ContentBlock::image_url("data:image/jpeg;base64,/9j/"),
+        ContentBlock::image_base64("image/png", "AAAA"),
+        ContentBlock::Audio(DataContent::from_url("gs://b/a.mp3")),
+        ContentBlock::Video(DataContent::from_url("gs://b/v.mp4").with_mime_type("video/mp4")),
+        ContentBlock::File(DataContent::from_base64("application/pdf", "JVBE")),
+        ContentBlock::File(DataContent { base64: Some("JVBE".into()), ..Default::default() }),
+    ];
+    model.generate(&ChatRequest::new(vec![Message::human_blocks(blocks)])).await.unwrap();
+    assert_eq!(
+        sent(&server, 0).await["contents"][0]["parts"],
+        json!([
+            {"fileData": {"mimeType": "image/png", "fileUri": "gs://b/a.png"}},
+            {"inlineData": {"mimeType": "image/jpeg", "data": "/9j/"}},
+            {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
+            {"fileData": {"mimeType": "audio/mpeg", "fileUri": "gs://b/a.mp3"}},
+            {"fileData": {"mimeType": "video/mp4", "fileUri": "gs://b/v.mp4"}},
+            {"inlineData": {"mimeType": "application/pdf", "data": "JVBE"}},
+            {"inlineData": {"data": "JVBE"}},
+        ])
+    );
+    // LangChain's `ChatVertexAI` takes no file ids.
+    let id = ContentBlock::File(DataContent::from_file_id("files/abc"));
+    let error = model.generate(&ChatRequest::new(vec![Message::human_blocks(vec![id])])).await;
+    assert!(error.unwrap_err().to_string().contains("source_type must be url or base64"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert!(model.supports_media("audio/wav"));
 }

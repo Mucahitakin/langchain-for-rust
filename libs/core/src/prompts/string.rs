@@ -62,6 +62,20 @@ impl PromptTemplate {
         })
     }
 
+    /// Distinct variable names, sorted, as Python's
+    /// `PromptTemplate.from_template(...).input_variables`.
+    pub fn input_variables(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.variables().map(str::to_owned).collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Whether the template is the empty string.
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
     /// Fills the template. A missing variable is an error.
     pub fn format(&self, args: &PromptArgs) -> Result<String> {
         let parts = self

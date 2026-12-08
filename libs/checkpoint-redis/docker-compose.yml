@@ -1,0 +1,21 @@
+# A throwaway Redis for this crate's tests. Plain Redis 6.2+ is enough; Redis
+# Stack is used because Python's langgraph-redis needs its modules.
+#
+#   docker compose -f libs/checkpoint-redis/docker-compose.yml up -d --wait
+#   export LANGGRAPH_TEST_REDIS_URL=redis://127.0.0.1:56379
+#   cargo test -p langgraph-checkpoint-redis
+#   docker compose -f libs/checkpoint-redis/docker-compose.yml down
+#
+# Without LANGGRAPH_TEST_REDIS_URL the server tests print a note and pass
+# without running. Each test uses its own key prefix or thread identifiers
+# and deletes its keys.
+services:
+  redis:
+    image: redis/redis-stack-server:latest
+    ports:
+      - "127.0.0.1:56379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 30

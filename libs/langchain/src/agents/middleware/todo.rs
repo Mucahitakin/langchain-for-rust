@@ -65,6 +65,14 @@ impl TodoList {
 
 #[async_trait]
 impl Middleware for TodoList {
+    fn name(&self) -> String {
+        "TodoListMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE.with_after_model()
+    }
+
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         let write = |args: WriteTodos, _: ToolRuntime| async move {
             let todos = serde_json::to_value(&args.todos)

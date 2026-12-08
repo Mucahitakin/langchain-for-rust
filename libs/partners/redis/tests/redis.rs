@@ -129,3 +129,33 @@ async fn embeds_supports_mmr_and_expires() {
     assert!(ttl > 0 && ttl <= 600_000, "{ttl}");
     store.drop_index(true).await.unwrap();
 }
+
+#[tokio::test]
+async fn applies_structured_filters() {
+    use langchain_core::structured_query::{
+        Comparator, Comparison, FilterDirective, Operation, Operator, SelfQueryVectorStore,
+    };
+
+    let Some(url) = url() else { return };
+    let store = store(&url, config(StorageType::Hash)).await;
+    let docs = vec![
+        Document::new("a").with_id("a").with_metadata("lang", "en").with_metadata("year", 2020),
+        Document::new("b").with_id("b").with_metadata("lang", "en").with_metadata("year", 2024),
+    ];
+    store
+        .add_vectors(docs, vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]])
+        .await
+        .unwrap();
+    let filter: FilterDirective = Operation::new(
+        Operator::And,
+        vec![
+            Comparison::new(Comparator::Eq, "lang", "en").into(),
+            Comparison::new(Comparator::Gt, "year", 2021).into(),
+        ],
+    )
+    .into();
+    let filtered = Arc::new(store.clone()).with_structured_filter(&filter).unwrap();
+    let hits = filtered.similarity_search("a", 3, None).await.unwrap();
+    assert_eq!(ids(&hits), ["b"]);
+    store.drop_index(true).await.unwrap();
+}

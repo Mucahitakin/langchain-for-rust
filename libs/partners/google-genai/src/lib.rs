@@ -1,4 +1,18 @@
 //! Google Gemini chat models and embeddings, through the Gemini Developer API.
+//!
+//! # Multimodal content
+//!
+//! Image, audio, video, file and plain-text blocks of user messages (and of
+//! tool results, whose data blocks go in parts of their own before the
+//! function response) are sent as LangChain's `ChatGoogleGenerativeAI` sends
+//! them: a file id, or a URL Gemini fetches itself (`gs://`, YouTube, the
+//! Files API), as `fileData`; base64 data as `inlineData`, with the MIME type
+//! guessed from the data when it is missing. LangChain downloads any other
+//! URL and inlines its bytes; this library never fetches anything, so such a
+//! URL goes as `fileData` (MIME type guessed from its extension when missing)
+//! and a `data:` URL as `inlineData`. A block with no usable source, such as a
+//! plain-text block with only text, fails the request with
+//! [`Error::InvalidInput`], as in LangChain.
 
 mod chat_models;
 mod embeddings;
@@ -18,6 +32,13 @@ pub mod gemini {
     pub use crate::chat_models::request::WireRequest as GeminiRequest;
     pub use crate::chat_models::response::WireResponse as GeminiResponse;
     pub use crate::chat_models::stream::Decoder as GeminiStreamDecoder;
+
+    /// Whether Gemini takes inline data of this MIME type: images, audio,
+    /// video, PDF and plain text (`image/*` stands for an image given by URL).
+    pub fn supports_media(media_type: &str) -> bool {
+        ["image/", "audio/", "video/"].iter().any(|p| media_type.starts_with(p))
+            || matches!(media_type, "application/pdf" | "text/plain")
+    }
 }
 
 pub use chat_models::ChatGoogleGenerativeAi;

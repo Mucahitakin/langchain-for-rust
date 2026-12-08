@@ -128,7 +128,7 @@ impl LlmToolSelector {
                 .with_output_schema(schema);
         // Called directly so that the selection is not streamed as the answer.
         let reply = model.generate(&chat).await?;
-        let selection: Selection = JsonOutputParser::new().parse(&reply.text())?;
+        let selection: Selection = JsonOutputParser::new().parse_lenient(&reply.text())?;
         let named = !selection.tools.is_empty();
         let mut chosen: Vec<String> = Vec::new();
         for name in selection.tools {
@@ -146,6 +146,14 @@ impl LlmToolSelector {
 
 #[async_trait]
 impl Middleware for LlmToolSelector {
+    fn name(&self) -> String {
+        "LLMToolSelectorMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_model_call(
         &self,
         mut request: ModelRequest,

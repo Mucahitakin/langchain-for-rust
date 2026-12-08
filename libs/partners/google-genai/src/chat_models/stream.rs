@@ -66,7 +66,7 @@ impl Decoder {
             Meaning::Call(block) => {
                 self.calls += 1;
                 self.text_index = None;
-                deltas.push(ContentDelta::Block { index: self.next_index(), block });
+                deltas.push(ContentDelta::Block { index: self.next_index(), block: *block });
             }
             Meaning::Other => {}
         }

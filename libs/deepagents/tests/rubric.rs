@@ -246,27 +246,50 @@ async fn zero_iterations_fail_the_build() {
 }
 
 #[tokio::test]
-async fn a_run_that_hit_a_limit_is_graded_and_goes_on_with_the_next_input() {
-    let worker = fake(vec![calls(&[("echo", json!({"a": 1}))]), says("waves\non the\nsea")]);
-    let grader = fake(vec![needs_revision("No sea."), satisfied()]);
+async fn a_run_that_hit_a_limit_is_sent_back_until_max_iterations() {
+    let worker = fake(vec![calls(&[("echo", json!({"a": 1}))]), says("unused")]);
+    let grader = fake(vec![
+        needs_revision("No sea."),
+        needs_revision("Still no sea."),
+        needs_revision("No sea yet."),
+        satisfied(),
+    ]);
     let limits = langchain::agents::AgentLimits { max_turns: 1, ..Default::default() };
     let agent = plain_agent(worker.clone(), RubricMiddleware::new(grader.clone()), limits).unwrap();
     let outcome = ask(&agent, Some(RUBRIC)).await;
 
-    // Graded, but not sent back past the limit.
+    // Sent back within the run, as in Deep Agents: the turn limit ends it again
+    // each time, until the grader has run `max_iterations` times.
+    assert_eq!(outcome.finish, Finish::TurnLimit);
+    assert_eq!((worker.requests().len(), grader.requests().len()), (1, 3));
+    let state: RubricState = outcome.extra().unwrap();
+    assert_eq!(state.status, Some(RubricStatus::MaxIterationsReached));
+    assert_eq!(state.iterations, 3);
+    let feedback = outcome.messages().iter().filter(|m| RubricMiddleware::is_feedback(m)).count();
+    assert_eq!(feedback, 2);
+}
+
+#[tokio::test]
+async fn a_run_that_hit_a_limit_can_still_satisfy_the_grader_in_the_same_run() {
+    let worker = fake(vec![
+        says(
+            "waves
+on the
+sea",
+        ),
+        says("unused"),
+    ]);
+    let grader = fake(vec![needs_revision("Say it again."), satisfied()]);
+    let limits = langchain::agents::AgentLimits { max_turns: 1, ..Default::default() };
+    let agent = plain_agent(worker.clone(), RubricMiddleware::new(grader.clone()), limits).unwrap();
+    let outcome = ask(&agent, Some(RUBRIC)).await;
+
+    // The first pass completed; the revision hit the turn limit and was graded
+    // again without another model call.
     assert_eq!(outcome.finish, Finish::TurnLimit);
     assert_eq!(worker.requests().len(), 1);
     let state: RubricState = outcome.extra().unwrap();
-    assert_eq!(state.status, Some(RubricStatus::NeedsRevision));
-    assert_eq!(state.iterations, 1);
-    assert!(outcome.messages().last().is_some_and(RubricMiddleware::is_feedback));
-
-    // The next input continues the same grading run.
-    let next = ask(&agent, None).await;
-    let after: RubricState = next.extra().unwrap();
-    assert_eq!(next.finish, Finish::Completed);
-    assert_eq!(after.status, Some(RubricStatus::Satisfied));
-    assert_eq!((after.iterations, after.grading_run_id), (2, state.grading_run_id));
+    assert_eq!((state.status, state.iterations), (Some(RubricStatus::Satisfied), 2));
 }
 
 /// Notes what the grader's state holds before each of its model calls.

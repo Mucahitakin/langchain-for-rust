@@ -203,7 +203,8 @@ impl EntrypointBuilder {
             })
             .add_edge(START, &name)
             .add_edge(&name, END)
-            .compile_with(self.options)?;
+            .compile_with(self.options)?
+            .without_input_values();
         Ok(Entrypoint { name, graph, types: PhantomData })
     }
 }

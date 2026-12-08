@@ -120,6 +120,14 @@ struct GrepArgs {
 
 #[async_trait]
 impl Middleware for FileSearch {
+    fn name(&self) -> String {
+        "FilesystemFileSearchMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         let searcher = Arc::clone(&self.searcher);
         let glob = FnAgentTool::new(

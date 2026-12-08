@@ -6,7 +6,12 @@ use std::time::Duration;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 
-use super::{BoxRunnable, Join, Pipe, WithFallback, WithRetry, WithTimeout};
+use serde_json::Value;
+
+use super::{
+    BoxRunnable, Dict, Join, ParallelMap, PickKeys, Pipe, RunnableAssign, RunnablePick,
+    RunnableWithFallbacks, RunnableWithListeners, WithFallback, WithRetry, WithTimeout,
+};
 use crate::Result;
 use crate::utils::RetryPolicy;
 
@@ -61,6 +66,43 @@ pub trait RunnableExt: Runnable + Sized {
         B: Runnable<Input = Self::Input, Output = Self::Output>,
     {
         WithFallback::new(self, fallback)
+    }
+
+    /// Tries `fallbacks` in order when this step fails. Python's
+    /// `with_fallbacks`; see [`RunnableWithFallbacks`] to choose which errors
+    /// fall back.
+    fn with_fallbacks(
+        self,
+        fallbacks: Vec<BoxRunnable<Self::Input, Self::Output>>,
+    ) -> RunnableWithFallbacks<Self::Input, Self::Output>
+    where
+        Self: 'static,
+        Self::Input: 'static,
+        Self::Output: 'static,
+    {
+        RunnableWithFallbacks::new(self, fallbacks)
+    }
+
+    /// Calls listeners on start, end, and error. Python's `with_listeners`.
+    fn with_listeners(self) -> RunnableWithListeners<Self> {
+        RunnableWithListeners::new(self)
+    }
+
+    /// Adds the outputs of `mapper` to this step's output object. Python's
+    /// `Runnable.assign`.
+    fn assign(self, mapper: ParallelMap<Dict, Value>) -> Pipe<Self, RunnableAssign>
+    where
+        Self: Runnable<Output = Dict>,
+    {
+        Pipe::new(self, RunnableAssign::new(mapper))
+    }
+
+    /// Takes keys from this step's output object. Python's `Runnable.pick`.
+    fn pick(self, keys: impl Into<PickKeys>) -> Pipe<Self, RunnablePick>
+    where
+        Self: Runnable<Output = Dict>,
+    {
+        Pipe::new(self, RunnablePick::new(keys))
     }
 
     /// Runs many inputs with at most `max_concurrency` in flight. Results keep

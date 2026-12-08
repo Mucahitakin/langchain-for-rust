@@ -18,11 +18,16 @@
 //! `WithMessageHistory` are in [`core::chat_history`].
 //!
 //! [`retrievers`] adds the retrievers that need a chat model or a text
-//! splitter, `MultiQueryRetriever` and `ParentDocumentRetriever`; the
-//! indexing API is [`indexing`].
+//! splitter, such as `MultiQueryRetriever`, `ParentDocumentRetriever` and
+//! `SelfQueryRetriever` (whose prompt and filter parser are in
+//! [`query_constructor`]), and LLM and embeddings compressors; the
+//! indexing API is [`indexing`]. [`output_parsers`] adds the parsers that
+//! ask a model to repair a reply, such as `OutputFixingParser`.
 
 pub mod agents;
 pub mod chat_models;
+pub mod output_parsers;
+pub mod query_constructor;
 pub mod retrievers;
 
 pub mod trim;

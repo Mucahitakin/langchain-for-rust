@@ -4,7 +4,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use langchain_core::{Error, Result};
-use langgraph_checkpoint::{Checkpoint, CheckpointSaver, TaskProgress, ThreadKey};
+use langgraph_checkpoint::{
+    ChannelVersions, Checkpoint, CheckpointConfig, CheckpointMetadata, CheckpointSaver,
+};
+use serde_json::Value;
 use tokio::sync::{Notify, watch};
 
 /// When the progress of a run is written to the checkpointer, set with
@@ -31,21 +34,40 @@ pub enum Durability {
     Exit,
 }
 
-/// One write to the checkpointer.
+/// One write to the checkpointer: Python's `put` or `put_writes`.
 pub(crate) enum Write {
-    Checkpoint { key: ThreadKey, checkpoint: Checkpoint },
-    Progress { key: ThreadKey, checkpoint_id: String, task_id: String, progress: TaskProgress },
+    /// `config.checkpoint_id` is the parent.
+    Checkpoint {
+        config: CheckpointConfig,
+        checkpoint: Box<Checkpoint>,
+        metadata: CheckpointMetadata,
+        new_versions: ChannelVersions,
+    },
+    /// `config.checkpoint_id` is the checkpoint the writes belong to.
+    Writes {
+        config: CheckpointConfig,
+        task_id: String,
+        task_path: String,
+        writes: Vec<(String, Value)>,
+    },
 }
 
 impl Write {
     async fn apply(&self, saver: &dyn CheckpointSaver) -> Result<()> {
         match self {
-            Self::Checkpoint { key, checkpoint } => saver.put(key, checkpoint).await,
-            Self::Progress { key, checkpoint_id, task_id, progress } => {
-                saver.put_progress(key, checkpoint_id, task_id, progress).await
+            Self::Checkpoint { config, checkpoint, metadata, new_versions } => {
+                saver.put(config, checkpoint, metadata, new_versions).await.map(drop)
+            }
+            Self::Writes { config, task_id, task_path, writes } => {
+                saver.put_writes(config, writes, task_id, task_path).await
             }
         }
     }
+}
+
+/// The same graph, at whatever checkpoint.
+fn same_graph(a: &CheckpointConfig, b: &CheckpointConfig) -> bool {
+    a.thread_id == b.thread_id && a.ns() == b.ns()
 }
 
 #[derive(Default)]
@@ -69,17 +91,29 @@ impl Queue {
     /// Keeps only the newest checkpoint of each graph: the older one was
     /// never written, so the newer one takes its place in the history.
     fn buffer(&mut self, mut write: Write) {
-        if let Write::Checkpoint { key, checkpoint } = &mut write {
-            let older = self.writes.iter().position(
-                |queued| matches!(queued, Write::Checkpoint { key: other, .. } if other == key),
-            );
-            if let Some(Write::Checkpoint { checkpoint: older, .. }) =
-                older.and_then(|index| self.writes.remove(index))
+        if let Write::Checkpoint { config, checkpoint, new_versions, .. } = &mut write {
+            let older = self.writes.iter().position(|queued| {
+                matches!(queued, Write::Checkpoint { config: other, .. } if same_graph(other, config))
+            });
+            if let Some(Write::Checkpoint {
+                config: older_config,
+                checkpoint: older,
+                new_versions: older_versions,
+                ..
+            }) = older.and_then(|index| self.writes.remove(index))
             {
-                checkpoint.parent_id = older.parent_id;
+                config.checkpoint_id = older_config.checkpoint_id;
+                // Values new in the older checkpoint were never stored either.
+                for channel in older_versions.into_keys() {
+                    if let Some(version) = checkpoint.channel_versions.get(&channel) {
+                        new_versions.insert(channel, version.clone());
+                    }
+                }
+                let config = config.clone();
                 self.writes.retain(|queued| {
-                    !matches!(queued, Write::Progress { key: other, checkpoint_id, .. }
-                        if other == key && *checkpoint_id == older.id)
+                    !matches!(queued, Write::Writes { config: other, .. }
+                        if same_graph(other, &config)
+                            && other.checkpoint_id.as_deref() == Some(older.id.as_str()))
                 });
             }
         }

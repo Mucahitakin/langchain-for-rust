@@ -1,6 +1,6 @@
 //! A graph that can run.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 
@@ -8,7 +8,9 @@ use futures::FutureExt;
 use futures::stream::{self, BoxStream, StreamExt};
 use langchain_core::callbacks::{EventData, EventFilter, EventType, StreamEvent};
 use langchain_core::{Error, Result};
-use langgraph_checkpoint::{ThreadKey, now_ms};
+use langgraph_checkpoint::{
+    Cache, CheckpointConfig, InMemoryCache, ListOptions, ThreadKey, now_ms,
+};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tracing::Instrument;
@@ -16,8 +18,9 @@ use tracing::Instrument;
 use super::{CompileOptions, Edge, Handlers, Join, Node, State};
 use crate::pregel;
 use crate::runtime::{
-    Answers, Durability, Hub, Input, Output, RunConfig, RunOutput, Scope, Sink, Snapshot,
-    StreamItem, StreamMode, Trace, Writer, json,
+    Answers, Durability, Event, Hub, Input, Output, RunConfig, RunOutput, Scope, Sink, Snapshot,
+    StreamItem, StreamMode, StreamTransformer, StreamTransformerFactory, Trace, Writer, json,
+    mode_of, transform,
 };
 
 /// Name of a graph run in its events unless the config names it.
@@ -28,48 +31,47 @@ pub(crate) struct Inner<S: State> {
     pub edges: HashMap<String, Vec<Edge<S>>>,
     pub joins: Vec<Join>,
     pub handlers: Handlers,
-    pub cache: Mutex<NodeCache>,
+    pub cache: Arc<dyn Cache>,
     pub options: CompileOptions,
     pub running: Mutex<HashSet<ThreadKey>>,
+    /// Whether the state after the input step is streamed as values. Python
+    /// streams values only when output channels changed: the input of a
+    /// state graph writes the state, that of an entrypoint does not.
+    pub input_values: bool,
 }
 
-/// Results of cached nodes, kept in memory.
-#[derive(Default)]
-pub(crate) struct NodeCache {
-    entries: HashMap<String, (Option<tokio::time::Instant>, serde_json::Value)>,
+/// Namespace label of cached node results. Python `CACHE_NS_WRITES`.
+pub(crate) const CACHE_NS_WRITES: &str = "__pregel_ns_writes";
+
+/// Where the results of `node` are cached. Python uses the node function's
+/// identifier as the middle label, or `"__dynamic__"` without one; Rust
+/// closures have none.
+pub(crate) fn cache_namespace(node: &str) -> Vec<String> {
+    vec![CACHE_NS_WRITES.to_owned(), "__dynamic__".to_owned(), node.to_owned()]
 }
 
-impl NodeCache {
-    /// Bounds memory; a full cache drops expired entries, then everything.
-    const CAPACITY: usize = 1024;
-
-    pub fn get(&mut self, key: &str) -> Option<serde_json::Value> {
-        let now = tokio::time::Instant::now();
-        match self.entries.get(key) {
-            Some((Some(expiry), _)) if *expiry <= now => {
-                self.entries.remove(key);
-                None
-            }
-            Some((_, value)) => Some(value.clone()),
-            None => None,
-        }
-    }
-
-    pub fn put(&mut self, key: String, ttl: Option<std::time::Duration>, value: serde_json::Value) {
-        let now = tokio::time::Instant::now();
-        if self.entries.len() >= Self::CAPACITY {
-            self.entries.retain(|_, (expiry, _)| expiry.is_none_or(|expiry| expiry > now));
-            if self.entries.len() >= Self::CAPACITY {
-                self.entries.clear();
-            }
-        }
-        let expiry = ttl.and_then(|ttl| now.checked_add(ttl));
-        self.entries.insert(key, (expiry, value));
-    }
+/// The cache of a graph compiled without one: in memory, bounded, on Tokio's
+/// clock so that paused test time expires entries.
+pub(crate) fn memory_cache() -> Arc<dyn Cache> {
+    let start = tokio::time::Instant::now();
+    let base = now_ms();
+    let clock =
+        move || base.saturating_add(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX));
+    Arc::new(InMemoryCache::new().with_capacity(1024).with_clock(clock))
 }
 
 /// A validated graph. Cloning it is cheap.
 pub struct Graph<S: State>(pub(crate) Arc<Inner<S>>);
+
+impl<S: State> Graph<S> {
+    /// Stops streaming the state after the input step, for entrypoints.
+    pub(crate) fn without_input_values(mut self) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.input_values = false;
+        }
+        self
+    }
+}
 
 impl<S: State> Clone for Graph<S> {
     fn clone(&self) -> Self {
@@ -90,6 +92,25 @@ impl Drop for Lease<'_> {
 }
 
 impl<S: State> Graph<S> {
+    /// Deletes the cached results of these nodes, or of every node with a
+    /// [`CachePolicy`](crate::CachePolicy) when `nodes` is `None`. Python
+    /// `clear_cache` / `aclear_cache`.
+    pub async fn clear_cache(&self, nodes: Option<&[&str]>) -> Result<()> {
+        let namespaces: Vec<Vec<String>> = self
+            .0
+            .nodes
+            .iter()
+            .filter(|(name, node)| {
+                node.options.cache.is_some() && nodes.is_none_or(|n| n.contains(&name.as_str()))
+            })
+            .map(|(name, _)| cache_namespace(name))
+            .collect();
+        if namespaces.is_empty() {
+            return Ok(());
+        }
+        self.0.cache.clear(Some(&namespaces)).await
+    }
+
     /// Starts a run and waits for it to finish or to be interrupted.
     pub async fn invoke(&self, input: S::Update, config: &RunConfig) -> Result<RunOutput<S>> {
         self.run(Input::New(input), config).await
@@ -100,40 +121,128 @@ impl<S: State> Graph<S> {
         self.execute(input, config, None, None).await
     }
 
-    /// Starts or continues a run and reports events. Dropping the stream stops
-    /// the run.
+    /// Starts or continues a run and reports events, Python's `stream` with
+    /// `subgraphs=True`: events of nested graphs come with their
+    /// [`namespace`](Event::namespace). Dropping the stream stops the run.
+    ///
+    /// As in Python, [stream transformers](StreamTransformer) do not apply
+    /// here; they apply to [`stream_events_v3`](Self::stream_events_v3).
     pub fn stream(
         &self,
         input: Input<S::Update>,
         config: RunConfig,
         modes: &[StreamMode],
     ) -> BoxStream<'static, Result<StreamItem<S>>> {
+        self.stream_with(input, config, modes.to_vec(), Vec::new(), None)
+    }
+
+    /// Starts or continues a run and reports its events through the stream
+    /// transformers, Python's `stream_events(version="v3")`: those of
+    /// [`CompileOptions::transformers`] and then `transformers`, each created
+    /// fresh for the run. Dropping the stream stops the run.
+    ///
+    /// As in Python, the graph is asked for the modes the transformers
+    /// require (see [`StreamTransformer::required_modes`]) plus
+    /// [`StreamMode::Values`], [`StreamMode::Messages`], and
+    /// [`StreamMode::Tasks`], which LangGraph's built-in transformers require,
+    /// including the events of nested graphs. Every event the transformers
+    /// pass on is yielded except those of [`StreamMode::Tasks`], which
+    /// LangGraph folds into its lifecycle and subgraph projections. The last
+    /// item, [`StreamItem::Output`], is the state as the run left it, Python's
+    /// `run.output`, which the transformers do not change.
+    pub fn stream_events_v3(
+        &self,
+        input: Input<S::Update>,
+        config: RunConfig,
+        transformers: &[StreamTransformerFactory],
+    ) -> BoxStream<'static, Result<StreamItem<S>>> {
+        let transformers: Vec<Box<dyn StreamTransformer>> = self
+            .0
+            .options
+            .transformers
+            .iter()
+            .chain(transformers)
+            .map(|factory| factory())
+            .collect();
+        let mut modes = vec![StreamMode::Values, StreamMode::Messages, StreamMode::Tasks];
+        for mode in transformers.iter().flat_map(|transformer| transformer.required_modes()) {
+            if !modes.contains(&mode) {
+                modes.push(mode);
+            }
+        }
+        self.stream_with(input, config, modes, transformers, Some(StreamMode::Tasks))
+    }
+
+    /// Streams a run, passing its events through `transformers` and then
+    /// leaving out those of the mode `hidden`.
+    fn stream_with(
+        &self,
+        input: Input<S::Update>,
+        config: RunConfig,
+        modes: Vec<StreamMode>,
+        mut transformers: Vec<Box<dyn StreamTransformer>>,
+        hidden: Option<StreamMode>,
+    ) -> BoxStream<'static, Result<StreamItem<S>>> {
         let (sender, mut events) = mpsc::unbounded_channel();
         let sink = Sink { sender, modes: modes.into() };
         let graph = self.clone();
-        let mut run = async move { graph.execute(input, &config, Some(sink), None).await }.boxed();
+        let mut run =
+            Some(async move { graph.execute(input, &config, Some(sink), None).await }.boxed());
         let mut output = None;
-        let mut ended = false;
+        let mut ready: VecDeque<Event> = VecDeque::new();
+        let mut failed = false;
         stream::poll_fn(move |cx| {
-            if output.is_none()
-                && !ended
-                && let Poll::Ready(result) = run.poll_unpin(cx)
-            {
-                output = Some(result);
-            }
-            // Everything sent before the end comes before the output. Senders kept
-            // by background work of a node do not hold the stream open.
-            match events.poll_recv(cx) {
-                Poll::Ready(Some(event)) => Poll::Ready(Some(Ok(StreamItem::Event(event)))),
-                _ if ended => Poll::Ready(None),
-                _ => match output.take() {
-                    Some(result) => {
-                        ended = true;
+            loop {
+                if failed {
+                    return Poll::Ready(None);
+                }
+                if let Some(event) = ready.pop_front() {
+                    return Poll::Ready(Some(Ok(StreamItem::Event(event))));
+                }
+                if output.is_none()
+                    && let Some(running) = run.as_mut()
+                    && let Poll::Ready(result) = running.poll_unpin(cx)
+                {
+                    output = Some(result);
+                }
+                // Everything sent before the end comes before the output. Senders
+                // kept by background work of a node do not hold the stream open.
+                let event = match events.poll_recv(cx) {
+                    Poll::Ready(Some(event)) => event,
+                    _ if run.is_none() => return Poll::Ready(None),
+                    _ => match output.take() {
+                        // The receiver may hold events back to let other tasks
+                        // run; they still come before the output.
+                        Some(result) if let Ok(event) = events.try_recv() => {
+                            output = Some(result);
+                            event
+                        }
+                        Some(result) => {
+                            run = None;
+                            events.close();
+                            return Poll::Ready(Some(result.map(StreamItem::Output)));
+                        }
+                        None => return Poll::Pending,
+                    },
+                };
+                if transformers.is_empty() && hidden.is_none() {
+                    return Poll::Ready(Some(Ok(StreamItem::Event(event))));
+                }
+                match transform(&mut transformers, event) {
+                    Ok(changed) => ready.extend(
+                        changed
+                            .into_iter()
+                            .filter(|event| hidden.is_none() || mode_of(&event.kind) != hidden),
+                    ),
+                    Err(error) => {
+                        // Dropping the run stops it.
+                        failed = true;
+                        run = None;
+                        output = None;
                         events.close();
-                        Poll::Ready(Some(result.map(StreamItem::Output)))
+                        return Poll::Ready(Some(Err(error)));
                     }
-                    None => Poll::Pending,
-                },
+                }
             }
         })
         .boxed()
@@ -146,6 +255,10 @@ impl<S: State> Graph<S> {
     /// and subgraph, and the model, tool, retriever, and custom events that
     /// nodes report through their [`Context`](crate::Context). If the run
     /// fails, the last item is the error. Dropping the stream stops the run.
+    ///
+    /// This is Python's `astream_events(version="v2")`, which, unlike
+    /// [`stream_events_v3`](Self::stream_events_v3), does not go through
+    /// stream transformers.
     ///
     /// ```ignore
     /// let mut events = graph.stream_events(Input::New(update), RunConfig::default());
@@ -172,18 +285,22 @@ impl<S: State> Graph<S> {
     ) -> BoxStream<'static, Result<StreamEvent>> {
         let (sender, events) = mpsc::unbounded_channel();
         let graph = self.clone();
-        let run = async move {
-            graph.execute(input, &config, None, Some((sender, filter))).await.map(drop)
-        };
+        let output: Output = (sender, filter);
+        let run = async move { graph.execute(input, &config, None, Some(output)).await.map(drop) };
         event_stream(run.boxed(), events)
     }
 
-    /// Returns the saved state of a thread.
+    /// Returns the saved state of a thread: the latest checkpoint, or the
+    /// one chosen with [`RunConfig::at_checkpoint`]. Python `get_state`; for
+    /// the latest checkpoint only interrupts still waiting for an answer are
+    /// shown.
     pub async fn get_state(&self, config: &RunConfig) -> Result<Option<Snapshot<S>>> {
         let scope = self.scope(config, None, Durability::Sync)?;
         let (saver, key) = persistence(&scope)?;
-        let saved = saver.get(key, config.checkpoint_id.as_deref()).await?;
-        saved.map(pregel::snapshot).transpose()
+        let id = config.checkpoint_id.clone();
+        let latest = id.is_none();
+        let saved = saver.get_tuple(&CheckpointConfig::from_key(key, id)).await?;
+        saved.map(|saved| pregel::snapshot(saved, latest)).transpose()
     }
 
     /// Whether runs are saved, so that they need a thread.
@@ -191,11 +308,22 @@ impl<S: State> Graph<S> {
         self.0.options.checkpointer.is_some()
     }
 
-    /// Returns saved states, newest first.
+    /// Returns up to `limit` saved states, newest first.
     pub async fn history(&self, config: &RunConfig, limit: usize) -> Result<Vec<Snapshot<S>>> {
+        self.get_state_history(config, &ListOptions::limit(limit)).await
+    }
+
+    /// Returns saved states, newest first, whose metadata matches
+    /// `options.filter`, older than `options.before`, at most
+    /// `options.limit`. Python `get_state_history(config, filter=, before=,
+    /// limit=)`.
+    pub async fn get_state_history(
+        &self,
+        config: &RunConfig,
+        options: &ListOptions,
+    ) -> Result<Vec<Snapshot<S>>> {
         let scope = self.scope(config, None, Durability::Sync)?;
-        let (saver, key) = persistence(&scope)?;
-        saver.list(key, limit).await?.into_iter().map(pregel::snapshot).collect()
+        pregel::history(&scope, options).await
     }
 
     /// Changes the saved state by hand and returns the new checkpoint.
@@ -289,7 +417,7 @@ impl<S: State> Graph<S> {
     ) -> Result<RunOutput<S>> {
         let checkpoint_id = config.checkpoint_id.as_deref();
         let start = match input {
-            Input::New(update) => pregel::start(&self.0, &scope, checkpoint_id, update).await?,
+            Input::New(update) => pregel::start(&scope, checkpoint_id, update).await?,
             Input::Continue => pregel::proceed(&scope, checkpoint_id).await?,
             Input::Resume(answers) => {
                 let (start, answers) = pregel::resume(&scope, checkpoint_id, answers).await?;
@@ -309,12 +437,12 @@ impl<S: State> Graph<S> {
         // A call of this graph earlier in the run may still be writing.
         scope.flush().await?;
         let saved = match scope.persistence() {
-            Some((saver, key)) => saver.get(key, None).await?,
+            Some((saver, key)) => saver.get_tuple(&CheckpointConfig::from_key(key, None)).await?,
             None => None,
         };
         let start = match saved {
             Some(saved) => pregel::Start::from_saved(saved)?,
-            None => pregel::start(&self.0, &scope, None, input).await?,
+            None => pregel::start(&scope, None, input).await?,
         };
         pregel::run(&self.0, start, scope).await
     }
@@ -340,7 +468,7 @@ impl<S: State> Graph<S> {
             nested: false,
             sink,
             answers: Arc::new(BTreeMap::new()),
-            step_limit: config.step_limit,
+            step_limit: config.step_limit(),
             max_concurrency: config.max_concurrency,
             context: config.context.clone(),
             handoff: Arc::default(),
@@ -349,6 +477,8 @@ impl<S: State> Graph<S> {
                 .clone()
                 .map(|saver| Arc::new(Writer::new(saver, durability))),
             trace: None,
+            parents: Arc::default(),
+            metadata: Arc::new(config.metadata.clone()),
         })
     }
 
@@ -391,6 +521,11 @@ fn event_stream(
             Poll::Ready(Some(event)) => Poll::Ready(Some(Ok(event))),
             _ if ended => Poll::Ready(None),
             _ => match result.take() {
+                // The receiver may hold events back to let other tasks run.
+                Some(done) if let Ok(event) = events.try_recv() => {
+                    result = Some(done);
+                    Poll::Ready(Some(Ok(event)))
+                }
                 Some(done) => {
                     ended = true;
                     events.close();
@@ -416,10 +551,6 @@ pub(crate) fn new_id() -> String {
 }
 
 impl<S: State> Inner<S> {
-    pub fn cache(&self) -> std::sync::MutexGuard<'_, NodeCache> {
-        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     pub fn node(&self, name: &str) -> Result<&Node<S>> {
         self.nodes
             .get(name)

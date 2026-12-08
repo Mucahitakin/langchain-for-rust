@@ -73,6 +73,14 @@ impl Summarization {
 
 #[async_trait]
 impl Middleware for Summarization {
+    fn name(&self) -> String {
+        "SummarizationMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE.with_before_model()
+    }
+
     async fn before_model(&self, state: &AgentState, context: &Context) -> Result<Hook> {
         let cut = self.cut(&state.messages);
         // Replacing one message, such as the last summary, would not help.

@@ -8,7 +8,7 @@ mod utils;
 
 pub use ai::{AiMessage, StopReason, Usage};
 pub use chunk::{AiMessageChunk, ContentDelta, MessageAccumulator};
-pub use content::{ContentBlock, ImageSource, ToolCall};
+pub use content::{ContentBlock, DataContent, PlainTextContent, ToolCall, text_of};
 pub use tool::ToolMessage;
 pub use utils::{
     MessageFilter, MessageType, count_text_tokens_approximately, count_tokens_approximately,
@@ -97,7 +97,7 @@ impl Message {
             Self::System { content, .. } => content.clone(),
             Self::Human { content, .. } => join_text(content),
             Self::Ai(m) => m.text(),
-            Self::Tool(m) => m.content.clone(),
+            Self::Tool(m) => m.text(),
         }
     }
 }
@@ -141,11 +141,8 @@ mod tests {
                 ..Default::default()
             }),
             Message::Tool(ToolMessage {
-                tool_call_id: "1".into(),
-                name: "t".into(),
-                content: "ok".into(),
-                is_error: false,
                 artifact: Some(json!({"exit_code": 0})),
+                ..ToolMessage::new("1", "t", "ok")
             }),
             Message::human("named").with_name("ada"),
             Message::Ai(AiMessage { name: Some("agent".into()), ..AiMessage::new("x") }),

@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::{ToolCommand, ToolRuntime};
 use crate::utils::plain_schema;
@@ -52,7 +52,28 @@ impl ToolDefinition {
     }
 }
 
+/// How a tool's function answers, LangChain's `response_format`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolResponseFormat {
+    /// The answer is the content shown to the model.
+    #[default]
+    Content,
+    /// The answer is the content and an artifact kept in the
+    /// [`ToolMessage`](crate::ToolMessage) but not shown to the model.
+    ContentAndArtifact,
+}
+
 /// An action the model can request.
+///
+/// Besides running, a tool describes itself like LangChain's `BaseTool`:
+/// [`tags`](Self::tags) and [`metadata`](Self::metadata) go into the events of
+/// its runs (`on_tool_start` and the rest), [`return_direct`](Self::return_direct)
+/// ends an agent's run with its answer, [`response_format`](Self::response_format)
+/// says whether it answers with an artifact, and [`extras`](Self::extras)
+/// holds provider-specific settings that chat models put into the tool's
+/// definition (for example Anthropic's `cache_control` or `defer_loading`).
 #[async_trait]
 pub trait Tool: Send + Sync {
     /// Description sent to the model.
@@ -74,6 +95,36 @@ pub trait Tool: Send + Sync {
     /// run ends only when every call of the reply was to such a tool.
     fn return_direct(&self) -> bool {
         false
+    }
+
+    /// Tags of the tool's runs, LangChain's `BaseTool.tags`. They are added
+    /// to the tags of the events of each call, such as `on_tool_start`.
+    fn tags(&self) -> &[String] {
+        &[]
+    }
+
+    /// Metadata of the tool's runs, LangChain's `BaseTool.metadata`. It is
+    /// added to the metadata of the events of each call, such as
+    /// `on_tool_start`.
+    fn metadata(&self) -> Option<&Map<String, Value>> {
+        None
+    }
+
+    /// Whether the tool answers with content alone or with content and an
+    /// artifact, LangChain's `response_format`. It only describes the tool:
+    /// the artifact itself travels in the [`ToolCommand`].
+    fn response_format(&self) -> ToolResponseFormat {
+        ToolResponseFormat::Content
+    }
+
+    /// Provider-specific settings of the tool, LangChain's `BaseTool.extras`.
+    /// Agents pass them with the definition in
+    /// [`ChatRequest::tool_extras`](crate::ChatRequest::tool_extras), and each
+    /// chat model sends the keys its LangChain integration sends, such as
+    /// `cache_control`, `defer_loading`, `input_examples`,
+    /// `eager_input_streaming`, and `allowed_callers` for Anthropic.
+    fn extras(&self) -> Option<&Map<String, Value>> {
+        None
     }
 
     /// Runs the tool with access to the run that calls it, and may change

@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 
 use langchain_core::language_models::{ChatRequest, ToolChoice};
-use langchain_core::messages::ImageSource;
 use langchain_core::tools::ToolDefinition;
 use langchain_core::{ContentBlock, Error, Message, Result};
 use serde::Serialize;
@@ -255,12 +254,11 @@ fn user_parts(content: &[ContentBlock]) -> Vec<Part<'_>> {
         .iter()
         .filter_map(|block| match block {
             ContentBlock::Text { text } => text_part(text),
-            ContentBlock::Image { source } => {
-                let url = match source {
-                    ImageSource::Url { url } => Cow::Borrowed(url.as_str()),
-                    ImageSource::Base64 { media_type, data } => {
-                        Cow::Owned(format!("data:{media_type};base64,{data}"))
-                    }
+            // An image URL, or base64 data as a `data:` URL.
+            ContentBlock::Image(image) => {
+                let url = match &image.url {
+                    Some(url) => Cow::Borrowed(url.as_str()),
+                    None => Cow::Owned(image.data_url()?),
                 };
                 Some(Part::Known(KnownPart::ImageUrl { image_url: ImageUrl { url } }))
             }

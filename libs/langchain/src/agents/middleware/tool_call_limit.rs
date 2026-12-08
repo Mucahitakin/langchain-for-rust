@@ -22,6 +22,17 @@ pub struct ToolCallLimit {
 
 #[async_trait]
 impl Middleware for ToolCallLimit {
+    fn name(&self) -> String {
+        match &self.tool {
+            Some(tool) => format!("ToolCallLimitMiddleware[{tool}]"),
+            None => "ToolCallLimitMiddleware".into(),
+        }
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE.with_after_model()
+    }
+
     async fn after_model(&self, state: &AgentState, _: &Context) -> Result<Hook> {
         let applies = |name: &str| self.tool.as_deref().is_none_or(|tool| tool == name);
         let left = |limit: Option<u64>, counters: &Counters| {

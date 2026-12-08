@@ -46,6 +46,10 @@ impl CompletionCallback {
 
 #[async_trait]
 impl Middleware for CompletionCallback {
+    fn hooks(&self) -> langchain::agents::middleware::Hooks {
+        langchain::agents::middleware::Hooks::NONE.with_after_agent()
+    }
+
     async fn after_agent(&self, state: &AgentState, context: &Context) -> Result<Hook> {
         let completion = Completion {
             status: state.finish.unwrap_or(Finish::Stopped),

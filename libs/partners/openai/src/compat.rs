@@ -85,7 +85,64 @@ pub struct Compatibility {
     /// `tool_choice_option`, as IBM watsonx.ai's chat API wants; a choice of
     /// one named tool still goes in `tool_choice`.
     pub tool_choice_option: bool,
+    /// Keys of a tool's [`extras`](langchain_core::Tool::extras) (passed in
+    /// [`ChatRequest::tool_extras`](langchain_core::ChatRequest::tool_extras))
+    /// sent at the top level of its tool object, as LangChain's
+    /// `BaseChatOpenAI.bind_tools` does with `defer_loading` and `async`.
+    /// Servers whose LangChain integration does not send any leave it empty.
+    pub tool_extras: &'static [&'static str],
+    /// How image, audio, video and file blocks are sent; see [`MediaFormat`].
+    pub media: MediaFormat,
+    /// MIME types reported by
+    /// [`ChatModel::supports_media`](langchain_core::ChatModel::supports_media);
+    /// `image/*` stands for an image given by URL.
+    pub media_types: &'static [&'static str],
+    /// Sends the content parts of a multimodal tool result as one string,
+    /// their JSON as Python's `json.dumps` writes it, as `ChatDeepSeek` does.
+    pub tool_content_as_json: bool,
+    /// Copies `prompt_cache_breakpoint` from the extras of a data block to
+    /// its content part, as `ChatOpenAI` (but not `ChatGroq`,
+    /// `ChatMistralAI` or `ChatOpenRouter`) does.
+    pub prompt_cache_breakpoints: bool,
 }
+
+/// How a server takes image, audio, video and file blocks in Chat Completions
+/// messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MediaFormat {
+    /// LangChain's `convert_to_openai_data_block`, as `ChatOpenAI`, `ChatGroq`
+    /// and `ChatMistralAI` send them: images as `image_url` (a URL or a
+    /// `data:` URL), base64 files as `file` with `file_data` and `filename`,
+    /// file ids as `file` with `file_id`, and base64 audio as `input_audio`.
+    /// File URLs, audio that is not base64, video and plain-text documents
+    /// are an [`Error::InvalidInput`](langchain_core::Error::InvalidInput).
+    OpenAi,
+    /// `ChatOpenRouter`'s format: as [`OpenAi`](Self::OpenAi), except that video
+    /// goes as `video_url` and a file as `file` whose `file_data` is its URL
+    /// or a `data:` URL; file ids are an error.
+    OpenRouter,
+}
+
+/// Images only: PNG, JPEG, GIF, WebP and URLs.
+pub const IMAGE_MEDIA_TYPES: &[&str] =
+    &["image/png", "image/jpeg", "image/gif", "image/webp", "image/*"];
+
+/// What OpenAI's Chat Completions API takes: images, WAV and MP3 audio, and
+/// PDF files.
+pub const OPENAI_MEDIA_TYPES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/*",
+    "audio/wav",
+    "audio/mp3",
+    "application/pdf",
+];
+
+/// Keys of tool extras that LangChain's `ChatOpenAI` sends with a tool.
+pub const OPENAI_TOOL_EXTRAS: &[&str] = &["defer_loading", "async"];
 
 impl Compatibility {
     /// OpenAI's own behavior.
@@ -104,6 +161,11 @@ impl Compatibility {
             echo_reasoning: false,
             response_fields: &[],
             tool_choice_option: false,
+            tool_extras: OPENAI_TOOL_EXTRAS,
+            media: MediaFormat::OpenAi,
+            media_types: OPENAI_MEDIA_TYPES,
+            tool_content_as_json: false,
+            prompt_cache_breakpoints: true,
         }
     }
 

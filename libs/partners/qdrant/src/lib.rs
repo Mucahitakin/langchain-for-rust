@@ -27,10 +27,12 @@
 
 mod filter;
 mod store;
+mod translator;
 
 pub use filter::QdrantFilter;
 pub use langchain_http::HttpConfig;
 pub use store::{Distance, QdrantVectorStore};
+pub use translator::QdrantTranslator;
 
 /// Environment variable read by [`QdrantVectorStore::from_env`] for the URL.
 pub const URL_VARIABLE: &str = "QDRANT_URL";

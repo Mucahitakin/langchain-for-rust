@@ -47,6 +47,14 @@ impl std::fmt::Debug for ClaudeBash {
 
 #[async_trait]
 impl Middleware for ClaudeBash {
+    fn name(&self) -> String {
+        "ClaudeBashToolMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE.with_before_agent().with_after_agent()
+    }
+
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         Ok(vec![self.shell.tool_named(BASH_TOOL_NAME)?])
     }

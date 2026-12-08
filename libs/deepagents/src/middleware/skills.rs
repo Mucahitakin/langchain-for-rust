@@ -126,6 +126,14 @@ impl Skills {
 
 #[async_trait]
 impl Middleware for Skills {
+    fn name(&self) -> String {
+        "SkillsMiddleware".into()
+    }
+
+    fn hooks(&self) -> langchain::agents::middleware::Hooks {
+        langchain::agents::middleware::Hooks::NONE.with_before_agent().with_before_model()
+    }
+
     async fn before_agent(&self, state: &AgentState, context: &Context) -> Result<Hook> {
         let skills = self.load(Run { state, context }).await?;
         let skills =

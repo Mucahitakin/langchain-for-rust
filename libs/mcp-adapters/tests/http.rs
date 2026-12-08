@@ -2,12 +2,18 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
+
+use async_trait::async_trait;
 
 use langchain_core::tools::Tool;
 use langchain_core::{Error, SecretString};
 use langchain_mcp_adapters::{
-    Connection, HttpConnection, McpLimits, McpSession, MultiServerMcpClient,
+    Connection, HttpConnection, McpLimits, McpSession, McpToolCallHandler, McpToolCallRequest,
+    McpToolCallResult, McpToolOptions, MultiServerMcpClient, ToolCallInterceptor,
+    load_mcp_tools_with,
 };
 use serde_json::{Value, json};
 use wiremock::matchers::method;
@@ -100,7 +106,7 @@ async fn lists_and_calls_tools_over_json_and_sse() {
     let session = McpSession::connect("mock", &connection(&server).into(), limits()).await.unwrap();
     let tools = session.tools(Some("mock")).await.unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t.definition().name.as_str()).collect();
-    assert_eq!(names, ["mock__echo", "mock__leak", "mock__fail"]);
+    assert_eq!(names, ["mock_echo", "mock_leak", "mock_fail"]);
     assert_eq!(tools[0].remote_name(), "echo");
     assert_eq!(tools[0].call(json!({"text": "hi"})).await.unwrap(), "hi");
     assert!(matches!(tools[2].call(json!({})).await, Err(Error::Tool(t)) if t == "no"));
@@ -135,7 +141,7 @@ async fn keeps_secrets_out_of_errors_and_debug_output() {
     let error = session.call_tool("leak", json!({})).await.unwrap_err();
     let text = format!("{error} {error:?}");
     assert!(!text.contains(TOKEN), "{text}");
-    client.close().await;
+    session.close().await;
 
     // A server that refuses the handshake and echoes the credential.
     let refusing = MockServer::start().await;
@@ -171,4 +177,81 @@ async fn times_out_a_server_that_never_answers() {
     let limits = McpLimits { startup_timeout: Duration::from_millis(500), ..limits() };
     let error = McpSession::connect("slow", &connection(&server).into(), limits).await.unwrap_err();
     assert!(error.to_string().contains("no answer"), "{error}");
+}
+
+/// Sets headers for every call, as Python's `request.override(headers=...)`.
+struct Tenant;
+
+#[async_trait]
+impl ToolCallInterceptor for Tenant {
+    async fn intercept(
+        &self,
+        mut request: McpToolCallRequest,
+        handler: McpToolCallHandler<'_>,
+    ) -> langchain_core::Result<McpToolCallResult> {
+        request.headers = Some(BTreeMap::from([
+            ("X-Tenant".to_owned(), "t1".to_owned()),
+            ("x-client".to_owned(), "override".to_owned()),
+        ]));
+        handler.call(request).await
+    }
+}
+
+/// The POST requests received, as (method, x-tenant, x-client).
+async fn received(server: &MockServer) -> Vec<(String, Option<String>, Option<String>)> {
+    let requests = server.received_requests().await.unwrap();
+    requests
+        .iter()
+        .filter(|r| r.method.as_str() == "POST")
+        .map(|r| {
+            let message: Value = serde_json::from_slice(&r.body).unwrap();
+            let header = |name: &str| r.headers.get(name).map(|v| v.to_str().unwrap().to_owned());
+            (message["method"].as_str().unwrap().to_owned(), header("x-tenant"), header("x-client"))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn opens_a_session_per_call_with_the_headers_of_interceptors() {
+    let server = mock().await;
+    let client = MultiServerMcpClient::new([("mock", Connection::from(connection(&server)))])
+        .unwrap()
+        .with_limits(limits())
+        .with_tool_interceptors([Arc::new(Tenant) as Arc<dyn ToolCallInterceptor>]);
+    let tools = client.tools().await.unwrap();
+    let initializations = |posts: &[(String, Option<String>, Option<String>)]| {
+        posts.iter().filter(|(method, ..)| method == "initialize").count()
+    };
+    assert_eq!(initializations(&received(&server).await), 1, "one session to list the tools");
+    for _ in 0..2 {
+        assert_eq!(tools[0].call(json!({"text": "hi"})).await.unwrap(), "hi");
+    }
+    let posts = received(&server).await;
+    assert_eq!(initializations(&posts), 3, "a new session for each call: {posts:?}");
+    let calls: Vec<_> = posts.iter().filter(|(method, ..)| method == "tools/call").collect();
+    assert_eq!(calls.len(), 2);
+    for (_, tenant, client) in calls {
+        assert_eq!((tenant.as_deref(), client.as_deref()), (Some("t1"), Some("override")));
+    }
+    let listing = posts.iter().find(|(method, ..)| method == "tools/list").unwrap();
+    assert_eq!((listing.1.as_deref(), listing.2.as_deref()), (None, Some("tests")));
+
+    // In an explicit session, headers of interceptors are ignored, as in Python.
+    let server = mock().await;
+    let client = MultiServerMcpClient::new([("mock", Connection::from(connection(&server)))])
+        .unwrap()
+        .with_limits(limits());
+    let session = client.session("mock").await.unwrap();
+    let options =
+        McpToolOptions { interceptors: vec![Arc::new(Tenant)], ..McpToolOptions::default() };
+    let tools = load_mcp_tools_with(&session, &options).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(tools[0].call(json!({"text": "hi"})).await.unwrap(), "hi");
+    }
+    session.close().await;
+    let posts = received(&server).await;
+    assert_eq!(initializations(&posts), 1, "{posts:?}");
+    for (_, tenant, client) in &posts {
+        assert_eq!((tenant.as_deref(), client.as_deref()), (None, Some("tests")));
+    }
 }

@@ -5,12 +5,12 @@ mod compiled;
 mod mermaid;
 mod state;
 
-pub use builder::{CachePolicy, CompileOptions, NodeOptions, StateGraph};
+pub use builder::{CacheKeyFunc, CachePolicy, CompileOptions, NodeOptions, StateGraph};
 pub use compiled::Graph;
 pub use state::{Change, State, Untracked};
 
 pub(crate) use builder::{Edge, Handlers, Join, Node};
-pub(crate) use compiled::{Inner, new_id};
+pub(crate) use compiled::{Inner, cache_namespace, memory_cache, new_id};
 
 /// Where a graph begins.
 pub const START: &str = "__start__";

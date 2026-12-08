@@ -46,6 +46,7 @@ pub fn patch_tool_calls(messages: &[Message]) -> Option<Vec<Message>> {
                     content: format!(
                         "Tool call {name} with id {id} was cancelled: it was not run."
                     ),
+                    content_blocks: Vec::new(),
                     is_error: true,
                     artifact: None,
                 }));
@@ -57,6 +58,14 @@ pub fn patch_tool_calls(messages: &[Message]) -> Option<Vec<Message>> {
 
 #[async_trait]
 impl Middleware for PatchToolCalls {
+    fn name(&self) -> String {
+        "PatchToolCallsMiddleware".into()
+    }
+
+    fn hooks(&self) -> langchain::agents::middleware::Hooks {
+        langchain::agents::middleware::Hooks::NONE.with_before_model()
+    }
+
     async fn before_model(&self, state: &AgentState, _: &Context) -> Result<Hook> {
         let update = patch_tool_calls(&state.messages).map(|messages| AgentUpdate {
             replace_messages: Some(messages),

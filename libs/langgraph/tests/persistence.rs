@@ -177,7 +177,8 @@ async fn finished_siblings_are_not_repeated_after_a_failure() {
     assert_eq!(state.errors.len(), 1);
     broken.store(false, Ordering::SeqCst);
     let done = graph.run(Input::Continue, &thread()).await.unwrap();
-    assert_eq!(done.state.0, ["in", "good", "bad"]);
+    // Writes apply by node name, as in Python.
+    assert_eq!(done.state.0, ["in", "bad", "good"]);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
 
@@ -192,7 +193,7 @@ async fn history_can_be_replayed_and_edited() {
         .unwrap();
     let _ = graph.invoke("x".into(), &thread()).await.unwrap();
     let history = graph.history(&thread(), 10).await.unwrap();
-    assert_eq!(history.iter().map(|s| s.step).collect::<Vec<_>>(), [2, 1, 0]);
+    assert_eq!(history.iter().map(|s| s.step).collect::<Vec<_>>(), [2, 1, 0, -1]);
     let before_b = &history[1];
     assert_eq!((&before_b.next[..], before_b.source), (&["b".to_owned()][..], Source::Loop));
 

@@ -238,6 +238,11 @@ impl QdrantVectorStore {
         &self.collection
     }
 
+    /// The payload key that holds the metadata.
+    pub fn metadata_payload_key(&self) -> &str {
+        &self.metadata_key
+    }
+
     /// Whether the collection exists.
     pub async fn collection_exists(&self) -> Result<bool> {
         let path = format!("/collections/{}/exists", self.collection);

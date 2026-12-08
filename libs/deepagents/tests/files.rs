@@ -200,7 +200,11 @@ async fn two_changes_to_one_file_do_not_overwrite_each_other() {
         fake(vec![calls(&[write("/a", "1"), write("a", "2"), write("/b", "3")]), says("ok")]);
     let outcome = create_deep_agent(model).build().unwrap().run("go").await.unwrap();
     assert_eq!(outcome.state.data["files"], json!({"/a": "1", "/b": "3"}));
-    assert!(results(outcome.messages())[1].starts_with("! not run"));
+    // The denied call is answered in the hook's step, before the others run,
+    // like a rejection of Python's `HumanInTheLoopMiddleware`.
+    let found = results(outcome.messages());
+    assert!(found[0].starts_with("! not run"), "{found:?}");
+    assert_eq!(found.len(), 3);
 }
 
 #[tokio::test]
@@ -251,13 +255,10 @@ async fn images_are_shown_after_the_tool_results() {
     let sent = &model.requests()[1].messages;
     let Message::Human { content, .. } = sent.last().unwrap() else { panic!("expected the image") };
     let image = content.iter().find_map(|block| match block {
-        langchain::ContentBlock::Image { source } => Some(source.clone()),
+        langchain::ContentBlock::Image(data) => Some(data.clone()),
         _ => None,
     });
-    let expected = langchain::messages::ImageSource::Base64 {
-        media_type: "image/png".into(),
-        data: "iVBORw0KGgpyZXN0".into(),
-    };
+    let expected = langchain::messages::DataContent::from_base64("image/png", "iVBORw0KGgpyZXN0");
     assert_eq!(image, Some(expected));
     // Shown once, not again on later calls.
     assert!(outcome.state.data.get("images").is_none_or(|v| v.as_object().unwrap().is_empty()));

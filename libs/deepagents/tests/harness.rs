@@ -15,7 +15,6 @@ use deepagents::middleware::{Completion, patch_tool_calls};
 use deepagents::*;
 use langchain::agents::Finish;
 use langchain::agents::middleware::{Middleware, ModelRequest, NextModel};
-use langchain::messages::ImageSource;
 use langchain::{AiMessage, ContentBlock, Message, ToolMessage};
 use langgraph::RunConfig;
 use serde_json::json;
@@ -138,6 +137,7 @@ fn open_tool_calls_get_results() {
         tool_call_id: "a".into(),
         name: "ls".into(),
         content: "x".into(),
+        content_blocks: Vec::new(),
         is_error: false,
         artifact: None,
     });
@@ -174,9 +174,7 @@ fn media(request: &langchain::ChatRequest) -> Vec<ContentBlock> {
         Message::Human { content, .. } => content.clone(),
         _ => Vec::new(),
     });
-    blocks
-        .filter(|block| matches!(block, ContentBlock::Image { .. } | ContentBlock::Media { .. }))
-        .collect()
+    blocks.filter(|block| block.data().is_some()).collect()
 }
 
 #[tokio::test]
@@ -201,7 +199,7 @@ async fn audio_is_read_or_described_by_what_the_model_accepts() {
     let _ = create_deep_agent(listener).build().unwrap().run("go").await.unwrap();
     let found = media(&model.requests()[2]);
     let data = base64::engine::general_purpose::STANDARD.encode("ID3 fake");
-    assert_eq!(found, [ContentBlock::Media { media_type: "audio/mpeg".into(), data }]);
+    assert_eq!(found, [ContentBlock::from_base64("audio/mpeg", data)]);
 }
 
 #[tokio::test]
@@ -218,15 +216,13 @@ async fn binary_content_moves_to_blobs() {
         .offload_binary_content()
         .build()
         .unwrap();
-    let audio = ContentBlock::Media { media_type: "audio/wav".into(), data: encode(b"RIFFwav") };
+    let audio = ContentBlock::from_base64("audio/wav", encode(b"RIFFwav"));
     let input = Message::human_blocks(vec![ContentBlock::text("listen"), audio.clone()]);
     let outcome = agent.invoke(vec![input], &RunConfig::default()).await.unwrap();
 
     // The model got everything.
     assert_eq!(media(&model.requests()[0]), [audio]);
-    let image = ContentBlock::Image {
-        source: ImageSource::Base64 { media_type: "image/png".into(), data: encode(&png) },
-    };
+    let image = ContentBlock::image_base64("image/png", encode(&png));
     assert!(media(&model.requests()[1]).contains(&image));
 
     // The saved conversation holds references only.

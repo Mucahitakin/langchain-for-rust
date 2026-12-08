@@ -1,0 +1,26 @@
+# Neo4j 5 with APOC, for the integration tests of langchain-neo4j:
+#
+#   docker compose -f libs/partners/neo4j/docker-compose.yml up -d --wait
+#   LANGCHAIN_TEST_NEO4J_URL=http://localhost:17474 \
+#   LANGCHAIN_TEST_NEO4J_PASSWORD=langchain-test \
+#     cargo test -p langchain-neo4j --test integration
+#   docker compose -f libs/partners/neo4j/docker-compose.yml down -v
+name: langchain-neo4j-test
+services:
+  neo4j:
+    image: neo4j:5
+    container_name: langchain-neo4j-test
+    ports:
+      - "127.0.0.1:17474:7474"
+      - "127.0.0.1:17687:7687"
+    environment:
+      NEO4J_AUTH: neo4j/langchain-test
+      # APOC core ships in the image's labs folder; this only enables it.
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_dbms_security_procedures_unrestricted: apoc.*
+      NEO4J_server_memory_heap_max__size: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:7474 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 40

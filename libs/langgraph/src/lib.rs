@@ -15,17 +15,19 @@ mod pregel;
 pub mod runtime;
 
 pub use graph::{
-    CachePolicy, Change, CompileOptions, END, Graph, NodeOptions, START, State, StateGraph,
-    Untracked,
+    CacheKeyFunc, CachePolicy, Change, CompileOptions, END, Graph, NodeOptions, START, State,
+    StateGraph, Untracked,
 };
 pub use langchain_core::callbacks::{
     CallbackHandler, EventData, EventFilter, EventType, StreamEvent,
 };
 pub use langgraph_checkpoint as checkpoint;
 pub use langgraph_checkpoint::{
-    CheckpointSaver, InMemorySaver, InMemoryStore, Interrupt, Item, Store,
+    Cache, CheckpointConfig, CheckpointMetadata, CheckpointSaver, InMemoryCache, InMemorySaver,
+    InMemoryStore, Interrupt, Item, ListOptions, Store,
 };
 pub use runtime::{
     Answers, Command, Context, DebugCheckpoint, DebugTask, DebugTaskResult, Durability, Event,
-    EventKind, Goto, Input, Route, RunConfig, RunOutput, Snapshot, Status, StreamItem, StreamMode,
+    EventKind, Goto, Input, Route, RunConfig, RunOutput, Snapshot, SnapshotTask, Status,
+    StreamItem, StreamMode, StreamTransformer, StreamTransformerFactory,
 };

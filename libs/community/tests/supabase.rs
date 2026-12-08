@@ -151,3 +151,31 @@ fn validates_names() {
     assert!(store.clone().with_table("../auth").is_err());
     assert!(store.with_query_name("Match").is_err());
 }
+
+#[tokio::test]
+async fn structured_filters_travel_as_a_postgrest_and_parameter() {
+    use langchain_core::structured_query::{
+        Comparator, Comparison, FilterDirective, Operation, Operator, SelfQueryVectorStore,
+    };
+
+    let server = server(rows(false)).await;
+    let filter: FilterDirective = Operation::new(
+        Operator::Or,
+        vec![
+            Comparison::new(Comparator::Eq, "lang", "en").into(),
+            Comparison::new(Comparator::Gt, "year", 2020).into(),
+        ],
+    )
+    .into();
+    let filtered = Arc::new(store(&server)).with_structured_filter(&filter).unwrap();
+    filtered.similarity_search("alpha", 2, None).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let and: Vec<String> = requests[0]
+        .url
+        .query_pairs()
+        .filter(|(name, _)| name == "and")
+        .map(|(_, value)| value.into_owned())
+        .collect();
+    assert_eq!(and, ["(or(metadata->>lang.eq.en,metadata->year.gt.2020))"]);
+    assert_eq!(requests[0].body_json::<Value>().unwrap()["match_count"], 2);
+}

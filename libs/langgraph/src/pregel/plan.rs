@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use langchain_core::{Error, Result};
 use langgraph_checkpoint::Task;
+use langgraph_checkpoint::checkpoint::progress::sort_tasks;
 
 use crate::graph::{END, Edge, Inner, State, new_id};
 use crate::runtime::{Goto, Route};
@@ -81,7 +82,10 @@ impl<'a, S: State> Planner<'a, S> {
         }
     }
 
-    pub fn finish(self) -> Vec<Task> {
+    /// The tasks in the order Python runs them: nodes without an argument
+    /// by name, then runs with an argument in the order they were sent.
+    pub fn finish(mut self) -> Vec<Task> {
+        sort_tasks(&mut self.tasks);
         self.tasks
     }
 }

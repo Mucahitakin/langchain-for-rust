@@ -11,6 +11,8 @@ use crate::language_models::{ChatModel, ChatRequest, ChunkStream};
 use crate::messages::{AiMessage, AiMessageChunk, ContentBlock, ContentDelta};
 use crate::{Embeddings, Error, Result};
 
+pub use crate::language_models::{FakeListLlm, FakeStreamingListLlm};
+
 /// A chat model that returns scripted replies and records requests.
 ///
 /// By default [`stream`](ChatModel::stream) yields each reply as one chunk;

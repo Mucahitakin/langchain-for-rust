@@ -201,3 +201,27 @@ fn validates_names() {
     assert!(new("1docs").is_err());
     assert!(new("docs").unwrap().with_keyspace("ks-1").is_err());
 }
+
+#[tokio::test]
+async fn structured_filters_travel_under_metadata() {
+    use langchain_core::structured_query::{
+        Comparator, Comparison, FilterDirective, Operation, Operator, SelfQueryVectorStore,
+    };
+
+    let server = server(found(false)).await;
+    let filter: FilterDirective = Operation::new(
+        Operator::And,
+        vec![
+            Comparison::new(Comparator::In, "lang", "en").into(),
+            Comparison::new(Comparator::Gte, "year", 2020).into(),
+        ],
+    )
+    .into();
+    let filtered = Arc::new(store(&server)).with_structured_filter(&filter).unwrap();
+    filtered.similarity_search("alpha", 2, None).await.unwrap();
+    let finds = commands(&server, "find").await;
+    assert_eq!(
+        finds[0]["filter"],
+        json!({"$and": [{"metadata.lang": {"$in": ["en"]}}, {"metadata.year": {"$gte": 2020}}]})
+    );
+}

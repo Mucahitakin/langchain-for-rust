@@ -103,6 +103,14 @@ fn tool(settings: &Settings, root: &Path) -> Result<Vec<Arc<dyn AgentTool>>> {
 
 #[async_trait]
 impl Middleware for FilesystemClaudeTextEditor {
+    fn name(&self) -> String {
+        "FilesystemClaudeTextEditorMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         tool(&self.settings, &self.root)
     }
@@ -118,6 +126,14 @@ impl Middleware for FilesystemClaudeTextEditor {
 
 #[async_trait]
 impl Middleware for FilesystemClaudeMemory {
+    fn name(&self) -> String {
+        "FilesystemClaudeMemoryMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         tool(&self.settings, &self.root)
     }

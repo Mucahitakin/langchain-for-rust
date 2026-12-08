@@ -7,7 +7,7 @@ use langchain::agents::middleware::{
     Archive, Middleware, NextTool, ToolRequest, estimate_text_tokens, transcript,
 };
 use langchain::agents::{AgentState, AgentUpdate, ToolOutput};
-use langchain::{Message, Result};
+use langchain::{ContentBlock, Message, Result};
 use langgraph::Context;
 
 use super::FILE_TOOLS;
@@ -37,6 +37,10 @@ impl Offload {
 
 #[async_trait]
 impl Middleware for Offload {
+    fn hooks(&self) -> langchain::agents::middleware::Hooks {
+        langchain::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_tool_call(&self, request: ToolRequest, next: NextTool<'_>) -> Result<ToolOutput> {
         let (state, context) = (Arc::clone(&request.state), request.context.clone());
         // File tools limit their output themselves.
@@ -63,6 +67,11 @@ impl Middleware for Offload {
                 format!("The result was too long and could not be saved. It begins with:\n{head}")
             }
         };
+        // A multimodal result keeps its other blocks, such as images, after the note.
+        if !output.content_blocks.is_empty() {
+            output.content_blocks.retain(|block| !matches!(block, ContentBlock::Text { .. }));
+            output.content_blocks.insert(0, ContentBlock::text(output.content.clone()));
+        }
         Ok(output)
     }
 }

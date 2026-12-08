@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 
 use langchain_core::language_models::{ChatRequest, ToolChoice};
-use langchain_core::messages::ImageSource;
-use langchain_core::{AiMessage, ContentBlock, Message, ToolMessage};
+use langchain_core::messages::DataContent;
+use langchain_core::{AiMessage, ContentBlock, Error, Message, Result, ToolMessage};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -81,12 +81,13 @@ enum Part<'a> {
 enum KnownPart<'a> {
     Text(&'a str),
     InlineData {
-        mime_type: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mime_type: Option<&'a str>,
         data: &'a str,
     },
     FileData {
         #[serde(skip_serializing_if = "Option::is_none")]
-        mime_type: Option<&'static str>,
+        mime_type: Option<&'a str>,
         file_uri: &'a str,
     },
     FunctionCall {
@@ -108,12 +109,23 @@ enum KnownPart<'a> {
 enum Outcome<'a> {
     Result(&'a str),
     Error(&'a str),
+    /// The blocks of a multimodal result other than media, as LangChain sends them.
+    Output(Vec<&'a ContentBlock>),
 }
 
 impl<'a> WireRequest<'a> {
     /// Builds the body. Raw reply parts are sent back only from provider
     /// blocks named `provider`, the name the replies were read with.
-    pub fn new(request: &'a ChatRequest, provider: &str) -> Self {
+    ///
+    /// Data blocks are sent as LangChain's `ChatGoogleGenerativeAI` sends
+    /// them, or, when `provider` is not `google_genai`, as `ChatVertexAI`
+    /// does (see the crate documentation).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`] for a data block LangChain rejects too, such as
+    /// one with no source.
+    pub fn new(request: &'a ChatRequest, provider: &str) -> Result<Self> {
         let system: Vec<_> = request
             .messages
             .iter()
@@ -143,8 +155,8 @@ impl<'a> WireRequest<'a> {
             || config.temperature.is_some()
             || !config.stop_sequences.is_empty()
             || schema.is_some();
-        Self {
-            contents: contents(&request.messages, provider),
+        Ok(Self {
+            contents: contents(&request.messages, provider)?,
             system_instruction: (!system.is_empty()).then_some(SystemInstruction { parts: system }),
             tools: if declarations.is_empty() {
                 Vec::new()
@@ -153,7 +165,7 @@ impl<'a> WireRequest<'a> {
             },
             tool_config: request.tool_choice.as_ref().and_then(tool_config),
             generation_config: has_config.then_some(config),
-        }
+        })
     }
 }
 
@@ -169,16 +181,22 @@ fn tool_config(choice: &ToolChoice) -> Option<Value> {
 }
 
 /// System messages are left out; they go into `systemInstruction`.
-fn contents<'a>(messages: &'a [Message], provider: &str) -> Vec<WireContent<'a>> {
+fn contents<'a>(messages: &'a [Message], provider: &str) -> Result<Vec<WireContent<'a>>> {
     let mut out: Vec<WireContent<'_>> = Vec::with_capacity(messages.len());
     for message in messages {
         let (role, parts) = match message {
             Message::System { .. } => continue,
             Message::Human { content, .. } => {
-                ("user", content.iter().filter_map(human_part).collect())
+                let mut parts = Vec::with_capacity(content.len());
+                for block in content {
+                    if let Some(part) = human_part(block, provider)? {
+                        parts.push(part);
+                    }
+                }
+                ("user", parts)
             }
             Message::Ai(reply) => ("model", model_parts(reply, provider)),
-            Message::Tool(result) => ("user", vec![function_response(result)]),
+            Message::Tool(result) => ("user", tool_parts(result, provider)?),
         };
         if parts.is_empty() {
             continue;
@@ -189,25 +207,109 @@ fn contents<'a>(messages: &'a [Message], provider: &str) -> Vec<WireContent<'a>>
             _ => out.push(WireContent { role, parts }),
         }
     }
-    out
+    Ok(out)
 }
 
 fn text(text: &str) -> Part<'_> {
     Part::Known(KnownPart::Text(text))
 }
 
-fn human_part(block: &ContentBlock) -> Option<Part<'_>> {
-    match block {
+fn human_part<'a>(block: &'a ContentBlock, provider: &str) -> Result<Option<Part<'a>>> {
+    Ok(match block {
         // The API rejects empty text.
         ContentBlock::Text { text: t } => (!t.is_empty()).then(|| text(t)),
-        ContentBlock::Image { source: ImageSource::Base64 { media_type, data } } => {
-            Some(Part::Known(KnownPart::InlineData { mime_type: media_type, data }))
+        _ => match block.data() {
+            Some(data) => Some(data_part(block.type_name(), data, provider)?),
+            None => None,
+        },
+    })
+}
+
+/// Hosts whose URLs Gemini fetches itself, LangChain's
+/// `_PROVIDER_RESOLVED_HOSTS`.
+const PROVIDER_RESOLVED_HOSTS: [&str; 3] =
+    ["youtube.com", "youtu.be", "generativelanguage.googleapis.com"];
+
+fn host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    Some(host.split(':').next().unwrap_or(host))
+}
+
+/// A URL Gemini fetches itself, LangChain's `_provider_resolved_uri`.
+fn provider_resolved(url: &str) -> bool {
+    url.starts_with("gs://")
+        || host(url).is_some_and(|host| {
+            let host = host.to_ascii_lowercase();
+            PROVIDER_RESOLVED_HOSTS
+                .iter()
+                .any(|h| host == *h || host.strip_suffix(h).is_some_and(|p| p.ends_with('.')))
+        })
+}
+
+/// The MIME type and data of a `data:…;base64,…` URL.
+fn parse_data_url(url: &str) -> Option<(&str, &str)> {
+    let (mime, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    (!mime.is_empty() && !data.is_empty()).then_some((mime, data))
+}
+
+fn invalid<T>(provider: &str, message: &str) -> Result<T> {
+    Err(Error::InvalidInput(format!("{provider}: {message}")))
+}
+
+/// An image, audio, video, file or plain-text block as a part.
+///
+/// For `google_genai`, as `ChatGoogleGenerativeAI` sends it: a file id, or a
+/// URL Gemini fetches itself (`gs://`, YouTube, the Files API), goes as
+/// `fileData`; base64 data as `inlineData`, its MIME type guessed from the
+/// data when missing. LangChain downloads other URLs and sends their bytes;
+/// this library never fetches anything, so they go as `fileData` with the
+/// MIME type guessed from the extension when missing, and `data:` URLs as
+/// `inlineData`.
+///
+/// For Vertex AI, as `ChatVertexAI` sends it: URLs as `fileData` (an image
+/// `data:` URL as `inlineData`), base64 data as `inlineData`; a file id is an
+/// error.
+fn data_part<'a>(kind: &str, data: &'a DataContent, provider: &str) -> Result<Part<'a>> {
+    let mime = data.mime_type.as_deref();
+    let file = |file_uri: &'a str, mime_type: Option<&'a str>| {
+        Ok(Part::Known(KnownPart::FileData { mime_type, file_uri }))
+    };
+    let inline = |data: &'a str, mime_type: Option<&'a str>| {
+        Ok(Part::Known(KnownPart::InlineData { mime_type, data }))
+    };
+    if provider != crate::PROVIDER {
+        // Vertex AI.
+        if let Some(url) = &data.url {
+            if let Some((mime, base64)) = parse_data_url(url).filter(|_| kind == "image") {
+                return inline(base64, Some(mime));
+            }
+            return file(url, mime.or_else(|| guess_type(url)));
         }
-        ContentBlock::Image { source: ImageSource::Url { url } } => {
-            Some(Part::Known(KnownPart::FileData { mime_type: image_type(url), file_uri: url }))
+        if let Some(base64) = &data.base64 {
+            return inline(base64, mime);
         }
-        _ => None,
+        return invalid(provider, "source_type must be url or base64.");
     }
+    if let Some(file_id) = &data.file_id {
+        let mime =
+            if kind == "file" { Some(mime.unwrap_or("application/octet-stream")) } else { mime };
+        return file(file_id, mime);
+    }
+    if let Some(url) = &data.url {
+        if provider_resolved(url) {
+            return file(url, mime);
+        }
+        if let Some((data_mime, base64)) = parse_data_url(url) {
+            return inline(base64, Some(mime.unwrap_or(data_mime)));
+        }
+        return file(url, mime.or_else(|| guess_type(url)));
+    }
+    if let Some(base64) = &data.base64 {
+        return inline(base64, mime.or_else(|| sniff_type(base64)));
+    }
+    invalid(provider, "Data content block must contain 'url', 'base64', or 'data' field.")
 }
 
 /// Raw parts from an earlier reply carry thought signatures, which the API
@@ -251,11 +353,31 @@ fn model_parts<'a>(reply: &'a AiMessage, provider: &str) -> Vec<Part<'a>> {
         .collect()
 }
 
-fn function_response(result: &ToolMessage) -> Part<'_> {
-    let response = if result.is_error {
-        Outcome::Error(&result.content)
-    } else {
-        Outcome::Result(&result.content)
+/// The parts of a tool result. As in LangChain's `ChatGoogleGenerativeAI`,
+/// the media of a multimodal result go into parts of their own before the
+/// function response, which holds the other blocks under `output`. Vertex AI's
+/// LangChain integration sends the text only.
+fn tool_parts<'a>(result: &'a ToolMessage, provider: &str) -> Result<Vec<Part<'a>>> {
+    if !result.is_multimodal() || provider != crate::PROVIDER {
+        return Ok(vec![function_response(result, None)]);
+    }
+    let mut parts = Vec::new();
+    let mut other = Vec::new();
+    for block in &result.content_blocks {
+        match block.data() {
+            Some(data) => parts.push(data_part(block.type_name(), data, provider)?),
+            None => other.push(block),
+        }
+    }
+    parts.push(function_response(result, Some(Outcome::Output(other))));
+    Ok(parts)
+}
+
+fn function_response<'a>(result: &'a ToolMessage, output: Option<Outcome<'a>>) -> Part<'a> {
+    let response = match output {
+        Some(output) => output,
+        None if result.is_error => Outcome::Error(&result.content),
+        None => Outcome::Result(&result.content),
     };
     Part::Known(KnownPart::FunctionResponse {
         name: &result.name,
@@ -268,8 +390,9 @@ fn wire_id(id: &str) -> Option<&str> {
     (!id.is_empty() && !id.starts_with(GENERATED_ID_PREFIX)).then_some(id)
 }
 
-/// The API wants a MIME type for remote files; guess it from the extension.
-fn image_type(url: &str) -> Option<&'static str> {
+/// The MIME type of a file from its extension, as Python's
+/// `mimetypes.guess_type` gives it for common media (and HEIC/HEIF images).
+fn guess_type(url: &str) -> Option<&'static str> {
     let path = url.split(['?', '#']).next()?;
     let (_, extension) = path.rsplit_once('.')?;
     Some(match extension.to_ascii_lowercase().as_str() {
@@ -279,6 +402,78 @@ fn image_type(url: &str) -> Option<&'static str> {
         "gif" => "image/gif",
         "heic" => "image/heic",
         "heif" => "image/heif",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        "html" | "htm" => "text/html",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/x-wav",
+        "aac" => "audio/aac",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "mp4" => "video/mp4",
+        "mpeg" | "mpg" => "video/mpeg",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
         _ => return None,
     })
+}
+
+/// The MIME type of base64 data from its first bytes, as the `filetype`
+/// package LangChain uses guesses it for common media.
+fn sniff_type(base64: &str) -> Option<&'static str> {
+    let head = decode_prefix(base64);
+    let at = |offset: usize, magic: &[u8]| head.get(offset..offset + magic.len()) == Some(magic);
+    Some(if at(0, b"\x89PNG") {
+        "image/png"
+    } else if at(0, b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if at(0, b"GIF8") {
+        "image/gif"
+    } else if at(0, b"RIFF") && at(8, b"WEBP") {
+        "image/webp"
+    } else if at(0, b"RIFF") && at(8, b"WAVE") {
+        "audio/x-wav"
+    } else if at(0, b"%PDF") {
+        "application/pdf"
+    } else if at(0, b"ID3") {
+        "audio/mpeg"
+    } else if at(0, b"OggS") {
+        "audio/ogg"
+    } else if at(0, b"fLaC") {
+        "audio/x-flac"
+    } else if at(4, b"ftyp") {
+        "video/mp4"
+    } else if at(0, b"\x1a\x45\xdf\xa3") {
+        "video/webm"
+    } else {
+        return None;
+    })
+}
+
+/// The first 12 bytes of base64 data (fewer if it is shorter or invalid).
+fn decode_prefix(base64: &str) -> Vec<u8> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(12);
+    let mut bits: u32 = 0;
+    let mut count = 0;
+    for c in base64.bytes().take(16) {
+        let Some(v) = value(c) else { break };
+        bits = (bits << 6) | u32::from(v);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push(((bits >> count) & 0xff) as u8);
+        }
+    }
+    out
 }

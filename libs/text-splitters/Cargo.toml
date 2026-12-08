@@ -7,8 +7,26 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["tiktoken", "html"]
+# Token counting and splitting with OpenAI's BPE encodings (bundled, no download).
+tiktoken = ["dep:tiktoken-rs"]
+# HTML splitters (header, section and semantic-preserving), parsed with html5ever.
+html = ["dep:html5ever"]
+
 [dependencies]
+fancy-regex = { version = "0.19", default-features = false, features = ["std", "unicode", "perf"] }
+html5ever = { version = "0.40", optional = true }
 langchain-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tiktoken-rs = { version = "0.12", optional = true }
+tracing.workspace = true
+unicode-general-category = "1.1"
+
+[dev-dependencies]
+async-trait.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

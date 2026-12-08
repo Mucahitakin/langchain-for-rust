@@ -83,7 +83,7 @@ fn request_value(request: &ChatRequest) -> Value {
         .output_schema
         .as_ref()
         .map(|schema| json!({ "name": schema.name, "schema": schema.schema }));
-    json!({
+    let mut value = json!({
         "messages": request.messages,
         "tools": request.tools,
         "tool_choice": tool_choice,
@@ -91,7 +91,14 @@ fn request_value(request: &ChatRequest) -> Value {
         "max_tokens": request.max_tokens,
         "temperature": request.temperature,
         "stop": request.stop,
-    })
+    });
+    // Left out when empty, so that keys of requests without them stay the same.
+    if !request.tool_extras.is_empty()
+        && let Value::Object(fields) = &mut value
+    {
+        fields.insert("tool_extras".into(), json!(request.tool_extras));
+    }
+    value
 }
 
 /// Writes JSON with object keys sorted.

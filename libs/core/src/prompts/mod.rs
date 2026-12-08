@@ -6,8 +6,14 @@
 
 mod args;
 mod chat;
+mod few_shot;
 mod string;
+mod value;
 
 pub use args::PromptArgs;
 pub use chat::ChatPromptTemplate;
+pub use few_shot::{
+    Examples, FewShotChatMessagePromptTemplate, FewShotPromptTemplate, FewShotPromptWithTemplates,
+};
 pub use string::PromptTemplate;
+pub use value::{PromptValue, get_buffer_string};

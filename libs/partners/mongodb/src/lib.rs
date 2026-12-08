@@ -25,11 +25,13 @@
 
 mod filter;
 mod store;
+mod translator;
 
 pub use filter::MongoFilter;
 /// The BSON types of the driver, for MQL filters and pipeline stages.
 pub use mongodb::bson;
 pub use store::{MongoDBAtlasVectorSearch, MongoSimilarity, SCORE_FIELD};
+pub use translator::MongoDBStructuredQueryTranslator;
 
 /// Environment variable read by [`MongoDBAtlasVectorSearch::from_env`].
 pub const URI_VARIABLE: &str = "MONGODB_ATLAS_URI";

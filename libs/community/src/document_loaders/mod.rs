@@ -43,10 +43,14 @@ pub mod azure_blob;
 pub mod confluence;
 #[cfg(feature = "web")]
 pub mod fetcher;
+#[cfg(feature = "figma")]
+pub mod figma;
 #[cfg(feature = "firecrawl")]
 pub mod firecrawl;
 #[cfg(feature = "gcs")]
 pub mod gcs;
+#[cfg(feature = "gitbook")]
+pub mod gitbook;
 #[cfg(feature = "github")]
 pub mod github;
 #[cfg(feature = "jira")]
@@ -83,10 +87,14 @@ pub use azure_blob::{
 pub use confluence::ConfluencePagesLoader;
 #[cfg(feature = "web")]
 pub use fetcher::{FetchedPage, WebFetcher, WebFetcherBuilder, is_public_ip};
+#[cfg(feature = "figma")]
+pub use figma::FigmaFileLoader;
 #[cfg(feature = "firecrawl")]
 pub use firecrawl::{FireCrawlLoader, FireCrawlMode};
 #[cfg(feature = "gcs")]
 pub use gcs::{GcsBucket, GcsDirectoryLoader, GcsLoader};
+#[cfg(feature = "gitbook")]
+pub use gitbook::GitbookLoader;
 #[cfg(feature = "github")]
 pub use github::GithubRepoLoader;
 #[cfg(feature = "jira")]

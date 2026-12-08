@@ -198,12 +198,16 @@ fn clashing_or_reserved_fields_fail_the_build() {
     let error = create_agent(model()).state_schema::<u32>().build().err().unwrap().to_string();
     assert!(error.contains("named fields"), "{error}");
 
-    let agent = create_agent(model())
-        .state_schema::<Visits>()
-        .middleware(CountVisits)
-        .middleware(CountVisits)
-        .build();
+    let agent = create_agent(model()).state_schema::<Visits>().middleware(CountVisits).build();
     assert!(agent.is_ok());
+    // Two middleware of one name are refused, as in Python.
+    let error = create_agent(model())
+        .middleware(CountVisits)
+        .middleware(CountVisits)
+        .build()
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("duplicate middleware"), "{error}");
 }
 
 #[tokio::test]

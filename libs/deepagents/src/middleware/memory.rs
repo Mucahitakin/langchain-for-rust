@@ -34,6 +34,14 @@ impl Memory {
 
 #[async_trait]
 impl Middleware for Memory {
+    fn name(&self) -> String {
+        "MemoryMiddleware".into()
+    }
+
+    fn hooks(&self) -> langchain::agents::middleware::Hooks {
+        langchain::agents::middleware::Hooks::NONE.with_before_agent()
+    }
+
     async fn wrap_model_call(
         &self,
         mut request: ModelRequest,

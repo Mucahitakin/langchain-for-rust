@@ -110,6 +110,47 @@ pub trait CommandRunner: Send + Sync {
     /// Runs a command with a POSIX shell and waits for it, at most `timeout`
     /// or a default. Implementations must limit time and output.
     async fn execute(&self, command: &str, timeout: Option<Duration>) -> Result<ExecuteResponse>;
+
+    /// The provider's own file API, if it has one. [`BaseSandbox`] then moves
+    /// file content with it instead of through base64 in shell commands, as
+    /// the provider packages of Python Deep Agents do. `None` by default.
+    fn file_transfer(&self) -> Option<&dyn FileTransfer> {
+        None
+    }
+}
+
+/// Moves whole files in and out of a sandbox through a provider's file API.
+/// Paths are absolute paths of the sandbox.
+#[async_trait]
+pub trait FileTransfer: Send + Sync {
+    /// Writes files, creating missing parent directories and replacing
+    /// existing files. Returns one entry per file, in order: `None` if it was
+    /// written. Fails as a whole only if the sandbox cannot be reached.
+    async fn upload(
+        &self,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Vec<Option<FileOperationError>>>;
+
+    /// Reads files. Returns one entry per path, in order. Fails as a whole
+    /// only if the sandbox cannot be reached.
+    async fn download(
+        &self,
+        paths: Vec<String>,
+    ) -> Result<Vec<std::result::Result<Vec<u8>, FileOperationError>>>;
+}
+
+/// The text shown to the model for a failed file transfer.
+fn transfer_error(error: FileOperationError) -> Error {
+    Error::Tool(
+        match error {
+            FileOperationError::FileNotFound => "there is no such file",
+            FileOperationError::PermissionDenied => "permission denied",
+            FileOperationError::IsDirectory => "this is a directory",
+            FileOperationError::InvalidPath => "the path cannot be used here",
+            _ => "the sandbox could not transfer the file",
+        }
+        .into(),
+    )
 }
 
 /// Quotes text for a POSIX shell, so that it is taken literally.
@@ -229,6 +270,30 @@ impl<R: CommandRunner> BaseSandbox<R> {
     pub async fn read_raw(&self, path: &VirtualPath) -> Result<Option<Vec<u8>>> {
         let p = shell_quote(&self.host(path));
         let max = self.max_file_bytes;
+        if let Some(transfer) = self.runner.file_transfer() {
+            // The checks run in the sandbox so that a missing file reads as
+            // `None` whatever error the file API reports for it.
+            let script = format!(
+                "p={p}; if [ -d \"$p\" ]; then exit 3; fi; if [ ! -f \"$p\" ]; then exit 2; fi; \
+                 if [ $(wc -c < \"$p\") -gt {max} ]; then exit 5; fi"
+            );
+            let response = self.script(&script).await?;
+            match response.exit_code {
+                Some(0) => {}
+                Some(2) => return Ok(None),
+                _ => return Err(Self::failure(&response)),
+            }
+            let mut results = transfer.download(vec![self.host(path)]).await?;
+            return match results.pop() {
+                Some(Ok(content)) if content.len() > max => {
+                    Err(Error::Tool("the file is too large".into()))
+                }
+                Some(Ok(content)) => Ok(Some(content)),
+                Some(Err(FileOperationError::FileNotFound)) => Ok(None),
+                Some(Err(error)) => Err(transfer_error(error)),
+                None => Err(Error::Tool("the sandbox returned no file".into())),
+            };
+        }
         let script = format!(
             "p={p}; if [ -d \"$p\" ]; then exit 3; fi; if [ ! -f \"$p\" ]; then exit 2; fi; \
              if [ $(wc -c < \"$p\") -gt {max} ]; then exit 5; fi; base64 < \"$p\""
@@ -256,6 +321,25 @@ impl<R: CommandRunner> BaseSandbox<R> {
             return Err(Error::Tool(format!("more than {} bytes", self.max_file_bytes)));
         }
         let target = self.host(path);
+        if let Some(transfer) = self.runner.file_transfer() {
+            // Like `_write_preflight` of Python's `BaseSandbox`: the checks and
+            // the parent directories, then the content through the file API.
+            let p = shell_quote(&target);
+            let exists = if replace { "" } else { "if [ -e \"$p\" ]; then exit 17; fi; " };
+            let script = format!(
+                "p={p}; if [ -d \"$p\" ]; then exit 3; fi; {exists}mkdir -p \"$(dirname \"$p\")\""
+            );
+            let response = self.script(&script).await?;
+            if response.exit_code != Some(0) {
+                return Err(Self::failure(&response));
+            }
+            let mut results = transfer.upload(vec![(target, content.to_vec())]).await?;
+            return match results.pop() {
+                Some(None) => Ok(()),
+                Some(Some(error)) => Err(transfer_error(error)),
+                None => Err(Error::Tool("the sandbox did not confirm the write".into())),
+            };
+        }
         let temporary = format!("{target}.part-{:016x}", fastrand::u64(..));
         let (p, t) = (shell_quote(&target), shell_quote(&temporary));
         let exists = if replace { "" } else { "if [ -e \"$p\" ]; then exit 17; fi; " };
@@ -409,6 +493,24 @@ impl<R: CommandRunner> SandboxBackend for BaseSandbox<R> {
         &self,
         files: Vec<(VirtualPath, Vec<u8>)>,
     ) -> Result<Vec<FileUploadResponse>> {
+        if let Some(transfer) = self.runner.file_transfer() {
+            let (paths, files): (Vec<VirtualPath>, Vec<(String, Vec<u8>)>) = files
+                .into_iter()
+                .map(|(path, content)| {
+                    let host = self.host(&path);
+                    (path, (host, content))
+                })
+                .unzip();
+            let errors = transfer.upload(files).await?;
+            return Ok(paths
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| FileUploadResponse {
+                    path,
+                    error: errors.get(index).copied().unwrap_or(Some(FileOperationError::Failed)),
+                })
+                .collect());
+        }
         let mut responses = Vec::with_capacity(files.len());
         for (path, content) in files {
             let error = self.write_raw(&path, &content, true).await.err();
@@ -421,6 +523,27 @@ impl<R: CommandRunner> SandboxBackend for BaseSandbox<R> {
     }
 
     async fn download_files(&self, paths: &[VirtualPath]) -> Result<Vec<FileDownloadResponse>> {
+        if let Some(transfer) = self.runner.file_transfer() {
+            let mut results =
+                transfer.download(paths.iter().map(|path| self.host(path)).collect()).await?;
+            results.resize(paths.len(), Err(FileOperationError::Failed));
+            return Ok(paths
+                .iter()
+                .zip(results)
+                .map(|(path, result)| match result {
+                    Ok(content) => FileDownloadResponse {
+                        path: path.clone(),
+                        content: Some(content),
+                        error: None,
+                    },
+                    Err(error) => FileDownloadResponse {
+                        path: path.clone(),
+                        content: None,
+                        error: Some(error),
+                    },
+                })
+                .collect());
+        }
         let mut responses = Vec::with_capacity(paths.len());
         for path in paths {
             let response = match self.read_raw(path).await {

@@ -6,14 +6,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures::FutureExt;
 use langchain_core::callbacks::{EventData, EventType};
 use langchain_core::{Error, Result};
-use langgraph_checkpoint::{Interrupt, Task, TaskProgress};
+use langgraph_checkpoint::checkpoint::progress::{START as START_TASK, progress_writes};
+use langgraph_checkpoint::{CheckpointConfig, Interrupt, Task, TaskProgress};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tracing::Instrument;
 
 use super::start::Start;
-use crate::graph::{Inner, Node, State};
+use crate::graph::{Inner, Node, State, cache_namespace};
 use crate::runtime::{
     Command, Context, DebugTask, DebugTaskResult, EventKind, Goto, Handoff, Scope, StreamMode,
     TaskCell, Trace, Write, json, to_json,
@@ -38,6 +39,8 @@ pub(super) async fn run_task<S: State>(
     remaining_steps: usize,
 ) -> Result<Outcome<S>> {
     let mut progress = current.progress.get(&task.id).cloned().unwrap_or_default();
+    // What is stored, so that only changes are written.
+    let mut stored = progress.clone();
     if let Some(result) = &progress.result {
         let command = decode(result)?;
         return Ok(match progress.error {
@@ -45,21 +48,36 @@ pub(super) async fn run_task<S: State>(
             None => Outcome::Finished(command),
         });
     }
+    // New input, applied as the update of the hidden `__start__` task.
+    if task.node == START_TASK {
+        let update = task.arg.clone().unwrap_or(Value::Null);
+        let update = S::Update::deserialize(update)
+            .map_err(|e| Error::Parse(format!("saved input does not fit this graph: {e}")))?;
+        let command = Command::update(update);
+        if scope.saver.is_some() {
+            progress.result = Some(to_json(&command)?);
+            save(scope, current, task, &mut stored, &progress).await?;
+        }
+        return Ok(Outcome::Finished(command));
+    }
     if !progress.interrupts.is_empty() && !accept_answers(&mut progress, task, scope) {
         return Ok(Outcome::Interrupted(progress.interrupts, progress.answers));
     }
     // Save answers before acting on them, so that a failure does not lose them.
     if progress != TaskProgress::default() {
         progress.error = None;
-        save(scope, current, task, &progress).await?;
+        save(scope, current, task, &mut stored, &progress).await?;
     }
 
     scope.emit(StreamMode::Tasks, &task.node, || Ok(EventKind::Started))?;
+    // Tasks run in the step after the checkpoint that scheduled them, the
+    // step Python reports for them.
+    let run_step = u64::try_from(current.step + 1).unwrap_or(0);
     let trace = scope.trace.as_ref().map(|trace| start_run(trace, task, current));
     scope.emit(StreamMode::Debug, &task.node, || {
         Ok(EventKind::TaskStart(DebugTask {
             task_id: task.id.clone(),
-            step: current.step,
+            step: run_step,
             arg: task.arg.clone(),
         }))
     })?;
@@ -67,7 +85,7 @@ pub(super) async fn run_task<S: State>(
         scope.emit(StreamMode::Debug, &task.node, || {
             Ok(EventKind::TaskResult(DebugTaskResult {
                 task_id: task.id.clone(),
-                step: current.step,
+                step: run_step,
                 result: result.map(to_json).transpose()?,
                 error: error.map(str::to_owned),
                 interrupts: open.to_vec(),
@@ -75,11 +93,20 @@ pub(super) async fn run_task<S: State>(
         })
     };
     let node = graph.node(&task.node)?;
-    let cache_key = match node.options.cache {
-        Some(_) => Some(to_json(&(&task.node, &*current.state, &task.arg))?.to_string()),
+    let cache_key = match &node.options.cache {
+        Some(policy) => {
+            let input = match &task.arg {
+                Some(arg) => arg.clone(),
+                None => to_json(&*current.state)?,
+            };
+            Some((cache_namespace(&task.node), policy.key(&input)))
+        }
         None => None,
     };
-    let cached = cache_key.as_deref().and_then(|key| graph.cache().get(key));
+    let cached = match &cache_key {
+        Some(key) => graph.cache.get(std::slice::from_ref(key)).await?.remove(key),
+        None => None,
+    };
     // Answers to interrupts are not part of the key, so such results stay private.
     let reusable = cached.is_none() && progress.answers.is_empty();
     let mut attempts = 0;
@@ -93,7 +120,8 @@ pub(super) async fn run_task<S: State>(
                     let context = Context {
                         scope: Arc::clone(scope),
                         task: Arc::new(task.clone()),
-                        step: current.step,
+                        step: run_step,
+                        checkpoint_id: Arc::from(current.id.as_str()),
                         attempt: attempts,
                         remaining_steps,
                         cell: Arc::new(Mutex::new(TaskCell {
@@ -106,7 +134,7 @@ pub(super) async fn run_task<S: State>(
                         "langgraph.node",
                         node = %task.node,
                         task_id = %task.id,
-                        step = current.step,
+                        step = run_step,
                         attempt = attempts,
                         namespace = %scope.namespace,
                     );
@@ -115,10 +143,15 @@ pub(super) async fn run_task<S: State>(
                 .await
         }
     };
-    if let (Ok(Outcome::Finished(command)), Some(key), Some(policy), true) =
-        (&result, cache_key, node.options.cache, reusable)
-    {
-        graph.cache().put(key, policy.ttl, to_json(command)?);
+    // Serialized first: `result` must not be borrowed across the await.
+    let entry = match (&result, cache_key, &node.options.cache, reusable) {
+        (Ok(Outcome::Finished(command)), Some(key), Some(policy), true) => {
+            Some((key, (to_json(command)?, policy.ttl)))
+        }
+        _ => None,
+    };
+    if let Some((key, entry)) = entry {
+        graph.cache.set(std::collections::HashMap::from([(key, entry)])).await?;
     }
     if let Some(trace) = &trace {
         end_run(trace, &result);
@@ -133,8 +166,7 @@ pub(super) async fn run_task<S: State>(
         report(Some(&command), progress.error.as_deref(), &[])?;
         if scope.saver.is_some() {
             progress.result = Some(to_json(&command)?);
-            progress.interrupts.clear();
-            save(scope, current, task, &progress).await?;
+            save(scope, current, task, &mut stored, &progress).await?;
         }
         return Ok(Outcome::Recovered(command));
     }
@@ -152,17 +184,17 @@ pub(super) async fn run_task<S: State>(
                 })?;
             }
             scope.emit(StreamMode::Tasks, &task.node, || Ok(EventKind::Ended))?;
-            // A lone result is part of the next checkpoint anyway.
-            if current.tasks.len() > 1 && scope.saver.is_some() {
+            // Python saves the writes of every finished task, so that a
+            // resumed step does not run it again.
+            if scope.saver.is_some() {
                 progress.result = Some(to_json(command)?);
-                progress.interrupts.clear();
-                save(scope, current, task, &progress).await?;
+                save(scope, current, task, &mut stored, &progress).await?;
             }
         }
         Ok(Outcome::Interrupted(open, answers)) => {
             progress.interrupts = open.clone();
             progress.answers = answers.clone();
-            save(scope, current, task, &progress).await?;
+            save(scope, current, task, &mut stored, &progress).await?;
             report(None, None, open)?;
             if let Some(sink) = &scope.sink {
                 // Interrupts of subgraphs were already reported there.
@@ -174,7 +206,7 @@ pub(super) async fn run_task<S: State>(
         }
         Err(error) => {
             progress.error = Some(error.to_string());
-            save(scope, current, task, &progress).await?;
+            save(scope, current, task, &mut stored, &progress).await?;
             report(None, progress.error.as_deref(), &[])?;
             scope
                 .emit(StreamMode::Tasks, &task.node, || Ok(EventKind::Failed(error.to_string())))?;
@@ -270,23 +302,28 @@ fn own(open: &Interrupt, task: &Task) -> bool {
     open.id.strip_prefix(&task.id).is_some_and(|rest| rest.starts_with(':'))
 }
 
-async fn save<S>(
+/// Writes what changed since `stored` as pending writes of the task, like
+/// Python's `put_writes`.
+async fn save<S: State>(
     scope: &Scope,
     current: &Start<S>,
     task: &Task,
+    stored: &mut TaskProgress,
     progress: &TaskProgress,
 ) -> Result<()> {
+    let writes = progress_writes(stored, progress);
+    *stored = progress.clone();
     match scope.writer() {
-        Some((writer, key)) => {
-            let write = Write::Progress {
-                key: key.clone(),
-                checkpoint_id: current.id.clone(),
+        Some((writer, key)) if !writes.is_empty() => {
+            let write = Write::Writes {
+                config: CheckpointConfig::from_key(key, Some(current.id.clone())),
                 task_id: task.id.clone(),
-                progress: progress.clone(),
+                task_path: current.task_path(task),
+                writes,
             };
             writer.write(write).await
         }
-        None => Ok(()),
+        _ => Ok(()),
     }
 }
 

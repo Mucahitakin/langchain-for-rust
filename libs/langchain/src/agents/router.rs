@@ -425,7 +425,8 @@ impl Shared {
                 if let Some(usage) = reply.usage {
                     work.usage.accumulate(usage);
                 }
-                let parsed: Classifications = JsonOutputParser::new().parse(&reply.text())?;
+                let parsed: Classifications =
+                    JsonOutputParser::new().parse_lenient(&reply.text())?;
                 parsed.classifications
             }
         };

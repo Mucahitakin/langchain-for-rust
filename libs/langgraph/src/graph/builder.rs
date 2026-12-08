@@ -9,17 +9,17 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use langchain_core::utils::RetryPolicy;
 use langchain_core::{Error, Result};
-use langgraph_checkpoint::{CheckpointSaver, Store};
+use langgraph_checkpoint::{Cache, CheckpointSaver, Store};
 
 use super::{END, Graph, Inner, START, State};
-use crate::runtime::{Command, Context, Route};
+use crate::runtime::{Command, Context, Route, StreamTransformerFactory};
 
 type NodeFn<S> = dyn Fn(Arc<S>, Context) -> BoxFuture<'static, Result<Command<<S as State>::Update>>>
     + Send
     + Sync;
 
 /// How a node runs. Build it with the methods below.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct NodeOptions {
     /// Retries of retryable errors. Off by default.
@@ -65,7 +65,8 @@ impl NodeOptions {
         self
     }
 
-    /// Caches results in memory for the life of the compiled graph.
+    /// Caches results in the graph's [`CompileOptions::cache`], or in memory
+    /// for the life of the compiled graph when it has none.
     #[must_use]
     pub fn cache(mut self, policy: CachePolicy) -> Self {
         self.cache = Some(policy);
@@ -73,12 +74,69 @@ impl NodeOptions {
     }
 }
 
-/// How long a node result stays reusable. The key is the node, the whole state
-/// and the argument, so only cache nodes whose result depends on nothing else.
-#[derive(Debug, Clone, Copy, Default)]
+/// Computes the cache key of a node's input: the argument of a
+/// [`Goto::Send`](crate::Goto::Send), or else the whole state, as JSON.
+/// Python `CachePolicy.key_func`.
+pub type CacheKeyFunc = Arc<dyn Fn(&serde_json::Value) -> String + Send + Sync>;
+
+/// How node results are reused. Python `CachePolicy`.
+///
+/// Entries live in the namespace `["__pregel_ns_writes", "__dynamic__", node]`
+/// under the SHA-256 (Python: xxHash) of what [`key_func`](Self::key_func)
+/// returns for the node's input: its [`Goto::Send`](crate::Goto::Send)
+/// argument, or else the whole state. By default that is
+/// [`default_cache_key`](langgraph_checkpoint::default_cache_key), so only
+/// cache nodes whose result depends on nothing else, or pick the parts that
+/// matter with your own function.
+#[derive(Clone, Default)]
 pub struct CachePolicy {
     /// Lifetime of an entry; `None` keeps it until it is evicted.
     pub ttl: Option<Duration>,
+    /// Key of an input; `None` for
+    /// [`default_cache_key`](langgraph_checkpoint::default_cache_key).
+    pub key_func: Option<CacheKeyFunc>,
+}
+
+impl std::fmt::Debug for CachePolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachePolicy")
+            .field("ttl", &self.ttl)
+            .field("key_func", &self.key_func.as_ref().map(|_| "..."))
+            .finish()
+    }
+}
+
+impl CachePolicy {
+    /// Entries that stay until evicted, keyed by the default key.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Entries expire after `ttl`.
+    #[must_use]
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = Some(ttl);
+        self
+    }
+
+    /// Keys inputs with `key_func`. Python `CachePolicy(key_func=...)`.
+    #[must_use]
+    pub fn with_key_func(
+        mut self,
+        key_func: impl Fn(&serde_json::Value) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.key_func = Some(Arc::new(key_func));
+        self
+    }
+
+    /// The cache key of `input`.
+    pub(crate) fn key(&self, input: &serde_json::Value) -> String {
+        let raw = match &self.key_func {
+            Some(key_func) => key_func(input),
+            None => langgraph_checkpoint::default_cache_key(input),
+        };
+        langgraph_checkpoint::hash_key(&raw)
+    }
 }
 
 pub(crate) struct Node<S: State> {
@@ -107,10 +165,20 @@ pub struct CompileOptions {
     pub checkpointer: Option<Arc<dyn CheckpointSaver>>,
     /// Long-term memory offered to nodes.
     pub store: Option<Arc<dyn Store>>,
+    /// Keeps results of nodes with a [`CachePolicy`], Python
+    /// `compile(cache=...)`. Without it they are kept in memory for the life
+    /// of the compiled graph, at most 1024 entries.
+    pub cache: Option<Arc<dyn Cache>>,
     /// Pause before these nodes. Ignored when the graph runs inside another.
     pub interrupt_before: Vec<String>,
     /// Pause after these nodes. Ignored when the graph runs inside another.
     pub interrupt_after: Vec<String>,
+    /// Change the events of every run streamed with
+    /// [`Graph::stream_events_v3`](crate::Graph::stream_events_v3), in order,
+    /// LangGraph's `compile(transformers=...)`; see
+    /// [`StreamTransformer`](crate::StreamTransformer). Ignored when the
+    /// graph runs inside another, whose own transformers see its events.
+    pub transformers: Vec<StreamTransformerFactory>,
 }
 
 /// A graph under construction. Mistakes are reported by [`compile`](Self::compile).
@@ -193,7 +261,11 @@ impl<S: State> StateGraph<S> {
         if from.is_empty() {
             self.report(format!("the join into `{to}` waits for nothing"));
         }
-        let id = format!("{}->{to}", from.iter().cloned().collect::<Vec<_>>().join("+"));
+        // Python's channel name, under which the join is saved.
+        let id = langgraph_checkpoint::checkpoint::progress::join_channel(
+            from.iter().map(String::as_str),
+            to,
+        );
         self.joins.push(Join { id, from, to: to.into() });
         self
     }
@@ -246,9 +318,10 @@ impl<S: State> StateGraph<S> {
                 edges: self.edges,
                 joins: self.joins,
                 handlers: self.handlers,
-                cache: Mutex::default(),
+                cache: options.cache.clone().unwrap_or_else(super::memory_cache),
                 options,
                 running: Mutex::default(),
+                input_values: true,
             }))),
         }
     }

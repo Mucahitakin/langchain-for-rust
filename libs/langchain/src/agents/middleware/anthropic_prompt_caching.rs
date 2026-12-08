@@ -81,6 +81,14 @@ impl AnthropicPromptCaching {
 
 #[async_trait]
 impl Middleware for AnthropicPromptCaching {
+    fn name(&self) -> String {
+        "AnthropicPromptCachingMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_model_call(
         &self,
         mut request: ModelRequest,

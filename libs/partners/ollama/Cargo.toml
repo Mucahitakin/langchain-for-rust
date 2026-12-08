@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+futures.workspace = true
 langchain-core.workspace = true
 langchain-http.workspace = true
 serde.workspace = true

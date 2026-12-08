@@ -4,7 +4,7 @@
 
 use futures::StreamExt;
 use langchain_core::language_models::{ToolChoice, collect_stream};
-use langchain_core::messages::ImageSource;
+use langchain_core::messages::{DataContent, PlainTextContent};
 use langchain_core::tools::ToolDefinition;
 use langchain_core::utils::OutputSchema;
 use langchain_core::*;
@@ -58,6 +58,7 @@ fn result(id: &str, content: &str, is_error: bool) -> Message {
         tool_call_id: id.into(),
         name: "t".into(),
         content: content.into(),
+        content_blocks: Vec::new(),
         is_error,
         artifact: None,
     })
@@ -98,15 +99,8 @@ async fn sends_a_tool_conversation_and_replays_signatures() {
         Message::Human {
             content: vec![
                 ContentBlock::text("look"),
-                ContentBlock::Image {
-                    source: ImageSource::Base64 {
-                        media_type: "image/png".into(),
-                        data: "AAA".into(),
-                    },
-                },
-                ContentBlock::Image {
-                    source: ImageSource::Url { url: "https://x.test/a.JPG?s=1".into() },
-                },
+                ContentBlock::image_base64("image/png", "AAA"),
+                ContentBlock::image_url("https://x.test/a.JPG?s=1"),
             ],
             name: None,
         },
@@ -406,4 +400,100 @@ async fn rejects_a_short_embedding_response() {
             .unwrap()
             .with_task_type(TaskType::Clustering);
     assert!(matches!(embeddings.embed_documents(&["a".into()]).await, Err(Error::Parse(_))));
+}
+
+#[tokio::test]
+async fn a_multimodal_result_sends_its_media_before_the_function_response() {
+    let (server, model) = serve(GENERATE, reply(json!([{"text": "ok"}]), "STOP")).await;
+    let image = ContentBlock::image_base64("image/png", "AAAA");
+    let pdf = ContentBlock::from_base64("application/pdf", "UERG");
+    let result =
+        ToolMessage::new("c1", "t", "").with_blocks(vec![ContentBlock::text("see"), image, pdf]);
+    let call = ToolCall { id: "c1".into(), name: "t".into(), args: json!({}) };
+    let request = ChatRequest::new(vec![
+        Message::human("h"),
+        Message::Ai(AiMessage {
+            content: vec![ContentBlock::ToolCall(call)],
+            ..AiMessage::default()
+        }),
+        result.into(),
+    ]);
+    model.generate(&request).await.unwrap();
+    let body = sent(&server).await;
+    assert_eq!(
+        body["contents"][2],
+        json!({"role": "user", "parts": [
+            {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
+            {"inlineData": {"mimeType": "application/pdf", "data": "UERG"}},
+            {"functionResponse": {"name": "t", "id": "c1",
+                                  "response": {"output": [{"type": "text", "text": "see"}]}}}
+        ]})
+    );
+}
+
+fn media_blocks() -> Vec<ContentBlock> {
+    vec![
+        ContentBlock::image_url("https://x.test/a.png"),
+        ContentBlock::image_url("data:image/png;base64,AAAA"),
+        ContentBlock::Image(DataContent {
+            base64: Some("iVBORw0KGgoAAAA".into()),
+            ..Default::default()
+        }),
+        ContentBlock::Image(DataContent::from_file_id(
+            "https://generativelanguage.googleapis.com/v1beta/files/f1",
+        )),
+        ContentBlock::Audio(DataContent::from_base64("audio/wav", "UklG")),
+        ContentBlock::Audio(DataContent::from_url("gs://b/a.mp3")),
+        ContentBlock::Video(DataContent::from_url("https://www.youtube.com/watch?v=x")),
+        ContentBlock::File(DataContent::from_base64("application/pdf", "JVBE")),
+        ContentBlock::File(DataContent::from_file_id("files/abc")),
+        ContentBlock::File(DataContent::from_url("https://x.test/doc.pdf")),
+    ]
+}
+
+#[tokio::test]
+async fn data_blocks_go_as_inline_and_file_data_in_user_messages_and_tool_results() {
+    let (server, model) = serve(GENERATE, reply(json!([{"text": "ok"}]), "STOP")).await;
+    let call = ToolCall { id: "c1".into(), name: "t".into(), args: json!({}) };
+    let result = ToolMessage::new("c1", "t", "").with_blocks(media_blocks());
+    let request = ChatRequest::new(vec![
+        Message::human_blocks(media_blocks()),
+        Message::Ai(AiMessage {
+            content: vec![ContentBlock::ToolCall(call)],
+            ..AiMessage::default()
+        }),
+        result.into(),
+    ]);
+    model.generate(&request).await.unwrap();
+    let body = sent(&server).await;
+    let expected = json!([
+        {"fileData": {"mimeType": "image/png", "fileUri": "https://x.test/a.png"}},
+        {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
+        {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgoAAAA"}},
+        {"fileData": {"fileUri": "https://generativelanguage.googleapis.com/v1beta/files/f1"}},
+        {"inlineData": {"mimeType": "audio/wav", "data": "UklG"}},
+        {"fileData": {"fileUri": "gs://b/a.mp3"}},
+        {"fileData": {"fileUri": "https://www.youtube.com/watch?v=x"}},
+        {"inlineData": {"mimeType": "application/pdf", "data": "JVBE"}},
+        {"fileData": {"mimeType": "application/octet-stream", "fileUri": "files/abc"}},
+        {"fileData": {"mimeType": "application/pdf", "fileUri": "https://x.test/doc.pdf"}},
+    ]);
+    assert_eq!(body["contents"][0]["parts"], expected);
+    let mut tool = expected.as_array().unwrap().clone();
+    tool.push(json!({"functionResponse": {"name": "t", "id": "c1", "response": {"output": []}}}));
+    assert_eq!(body["contents"][2]["parts"], Value::Array(tool));
+    assert!(model.supports_media("application/pdf") && model.supports_media("video/mp4"));
+}
+
+#[tokio::test]
+async fn data_blocks_without_a_usable_source_fail_before_sending() {
+    let (server, model) = serve(GENERATE, reply(json!([{"text": "ok"}]), "STOP")).await;
+    for block in
+        [ContentBlock::File(DataContent::default()), PlainTextContent::new("only text").into()]
+    {
+        let request = ChatRequest::new(vec![Message::human_blocks(vec![block])]);
+        let error = model.generate(&request).await.unwrap_err().to_string();
+        assert!(error.contains("must contain 'url', 'base64'"), "{error}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

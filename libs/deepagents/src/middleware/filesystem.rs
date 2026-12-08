@@ -188,6 +188,14 @@ impl Filesystem {
 
 #[async_trait]
 impl Middleware for Filesystem {
+    fn name(&self) -> String {
+        "FilesystemMiddleware".into()
+    }
+
+    fn hooks(&self) -> langchain::agents::middleware::Hooks {
+        langchain::agents::middleware::Hooks::NONE.with_before_model().with_after_model()
+    }
+
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         let mut all = vec![
             (Kind::Ls, ToolDefinition::of::<Ls>("ls", "Lists a directory.")?),

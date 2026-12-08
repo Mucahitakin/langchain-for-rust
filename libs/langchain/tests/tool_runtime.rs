@@ -184,11 +184,22 @@ async fn interrupts_before_and_after_steps() {
     let thread = RunConfig::thread("t").unwrap();
     let paused = agent.invoke(vec![Message::human("go")], &thread).await.unwrap();
     assert_eq!((paused.finish, paused.messages().len()), (Finish::Interrupted, 2));
-    let paused = agent.resume(Input::Continue, &thread).await.unwrap();
-    // Paused before the tools ran.
+    // As in Python, where the model leads straight to the tools, continuing
+    // past the pause after the model does not pause again before the tools.
+    let done = agent.resume(Input::Continue, &thread).await.unwrap();
+    assert_eq!((done.finish, done.messages().len()), (Finish::Completed, 4));
+    assert_eq!(done.text(), "done");
+
+    // Before the tools, on a fresh thread.
+    let model = fake(vec![calls(&[("c1", "lookup", json!({}))]), says("done")]);
+    let agent = create_agent(model)
+        .tool(lookup(false))
+        .interrupt_before(["tools"])
+        .checkpointer(Arc::new(InMemorySaver::new()))
+        .build()
+        .unwrap();
+    let paused = agent.invoke(vec![Message::human("go")], &thread).await.unwrap();
     assert_eq!((paused.finish, paused.messages().len()), (Finish::Interrupted, 2));
-    let paused = agent.resume(Input::Continue, &thread).await.unwrap();
-    assert_eq!((paused.finish, paused.messages().len()), (Finish::Interrupted, 4));
     let done = agent.resume(Input::Continue, &thread).await.unwrap();
     assert_eq!((done.finish, done.text()), (Finish::Completed, "done".to_owned()));
 

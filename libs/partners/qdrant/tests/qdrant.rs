@@ -212,3 +212,21 @@ fn rejects_bad_settings() {
     let store = QdrantVectorStore::new("http://localhost:6333", "docs", embeddings).unwrap();
     assert!(store.with_vector_name("").is_err());
 }
+
+#[tokio::test]
+async fn structured_filters_travel_with_searches() {
+    use langchain_core::structured_query::{
+        Comparator, Comparison, FilterDirective, SelfQueryVectorStore,
+    };
+
+    let server = server(true, json!([])).await;
+    let filter: FilterDirective = Comparison::new(Comparator::Eq, "lang", "en").into();
+    let store = store(&server).with_metadata_payload_key("meta");
+    let filtered = Arc::new(store).with_structured_filter(&filter).unwrap();
+    filtered.similarity_search("hello", 1, None).await.unwrap();
+    let sent = bodies(&server, "POST", "/collections/docs/points/query").await;
+    assert_eq!(
+        sent[0]["filter"],
+        json!({"must": [{"key": "meta.lang", "match": {"value": "en"}}]})
+    );
+}

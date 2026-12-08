@@ -51,6 +51,7 @@ mod connection;
 mod history;
 mod query;
 mod store;
+mod translator;
 
 pub use byte_store::RedisByteStore;
 pub use cache::{DEFAULT_CACHE_PREFIX, RedisCache};
@@ -60,3 +61,4 @@ pub use query::{RedisFilter, escape_tag};
 pub use store::{
     MetadataField, RedisConfig, RedisDistance, RedisVectorStore, StorageType, VectorAlgorithm,
 };
+pub use translator::RedisTranslator;

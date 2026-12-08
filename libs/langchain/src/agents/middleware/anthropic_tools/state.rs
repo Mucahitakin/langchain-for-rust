@@ -132,6 +132,14 @@ fn tool(settings: &Settings, key: &'static str) -> Result<Vec<Arc<dyn AgentTool>
 
 #[async_trait]
 impl Middleware for StateClaudeTextEditor {
+    fn name(&self) -> String {
+        "StateClaudeTextEditorMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         tool(&self.settings, TEXT_EDITOR_FILES_KEY)
     }
@@ -151,6 +159,14 @@ impl Middleware for StateClaudeTextEditor {
 
 #[async_trait]
 impl Middleware for StateClaudeMemory {
+    fn name(&self) -> String {
+        "StateClaudeMemoryMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         tool(&self.settings, MEMORY_FILES_KEY)
     }

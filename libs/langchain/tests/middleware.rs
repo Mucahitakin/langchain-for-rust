@@ -63,6 +63,10 @@ impl Tracer {
 
 #[async_trait::async_trait]
 impl Middleware for Tracer {
+    fn name(&self) -> String {
+        format!("Tracer{}", self.0)
+    }
+
     async fn before_agent(&self, _: &AgentState, _: &Context) -> Result<Hook> {
         self.note(" begin")
     }
@@ -110,12 +114,25 @@ impl Middleware for Again {
 }
 
 #[tokio::test]
-async fn jumping_back_cannot_escape_the_turn_limit() {
+async fn jumping_back_forever_ends_at_the_step_limit() {
+    // As in Python: the jump is allowed after the turn limit, the limit ends
+    // the run again each time, and the recursion limit of 9 999 steps ends
+    // the loop with an error.
     let model = fake((0..20).map(|_| says("hi")).collect());
     let limits = AgentLimits { max_turns: 4, ..Default::default() };
     let agent = Agent::builder(model.clone()).middleware(Again).limits(limits).build().unwrap();
-    let outcome = agent.run("x").await.unwrap();
-    assert_eq!((outcome.finish, model.requests().len()), (Finish::TurnLimit, 4));
+    let error = agent.run("x").await.unwrap_err();
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error}");
+    assert!(error.to_string().contains("Recursion limit of 9999 reached"), "{error}");
+    assert_eq!(model.requests().len(), 4);
+
+    // A step limit of the run's config replaces the agent's.
+    let model = fake((0..20).map(|_| says("hi")).collect());
+    let agent = Agent::builder(model.clone()).middleware(Again).limits(limits).build().unwrap();
+    let config = RunConfig::default().with_step_limit(30);
+    let error = agent.invoke(vec![Message::human("x")], &config).await.unwrap_err();
+    assert!(error.to_string().contains("Recursion limit of 30 reached"), "{error}");
+    assert_eq!(model.requests().len(), 4);
 }
 
 #[tokio::test]
@@ -157,7 +174,9 @@ async fn limits_calls_of_a_tool() {
     let agent = Agent::builder(model).tool(echo()).middleware(limit).build().unwrap();
     let outcome = agent.run("x").await.unwrap();
     let denied = "the limit for this tool was reached";
-    assert_eq!(tool_texts(outcome.messages()), ["a", "b", denied, denied]);
+    // A denied call is answered in the hook's step, before the others run,
+    // like a rejection of Python's `HumanInTheLoopMiddleware`.
+    assert_eq!(tool_texts(outcome.messages()), [denied, "a", "b", denied]);
 }
 
 #[tokio::test(start_paused = true)]

@@ -10,6 +10,8 @@ members = [
     "libs/checkpoint",
     "libs/checkpoint-sqlite",
     "libs/checkpoint-postgres",
+    "libs/checkpoint-mongodb",
+    "libs/checkpoint-redis",
     "libs/langgraph",
     "libs/langchain",
     "libs/deepagents",

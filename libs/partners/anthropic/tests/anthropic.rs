@@ -39,6 +39,7 @@ fn result(id: &str, is_error: bool) -> Message {
         tool_call_id: id.into(),
         name: "t".into(),
         content: "r".into(),
+        content_blocks: Vec::new(),
         is_error,
         artifact: None,
     })

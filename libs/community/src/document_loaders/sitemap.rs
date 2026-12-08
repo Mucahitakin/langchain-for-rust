@@ -17,7 +17,7 @@ use super::web_base::page_document;
 use super::xml::parse_records;
 
 /// Media types accepted for sitemaps.
-const SITEMAP_TYPES: &[&str] = &[
+pub(crate) const SITEMAP_TYPES: &[&str] = &[
     "application/xml",
     "text/xml",
     "application/gzip",
@@ -32,8 +32,8 @@ const MAX_SITEMAP_BYTES: u64 = 50 * 1024 * 1024;
 
 /// One `<url>` of a sitemap.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Entry {
-    loc: String,
+pub(crate) struct Entry {
+    pub(crate) loc: String,
     lastmod: Option<String>,
     changefreq: Option<String>,
     priority: Option<String>,
@@ -317,14 +317,14 @@ fn with_entry_metadata(mut document: Document, entry: &Entry) -> Document {
 
 /// What a sitemap file lists.
 #[derive(Debug, PartialEq, Eq)]
-enum Sitemap {
+pub(crate) enum Sitemap {
     /// The `<loc>` of each `<sitemap>` of a `<sitemapindex>`.
     Index(Vec<String>),
     /// The `<url>`s of a `<urlset>`.
     Urls(Vec<Entry>),
 }
 
-fn gunzip(data: &[u8], url: &str) -> Result<Vec<u8>> {
+pub(crate) fn gunzip(data: &[u8], url: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     GzDecoder::new(data)
         .take(MAX_SITEMAP_BYTES + 1)
@@ -340,7 +340,7 @@ fn gunzip(data: &[u8], url: &str) -> Result<Vec<u8>> {
 
 /// Reads a sitemap or sitemap index. Entries whose `<loc>` is not an http(s)
 /// URL are dropped.
-fn parse_sitemap(xml: &[u8], url: &str) -> Result<Sitemap> {
+pub(crate) fn parse_sitemap(xml: &[u8], url: &str) -> Result<Sitemap> {
     let what = format!("the sitemap {url}");
     let parsed = parse_records(xml, &["url", "sitemap"], MAX_ENTRIES, &what)?;
     let valid = |loc: &str| {

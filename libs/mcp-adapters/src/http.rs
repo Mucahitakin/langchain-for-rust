@@ -1,42 +1,30 @@
 //! The Streamable HTTP transport.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 use langchain_core::{Error, Result, SecretString};
-use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use url::{Host, Url};
 
-use crate::config::{HttpConnection, McpLimits};
+use crate::config::{HttpClientFactory, HttpConnection, McpLimits};
 
-/// Builds the transport. Nothing is sent yet.
+/// Builds the transport. Nothing is sent yet. `auth` are the headers of
+/// [`McpAuth`](crate::McpAuth) for this session.
 pub(crate) fn transport(
     connection: &HttpConnection,
+    auth: &BTreeMap<String, SecretString>,
     limits: &McpLimits,
 ) -> Result<StreamableHttpClientTransport<reqwest::Client>> {
-    let loopback = validate(connection)?;
-    let mut builder = reqwest::Client::builder()
-        // Credentials must never reach another host.
-        .redirect(redirect::Policy::none())
-        .connect_timeout(connection.connect_timeout)
-        .user_agent(concat!("langchain-rust/", env!("CARGO_PKG_VERSION")));
-    if loopback {
-        builder = builder.no_proxy();
-    }
-    let client = builder
-        .build()
-        .map_err(|e| Error::Config(format!("the HTTP client could not be created: {e}")))?;
-    let mut headers = HashMap::new();
-    for (name, value) in &connection.headers {
-        headers.insert(header_name(name)?, header_value(name, value)?);
-    }
-    for (name, secret) in &connection.secret_headers {
-        let mut value = header_value(name, secret.expose().trim())?;
-        value.set_sensitive(true);
-        headers.insert(header_name(name)?, value);
-    }
+    let loopback = validate(&connection.url, connection.allow_insecure_http)?;
+    let client =
+        client(connection.connect_timeout, loopback, connection.http_client_factory.as_ref())?;
+    let headers = header_map(&connection.headers, &connection.secret_headers, auth)?;
+    let headers: HashMap<HeaderName, HeaderValue> =
+        headers.into_iter().filter_map(|(k, v)| Some((k?, v))).collect();
     let config = StreamableHttpClientTransportConfig::with_uri(connection.url.as_str())
         .custom_headers(headers)
         .max_sse_event_size(limits.max_message_bytes)
@@ -44,10 +32,54 @@ pub(crate) fn transport(
     Ok(StreamableHttpClientTransport::with_client(client, config))
 }
 
+/// The HTTP client of a connection: no redirects whatever the factory set,
+/// no proxy for loopback addresses.
+pub(crate) fn client(
+    connect_timeout: Duration,
+    loopback: bool,
+    factory: Option<&HttpClientFactory>,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .user_agent(concat!("langchain-rust/", env!("CARGO_PKG_VERSION")));
+    if loopback {
+        builder = builder.no_proxy();
+    }
+    if let Some(factory) = factory {
+        builder = factory.apply(builder);
+    }
+    // Credentials must never reach another host.
+    builder
+        .redirect(redirect::Policy::none())
+        .build()
+        .map_err(|e| Error::Config(format!("the HTTP client could not be created: {e}")))
+}
+
+/// The headers of every request; secret values are marked sensitive, and
+/// the headers of `auth` replace those of the same name.
+pub(crate) fn header_map(
+    headers: &BTreeMap<String, String>,
+    secret_headers: &BTreeMap<String, SecretString>,
+    auth: &BTreeMap<String, SecretString>,
+) -> Result<HeaderMap> {
+    let mut map = HeaderMap::new();
+    for (name, value) in headers {
+        map.insert(header_name(name)?, header_value(name, value)?);
+    }
+    for (name, secret) in secret_headers.iter().chain(auth) {
+        let mut value = header_value(name, secret.expose().trim())?;
+        value.set_sensitive(true);
+        map.insert(header_name(name)?, value);
+    }
+    Ok(map)
+}
+
 /// The secret values, to remove them from error text.
-pub(crate) fn secrets(connection: &HttpConnection) -> Vec<SecretString> {
+pub(crate) fn secrets<'a>(
+    secret_headers: impl IntoIterator<Item = &'a SecretString>,
+) -> Vec<SecretString> {
     let mut secrets = Vec::new();
-    for secret in connection.secret_headers.values() {
+    for secret in secret_headers {
         let value = secret.expose().trim();
         secrets.push(SecretString::new(value));
         // Also the token alone, in case a server echoes it without the scheme.
@@ -69,10 +101,22 @@ fn header_value(name: &str, value: &str) -> Result<HeaderValue> {
         .map_err(|_| Error::Config(format!("the value for header `{name}` has invalid characters")))
 }
 
-/// Checks the URL and reports whether it points at this machine.
-fn validate(connection: &HttpConnection) -> Result<bool> {
+/// Checks an HTTP URL and reports whether it points at this machine.
+pub(crate) fn validate(url: &str, allow_insecure: bool) -> Result<bool> {
+    validate_url(url, allow_insecure, "https", "http")
+}
+
+/// Checks a URL: no credentials or fragment, `secure` as scheme, or
+/// `insecure` for loopback addresses or when allowed. Reports whether it
+/// points at this machine.
+pub(crate) fn validate_url(
+    url: &str,
+    allow_insecure: bool,
+    secure: &str,
+    insecure: &str,
+) -> Result<bool> {
     // The URL itself is left out of errors because it may contain credentials.
-    let url = Url::parse(&connection.url)
+    let url = Url::parse(url)
         .map_err(|e| Error::Config(format!("the MCP server URL is not valid: {e}")))?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(Error::Config("the MCP server URL must not contain credentials".into()));
@@ -80,19 +124,24 @@ fn validate(connection: &HttpConnection) -> Result<bool> {
     if url.fragment().is_some() {
         return Err(Error::Config("the MCP server URL must not contain a fragment".into()));
     }
-    let loopback = match url.host() {
-        Some(Host::Domain(name)) => name == "localhost",
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        None => return Err(Error::Config("the MCP server URL has no host".into())),
-    };
+    let loopback = is_loopback(&url)?;
     match url.scheme() {
-        "https" => Ok(loopback),
-        "http" if loopback || connection.allow_insecure_http => Ok(loopback),
-        "http" => Err(Error::Config(
-            "the MCP server URL must use https; set allow_insecure_http to accept the risk".into(),
-        )),
+        scheme if scheme == secure => Ok(loopback),
+        scheme if scheme == insecure && (loopback || allow_insecure) => Ok(loopback),
+        scheme if scheme == insecure => Err(Error::Config(format!(
+            "the MCP server URL must use {secure}; allow insecure connections to accept the risk"
+        ))),
         other => Err(Error::Config(format!("unsupported URL scheme `{other}`"))),
+    }
+}
+
+/// Whether the host of `url` is this machine.
+pub(crate) fn is_loopback(url: &Url) -> Result<bool> {
+    match url.host() {
+        Some(Host::Domain(name)) => Ok(name == "localhost"),
+        Some(Host::Ipv4(ip)) => Ok(ip.is_loopback()),
+        Some(Host::Ipv6(ip)) => Ok(ip.is_loopback()),
+        None => Err(Error::Config("the MCP server URL has no host".into())),
     }
 }
 
@@ -102,7 +151,7 @@ mod tests {
 
     #[test]
     fn requires_tls_except_on_loopback() {
-        let check = |url: &str| validate(&HttpConnection::new(url));
+        let check = |url: &str| validate(url, false);
         for good in [
             "https://mcp.example.com/mcp",
             "http://localhost:1/mcp",
@@ -122,16 +171,20 @@ mod tests {
         ] {
             assert!(check(bad).is_err(), "{bad}");
         }
-        let mut insecure = HttpConnection::new("http://mcp.example.com");
-        insecure.allow_insecure_http = true;
-        assert_eq!(validate(&insecure).ok(), Some(false));
+        assert_eq!(validate("http://mcp.example.com", true).ok(), Some(false));
+        assert!(validate_url("ws://localhost:1/ws", false, "wss", "ws").is_ok());
+        assert!(validate_url("ws://example.com/ws", false, "wss", "ws").is_err());
+        assert!(validate_url("https://example.com/ws", false, "wss", "ws").is_err());
     }
 
     #[test]
     fn secrets_include_the_bare_token() {
         let connection =
             HttpConnection::new("https://x").bearer_token(&SecretString::new("tok123"));
-        let secrets: Vec<_> = secrets(&connection).iter().map(|s| s.expose().to_owned()).collect();
+        let secrets: Vec<_> = secrets(connection.secret_headers.values())
+            .iter()
+            .map(|s| s.expose().to_owned())
+            .collect();
         assert_eq!(secrets, ["Bearer tok123", "tok123"]);
         assert!(!format!("{connection:?}").contains("tok123"));
     }

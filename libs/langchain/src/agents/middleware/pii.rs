@@ -5,7 +5,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use langchain_core::{ContentBlock, Error, Message, Result};
-use langgraph::Context;
+use langgraph::{Context, StreamTransformerFactory};
 
 use super::redaction::{PiiMatch, RedactionRule, RedactionStrategy, ResolvedRule};
 use super::{Hook, Middleware};
@@ -69,9 +69,24 @@ pub type PiiStrategy = RedactionStrategy;
 /// (see [`RedactionRule`]); other types need a pattern
 /// ([`custom`](Self::custom)) or a function ([`with_detector`](Self::with_detector)).
 ///
-/// This reduces what leaks; it does not guarantee that nothing does. Streamed
-/// tokens are sent before the reply is checked, and the input checkpoint of a
-/// saved thread still holds the original message.
+/// With [`apply_to_output`](Self::apply_to_output) or
+/// [`apply_to_tool_results`](Self::apply_to_tool_results) it also redacts
+/// what the agent streams through
+/// [`Agent::stream_events_v3`](crate::agents::Agent::stream_events_v3), as a
+/// stream transformer (see [`Middleware::transformers`]), Python's
+/// `_PIIStreamTransformer`: streamed text and tool call arguments of model
+/// replies, with the last 128 characters of each block held back until more
+/// arrives or the model call ends so that data split across chunks is found;
+/// complete blocks; tool calls, progress and results; state snapshots.
+/// Updates, custom events, debug events, and the final output (Python's
+/// `run.output`) are not changed, nor what [`Agent::stream`](crate::agents::Agent::stream),
+/// [`Agent::stream_events`](crate::agents::Agent::stream_events), or
+/// callback handlers see, as in Python. With [`RedactionStrategy::Block`]
+/// the stream fails as soon as data shows up.
+///
+/// This reduces what leaks; it does not guarantee that nothing does. The
+/// state of the run keeps what the hooks above did not change, and the
+/// input checkpoint of a saved thread still holds the original message.
 #[derive(Clone)]
 pub struct Pii {
     rule: ResolvedRule,
@@ -137,7 +152,7 @@ impl Pii {
     }
 
     /// Whether to check the text of each model reply after the call. Off by
-    /// default. Streamed tokens have already been sent by then.
+    /// default. Also redacts what the agent streams (see [`Pii`]).
     #[must_use]
     pub fn apply_to_output(mut self, apply: bool) -> Self {
         self.output = apply;
@@ -146,7 +161,8 @@ impl Pii {
 
     /// Whether to check the results of the tools called by the last model
     /// reply, before the next model call. Off by default. The tools have
-    /// already run by then.
+    /// already run by then. Also redacts what the agent streams (see
+    /// [`Pii`]).
     #[must_use]
     pub fn apply_to_tool_results(mut self, apply: bool) -> Self {
         self.tool_results = apply;
@@ -205,13 +221,12 @@ impl Pii {
         match message {
             Message::Human { content, .. } => self.clean_blocks(content),
             Message::Ai(reply) => self.clean_blocks(&mut reply.content),
-            Message::Tool(result) => match self.clean(&result.content)? {
-                Cow::Borrowed(_) => Ok(false),
-                Cow::Owned(clean) => {
-                    result.content = clean;
-                    Ok(true)
-                }
-            },
+            Message::Tool(result) => result.edit_text(|text| {
+                Ok(match self.clean(text)? {
+                    Cow::Borrowed(_) => None,
+                    Cow::Owned(clean) => Some(clean),
+                })
+            }),
             Message::System { .. } => Ok(false),
         }
     }
@@ -250,6 +265,24 @@ fn replace(messages: Option<Vec<Message>>) -> Hook {
 
 #[async_trait]
 impl Middleware for Pii {
+    fn name(&self) -> String {
+        format!("PIIMiddleware[{}]", self.rule.pii_type)
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE.with_before_model().with_after_model()
+    }
+
+    /// Python's `transformers`: installed whenever output or tool results
+    /// are checked.
+    fn transformers(&self) -> Vec<StreamTransformerFactory> {
+        if self.output || self.tool_results {
+            vec![super::pii_stream::factory(self.rule.clone())]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Python's `before_model`: the last user message and the tool results
     /// after the last model reply.
     async fn before_model(&self, state: &AgentState, _: &Context) -> Result<Hook> {

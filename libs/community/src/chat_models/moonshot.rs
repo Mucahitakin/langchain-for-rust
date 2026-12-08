@@ -30,6 +30,9 @@ const COMPAT: Compatibility = Compatibility {
     native_structured_output: false,
     reasoning_field: Some("reasoning_content"),
     echo_reasoning: true,
+    // Images only, as before; its LangChain integration sends them as
+    // `image_url` parts.
+    media_types: langchain_openai::IMAGE_MEDIA_TYPES,
     ..Compatibility::openai()
 };
 

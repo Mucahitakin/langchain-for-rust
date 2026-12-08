@@ -359,3 +359,30 @@ fn rejects_bad_settings() {
     let auth = ElasticAuth::ApiKey("k".into());
     assert!(ElasticVectorSearch::cloud("bad", auth, "docs", embeddings).is_err());
 }
+
+#[tokio::test]
+async fn structured_filters_travel_as_a_knn_filter_list() {
+    use langchain_core::structured_query::{
+        Comparator, Comparison, FilterDirective, Operation, Operator, SelfQueryVectorStore,
+    };
+
+    let server = server(true, json!([hit("a", 0.9, "hello", "en")])).await;
+    let filter: FilterDirective = Operation::new(
+        Operator::And,
+        vec![
+            Comparison::new(Comparator::Eq, "lang", "en").into(),
+            Comparison::new(Comparator::Lt, "year", 2020).into(),
+        ],
+    )
+    .into();
+    let filtered = Arc::new(store(&server)).with_structured_filter(&filter).unwrap();
+    filtered.similarity_search("hello", 1, None).await.unwrap();
+    let sent = requests(&server, "POST", "/docs/_search").await[0].body_json::<Value>().unwrap();
+    assert_eq!(
+        sent["knn"]["filter"],
+        json!([{"bool": {"must": [
+            {"term": {"metadata.lang.keyword": "en"}},
+            {"range": {"metadata.year": {"lt": 2020}}},
+        ]}}])
+    );
+}

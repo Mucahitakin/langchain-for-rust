@@ -9,7 +9,7 @@ use langgraph_checkpoint::{Source, Task};
 use super::plan::Planner;
 use super::start::Start;
 use super::task::{Outcome, run_task};
-use crate::graph::{Inner, State};
+use crate::graph::{Inner, START, State};
 use crate::runtime::{EventKind, RunOutput, Scope, Status, StreamMode, json, to_json};
 use langchain_core::callbacks::{EventData, EventType};
 
@@ -22,6 +22,12 @@ pub(crate) async fn run<S: State>(
     let pauses = |names: &[String], current: &Start<S>| {
         !scope.nested && current.tasks.iter().any(|task| names.contains(&task.node))
     };
+    // Python's loop stops at `step > stop`, `stop` being the first step plus
+    // `recursion_limit + 1`. New input takes a step of its own first, so a run
+    // from new input executes at most `limit + 1` steps, one that continues
+    // a saved checkpoint `limit + 2`, and the step after the last one it may
+    // execute fails whether or not anything is left to run.
+    let budget = scope.step_limit.saturating_add(if current.continued { 2 } else { 1 });
     let mut steps = 0;
     while !current.tasks.is_empty() {
         if !current.continued && pauses(&graph.options.interrupt_before, &current) {
@@ -30,10 +36,8 @@ pub(crate) async fn run<S: State>(
         current.continued = false;
         // Writes in the background may have failed meanwhile.
         scope.check_writes()?;
-        if steps == scope.step_limit {
-            return Err(Error::LimitExceeded(format!("the graph ran for {steps} steps")));
-        }
-        let remaining = scope.step_limit - steps;
+        // Python's `RemainingSteps`: `stop - step`.
+        let remaining = (budget - 1).saturating_sub(steps);
         steps += 1;
 
         // Deferred nodes wait while anything else is scheduled.
@@ -73,6 +77,7 @@ pub(crate) async fn run<S: State>(
             return Ok(output(current, Status::Done));
         }
 
+        let ran: Vec<String> = running.iter().map(|task| task.node.clone()).collect();
         let pause = !scope.nested
             && running.iter().any(|task| graph.options.interrupt_after.contains(&task.node));
         // No copy is made unless a node kept the state.
@@ -93,17 +98,35 @@ pub(crate) async fn run<S: State>(
         }
         planner.keep(held);
         current.tasks = planner.finish();
+        current.seen(ran.iter().map(String::as_str));
         current.step += 1;
         current.advance(&scope, Source::Loop).await?;
-        scope.emit(StreamMode::Values, "", || Ok(EventKind::State(to_json(&*current.state)?)))?;
-        if let Some(trace) = scope.trace.as_ref().filter(|trace| !trace.quiet) {
-            trace.emit(EventType::OnChainStream, EventData::chunk(json(&*current.state)));
+        let input_only = ran.iter().all(|node| node == START);
+        if graph.input_values || !input_only {
+            scope
+                .emit(StreamMode::Values, "", || Ok(EventKind::State(to_json(&*current.state)?)))?;
+            if let Some(trace) = scope.trace.as_ref().filter(|trace| !trace.quiet) {
+                trace.emit(EventType::OnChainStream, EventData::chunk(json(&*current.state)));
+            }
         }
         if pause && !current.tasks.is_empty() {
             return Ok(output(current, Status::Paused));
         }
+        if steps == budget {
+            return Err(recursion_error(scope.step_limit));
+        }
     }
     Ok(output(current, Status::Done))
+}
+
+/// Python's `GraphRecursionError`, with its message.
+fn recursion_error(limit: usize) -> Error {
+    Error::LimitExceeded(format!(
+        "Recursion limit of {limit} reached without hitting a stop condition. You can \
+         increase the limit by setting the `recursion_limit` config key.\nFor \
+         troubleshooting, visit: https://docs.langchain.com/oss/python/langgraph/errors/\
+         GRAPH_RECURSION_LIMIT"
+    ))
 }
 
 fn output<S: State>(current: Start<S>, status: Status) -> RunOutput<S> {

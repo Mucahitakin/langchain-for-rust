@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use langchain_core::tools::{self, Tool, ToolCommand, ToolDefinition};
-use langchain_core::{Error, Result};
+use langchain_core::messages::text_of;
+use langchain_core::tools::{self, Tool, ToolCommand, ToolDefinition, ToolResponseFormat};
+use langchain_core::{ContentBlock, Error, Result};
 use langgraph::{Context, END, Store};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -87,10 +88,19 @@ pub(crate) fn state_json(state: &AgentState) -> Result<Value> {
 }
 
 /// Result of a tool.
+///
+/// Like a LangChain tool, which may return a list of content blocks, it holds
+/// plain text in [`content`](Self::content) or, for a multimodal answer such
+/// as an image, blocks in [`content_blocks`](Self::content_blocks) (made with
+/// [`blocks`](Self::blocks), which also sets `content` to their text).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ToolOutput {
-    /// Shown to the model.
+    /// Shown to the model, as text. For a multimodal answer, the text of
+    /// [`content_blocks`](Self::content_blocks).
     pub content: String,
+    /// The blocks of a multimodal answer, LangChain's list content; empty for
+    /// plain text. When not empty, they are the answer.
+    pub content_blocks: Vec<ContentBlock>,
     /// Whether the call failed.
     pub is_error: bool,
     /// Whether trying again could help.
@@ -112,6 +122,12 @@ impl ToolOutput {
     /// A failure the model can react to.
     pub fn error(content: impl Into<String>) -> Self {
         Self { content: content.into(), is_error: true, ..Self::default() }
+    }
+
+    /// A multimodal answer made of these blocks; [`content`](Self::content)
+    /// becomes their text.
+    pub fn blocks(blocks: Vec<ContentBlock>) -> Self {
+        Self { content: text_of(&blocks), content_blocks: blocks, ..Self::default() }
     }
 
     /// Also keeps an artifact in the answer; see [`artifact`](Self::artifact).
@@ -164,6 +180,7 @@ impl ToolOutput {
         }
         Ok(Self {
             content: command.content,
+            content_blocks: command.content_blocks,
             is_error: command.is_error,
             retryable: false,
             artifact: command.artifact,
@@ -176,6 +193,13 @@ impl ToolOutput {
 impl From<String> for ToolOutput {
     fn from(content: String) -> Self {
         Self { content, ..Self::default() }
+    }
+}
+
+/// A multimodal answer; see [`ToolOutput::blocks`].
+impl From<Vec<ContentBlock>> for ToolOutput {
+    fn from(blocks: Vec<ContentBlock>) -> Self {
+        Self::blocks(blocks)
     }
 }
 
@@ -210,6 +234,27 @@ pub trait AgentTool: Send + Sync {
         false
     }
 
+    /// Tags of the tool's runs; see [`Tool::tags`].
+    fn tags(&self) -> &[String] {
+        &[]
+    }
+
+    /// Metadata of the tool's runs; see [`Tool::metadata`].
+    fn metadata(&self) -> Option<&Map<String, Value>> {
+        None
+    }
+
+    /// Whether the tool answers with an artifact; see [`Tool::response_format`].
+    fn response_format(&self) -> ToolResponseFormat {
+        ToolResponseFormat::Content
+    }
+
+    /// Provider-specific settings of the tool, sent to the model with its
+    /// definition; see [`Tool::extras`].
+    fn extras(&self) -> Option<&Map<String, Value>> {
+        None
+    }
+
     /// Runs the tool. Implementations must validate `args`.
     async fn call(&self, args: Value, runtime: ToolRuntime) -> Result<ToolOutput>;
 }
@@ -238,6 +283,22 @@ impl AgentTool for PlainTool {
         self.0.return_direct()
     }
 
+    fn tags(&self) -> &[String] {
+        self.0.tags()
+    }
+
+    fn metadata(&self) -> Option<&Map<String, Value>> {
+        self.0.metadata()
+    }
+
+    fn response_format(&self) -> ToolResponseFormat {
+        self.0.response_format()
+    }
+
+    fn extras(&self) -> Option<&Map<String, Value>> {
+        self.0.extras()
+    }
+
     async fn call(&self, args: Value, runtime: ToolRuntime) -> Result<ToolOutput> {
         let runtime = runtime.to_tool_runtime()?;
         ToolOutput::from_command(self.0.call_with_runtime(args, runtime).await?)
@@ -253,6 +314,9 @@ pub struct FnAgentTool {
     handler: Handler,
     requires_approval: bool,
     return_direct: bool,
+    tags: Vec<String>,
+    metadata: Option<Map<String, Value>>,
+    extras: Option<Map<String, Value>>,
 }
 
 impl FnAgentTool {
@@ -278,7 +342,15 @@ impl FnAgentTool {
             })
         });
         let definition = ToolDefinition::of::<A>(name, description)?;
-        Ok(Self { definition, handler, requires_approval: false, return_direct: false })
+        Ok(Self {
+            definition,
+            handler,
+            requires_approval: false,
+            return_direct: false,
+            tags: Vec::new(),
+            metadata: None,
+            extras: None,
+        })
     }
 
     /// Requires approval before every call.
@@ -292,6 +364,27 @@ impl FnAgentTool {
     #[must_use]
     pub fn with_return_direct(mut self) -> Self {
         self.return_direct = true;
+        self
+    }
+
+    /// Adds tags to the events of each call; see [`Tool::tags`].
+    #[must_use]
+    pub fn with_tags<S: Into<String>>(mut self, tags: impl IntoIterator<Item = S>) -> Self {
+        self.tags.extend(tags.into_iter().map(Into::into));
+        self
+    }
+
+    /// Adds metadata to the events of each call; see [`Tool::metadata`].
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: Map<String, Value>) -> Self {
+        self.metadata.get_or_insert_default().extend(metadata);
+        self
+    }
+
+    /// Sets provider-specific settings of the tool; see [`Tool::extras`].
+    #[must_use]
+    pub fn with_extras(mut self, extras: Map<String, Value>) -> Self {
+        self.extras.get_or_insert_default().extend(extras);
         self
     }
 }
@@ -308,6 +401,18 @@ impl AgentTool for FnAgentTool {
 
     fn return_direct(&self) -> bool {
         self.return_direct
+    }
+
+    fn tags(&self) -> &[String] {
+        &self.tags
+    }
+
+    fn metadata(&self) -> Option<&Map<String, Value>> {
+        self.metadata.as_ref()
+    }
+
+    fn extras(&self) -> Option<&Map<String, Value>> {
+        self.extras.as_ref()
     }
 
     async fn call(&self, args: Value, runtime: ToolRuntime) -> Result<ToolOutput> {

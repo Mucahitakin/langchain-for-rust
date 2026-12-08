@@ -85,6 +85,14 @@
 //! | `duckduckgo`      | `DuckDuckGoSearch`                                        | DuckDuckGo HTML endpoint, no key                    |
 //! | `gmail`           | `GmailSearch`, `GmailGetMessage`, `GmailGetThread`, `GmailCreateDraft`, `GmailSendMessage` | Gmail API, OAuth token from your `TokenSource` |
 //! | `google-calendar` | `GoogleCalendarView`, `GoogleCalendarCreate`              | Calendar API v3, OAuth token from your `TokenSource` |
+//! | `google-finance`  | `GoogleFinanceQueryRun` (`GoogleFinanceAPIWrapper`)       | Google Finance through SerpApi (`SERPAPI_API_KEY`)  |
+//! | `google-jobs`     | `GoogleJobsQueryRun` (`GoogleJobsAPIWrapper`)             | Google Jobs through SerpApi (`SERPAPI_API_KEY`)     |
+//! | `google-lens`     | `GoogleLensQueryRun` (`GoogleLensAPIWrapper`)             | Google Lens through SerpApi (`SERPAPI_API_KEY`)     |
+//! | `google-places`   | `GooglePlacesTool` (`GooglePlacesAPIWrapper`)             | Places API text search and details (`GPLACES_API_KEY`) |
+//! | `google-scholar`  | `GoogleScholarQueryRun` (`GoogleScholarAPIWrapper`)       | Google Scholar through SerpApi (`SERP_API_KEY`)     |
+//! | `google-search`   | `GoogleSearchRun`, `GoogleSearchResults` (`GoogleSearchAPIWrapper`) | Custom Search JSON API (`GOOGLE_API_KEY`, `GOOGLE_CSE_ID`) |
+//! | `google-trends`   | `GoogleTrendsQueryRun` (`GoogleTrendsAPIWrapper`)         | Google Trends through SerpApi (`SERPAPI_API_KEY`)   |
+//! | `searchapi`       | `SearchApiRun`, `SearchApiResults` (`SearchApiAPIWrapper`) | SearchApi.io (`SEARCHAPI_API_KEY`)                 |
 //! | `searxng`         | `SearxngSearch`                                           | A SearxNG instance (`SEARXNG_API_BASE`)             |
 //! | `serpapi`         | `SerpApi`                                                 | SerpApi (`SERPAPI_API_KEY`)                         |
 //! | `serper`          | `Serper`                                                  | Serper (`SERPER_API_KEY`)                           |
@@ -105,12 +113,14 @@
 //! | `web`           | `WebBaseLoader` (and the `WebFetcher` the web loaders share)    | Any http(s) URL; private networks refused by default |
 //! | `sitemap`       | `SitemapLoader`                                                 | Sitemaps and sitemap indexes (`.xml`, `.xml.gz`)     |
 //! | `recursive-url` | `RecursiveUrlLoader`                                            | Breadth-first crawl from a start URL                 |
+//! | `gitbook`       | `GitbookLoader`                                                 | A GitBook page, or every page of its sitemap         |
 //! | `github`        | `GithubRepoLoader`                                              | GitHub REST API (`GITHUB_ACCESS_TOKEN`, optional)    |
 //! | `s3`            | `S3Loader`, `S3DirectoryLoader`                                 | S3 or S3-compatible API, SigV4 (`AWS_ACCESS_KEY_ID`, …) |
 //! | `gcs`           | `GcsLoader`, `GcsDirectoryLoader`                               | Cloud Storage JSON API, Google credentials           |
 //! | `azure-blob`    | `AzureBlobStorageFileLoader`, `AzureBlobStorageContainerLoader` | Azure Blob Storage, SAS or bearer token              |
 //! | `youtube`       | `YoutubeLoader`                                                 | YouTube captions, unofficial innertube API, no key   |
 //! | `confluence`    | `ConfluencePagesLoader`                                         | Confluence REST API, Basic (email + API token) or bearer PAT |
+//! | `figma`         | `FigmaFileLoader`                                               | Figma REST API, nodes of a file (`X-Figma-Token`)    |
 //! | `jira`          | `JiraProjectLoader`                                             | Jira Cloud REST API v3, Basic (email + API token) or bearer |
 //! | `notion-api`    | `NotionApiLoader`                                               | Notion API 2022-06-28 (`NOTION_INTEGRATION_TOKEN`)   |
 //! | `airtable`      | `AirtableLoader`                                                | Airtable Web API (`AIRTABLE_API_TOKEN`)              |
@@ -140,6 +150,18 @@ pub mod document_compressors;
 pub mod document_loaders;
 pub mod embeddings;
 pub mod indexes;
+#[cfg(any(
+    feature = "figma",
+    feature = "google-finance",
+    feature = "google-jobs",
+    feature = "google-lens",
+    feature = "google-places",
+    feature = "google-scholar",
+    feature = "google-search",
+    feature = "google-trends",
+    feature = "searchapi"
+))]
+mod pyjson;
 pub mod retrievers;
 pub mod storage;
 pub mod tools;

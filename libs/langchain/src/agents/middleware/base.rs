@@ -7,20 +7,85 @@ use async_trait::async_trait;
 use langchain_core::language_models::ToolChoice;
 use langchain_core::tools::ToolDefinition;
 use langchain_core::{AiMessage, ChatModel, ChatRequest, Message, Result, ToolCall};
-use langgraph::Context;
+use langgraph::{Context, StreamTransformerFactory};
 use serde::Serialize;
 
 use crate::agents::nodes::Parts;
 use crate::agents::{AgentState, AgentTool, AgentUpdate, StateSchema, ToolOutput};
 
-/// Where a hook sends the agent instead of the usual next step.
+/// Where a hook sends the agent instead of the usual next step, Python's
+/// `jump_to`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Jump {
-    /// Finish the run.
+    /// Finish the run: on to the `after_agent` hooks, skipping the rest of
+    /// the hooks of this kind; from an `after_agent` hook, straight to the
+    /// end.
     End,
-    /// Call the model again. Only after a model call or at the end of a
-    /// completed run; counts towards the turn limit.
+    /// Start the next turn, Python's `jump_to="model"`: on to the first
+    /// `before_model` hook (or the model, if none has one), from any hook,
+    /// also after a run ended at a limit, as in Python; the limits are
+    /// checked again before the call, so a run that keeps jumping back is
+    /// ended by the step limit (see
+    /// [`AGENT_STEP_LIMIT`](crate::agents::AGENT_STEP_LIMIT)).
     Model,
+}
+
+/// Which hooks a middleware has, each a node of the agent's graph; see
+/// [`Middleware::hooks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hooks {
+    /// [`Middleware::before_agent`].
+    pub before_agent: bool,
+    /// [`Middleware::before_model`].
+    pub before_model: bool,
+    /// [`Middleware::after_model`].
+    pub after_model: bool,
+    /// [`Middleware::after_agent`].
+    pub after_agent: bool,
+}
+
+impl Hooks {
+    /// All four.
+    pub const ALL: Self =
+        Self { before_agent: true, before_model: true, after_model: true, after_agent: true };
+    /// None, for middleware that only wraps calls or adds tools.
+    pub const NONE: Self =
+        Self { before_agent: false, before_model: false, after_model: false, after_agent: false };
+
+    /// With [`Middleware::before_agent`].
+    #[must_use]
+    pub const fn with_before_agent(mut self) -> Self {
+        self.before_agent = true;
+        self
+    }
+
+    /// With [`Middleware::before_model`].
+    #[must_use]
+    pub const fn with_before_model(mut self) -> Self {
+        self.before_model = true;
+        self
+    }
+
+    /// With [`Middleware::after_model`].
+    #[must_use]
+    pub const fn with_after_model(mut self) -> Self {
+        self.after_model = true;
+        self
+    }
+
+    /// With [`Middleware::after_agent`].
+    #[must_use]
+    pub const fn with_after_agent(mut self) -> Self {
+        self.after_agent = true;
+        self
+    }
+}
+
+/// The name of a type without its path and parameters, Python's
+/// `self.__class__.__name__`.
+pub(crate) fn type_name_of(full: &str) -> String {
+    let plain = full.split('<').next().unwrap_or(full);
+    plain.rsplit("::").next().unwrap_or(plain).to_owned()
 }
 
 /// What a hook wants to happen.
@@ -31,7 +96,8 @@ pub struct Hook {
     /// Next step.
     pub jump: Option<Jump>,
     /// After a model call: identifiers of tool calls not to run, with the reason
-    /// told to the model.
+    /// told to the model. They get their results right away, in this hook's
+    /// step.
     pub deny: BTreeMap<String, String>,
 }
 
@@ -62,9 +128,41 @@ impl From<AgentUpdate> for Hook {
 /// after a failure or an interrupt.
 #[async_trait]
 pub trait Middleware: Send + Sync {
+    /// The name of this middleware, Python's `AgentMiddleware.name`: its hooks
+    /// run in graph nodes named `"{name}.before_agent"`,
+    /// `"{name}.before_model"`, `"{name}.after_model"`, and
+    /// `"{name}.after_agent"`, which streamed events, interrupts before and
+    /// after nodes, and step counts see. The middleware of this crate are
+    /// named as their counterparts in Python. Defaults to the name of the
+    /// type, like Python's class name. Two middleware of one agent may not
+    /// share a name.
+    fn name(&self) -> String {
+        type_name_of(std::any::type_name::<Self>())
+    }
+
+    /// The hooks this middleware has, which Python finds out from the methods
+    /// a middleware class overrides: each gets a node of the agent's graph, a
+    /// step of every run that passes it, and the others are never called.
+    /// Defaults to [`Hooks::ALL`], so that every hook runs; middleware that
+    /// declares only those it implements gets the graph, step counts, and
+    /// stream events Python gives it.
+    fn hooks(&self) -> Hooks {
+        Hooks::ALL
+    }
+
     /// Tools this middleware adds.
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         Ok(Vec::new())
+    }
+
+    /// Changes to the events of every v3 stream of the agent, Python's
+    /// `AgentMiddleware.transformers`; see
+    /// [`StreamTransformer`](langgraph::StreamTransformer). They apply to
+    /// [`Agent::stream_events_v3`](crate::agents::Agent::stream_events_v3),
+    /// after those of middleware added before and before those given to
+    /// [`AgentBuilder::transformer`](crate::agents::AgentBuilder::transformer).
+    fn transformers(&self) -> Vec<StreamTransformerFactory> {
+        Vec::new()
     }
 
     /// Fields this middleware keeps in the state, LangChain's

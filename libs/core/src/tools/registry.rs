@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use futures::FutureExt;
 
-use super::{Tool, ToolDefinition};
-use crate::messages::{ToolCall, ToolMessage};
+use serde_json::{Map, Value};
+
+use super::{Tool, ToolCommand, ToolDefinition, ToolRuntime};
+use crate::messages::{ContentBlock, ToolCall, ToolMessage, text_of};
 use crate::{Error, Result};
 
 /// Bounds on each tool call.
@@ -43,6 +45,47 @@ impl ToolLimits {
             text.push_str("\n[output truncated]");
         }
         text
+    }
+
+    /// Shortens the text blocks of a multimodal answer that are too long
+    /// together; text past the limit is cut and later text blocks dropped.
+    /// Other blocks, such as images, are kept.
+    pub fn truncate_blocks(&self, blocks: Vec<ContentBlock>) -> Vec<ContentBlock> {
+        let mut left = self.max_output_bytes;
+        let mut cut = false;
+        let mut out = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            match block {
+                ContentBlock::Text { .. } if cut => {}
+                ContentBlock::Text { mut text } if text.len() > left => {
+                    text.truncate(text.floor_char_boundary(left));
+                    text.push_str(
+                        "
+[output truncated]",
+                    );
+                    cut = true;
+                    out.push(ContentBlock::Text { text });
+                }
+                ContentBlock::Text { text } => {
+                    left -= text.len();
+                    out.push(ContentBlock::Text { text });
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    /// Shortens the answer of a tool that is too long: its text, or the text
+    /// blocks of a multimodal answer (see [`truncate_blocks`](Self::truncate_blocks)).
+    pub fn truncate_command(&self, mut command: ToolCommand) -> ToolCommand {
+        if command.content_blocks.is_empty() {
+            command.content = self.truncate(command.content);
+        } else {
+            command.content_blocks = self.truncate_blocks(command.content_blocks);
+            command.content = text_of(&command.content_blocks);
+        }
+        command
     }
 }
 
@@ -90,24 +133,34 @@ impl ToolRegistry {
         self.tools.values().map(|t| t.definition().clone()).collect()
     }
 
-    /// Runs a call. Every failure, including a panic, becomes an error message
-    /// for the model. Approval is the caller's job; see [`Tool::requires_approval`].
+    /// The [`extras`](Tool::extras) of the tools that have any, by name, for
+    /// [`ChatRequest::tool_extras`](crate::ChatRequest::tool_extras).
+    pub fn extras(&self) -> BTreeMap<String, Map<String, Value>> {
+        self.tools
+            .iter()
+            .filter_map(|(name, tool)| Some((name.clone(), tool.extras()?.clone())))
+            .collect()
+    }
+
+    /// Runs a call, through [`Tool::call_with_runtime`] with an empty
+    /// runtime, so that a multimodal answer and an artifact are kept (changes
+    /// to a state are dropped). Every failure, including a panic, becomes an
+    /// error message for the model. Approval is the caller's job; see
+    /// [`Tool::requires_approval`].
     pub async fn execute(&self, call: &ToolCall) -> ToolMessage {
         let outcome = match self.tools.get(&call.name) {
             None => Err(Error::Tool("unknown tool".into())),
-            Some(tool) => self.limits.guard(tool.call(call.args.clone())).await,
+            Some(tool) => {
+                let runtime =
+                    ToolRuntime { tool_call_id: call.id.clone(), ..ToolRuntime::default() };
+                self.limits.guard(tool.call_with_runtime(call.args.clone(), runtime)).await
+            }
         };
-        let (content, is_error) = match outcome {
-            Ok(text) => (text, false),
-            Err(error) => (visible_error(error), true),
+        let command = match outcome {
+            Ok(command) => self.limits.truncate_command(command),
+            Err(error) => self.limits.truncate_command(ToolCommand::error(visible_error(error))),
         };
-        ToolMessage {
-            tool_call_id: call.id.clone(),
-            name: call.name.clone(),
-            content: self.limits.truncate(content),
-            is_error,
-            artifact: None,
-        }
+        command.to_message(call.id.clone(), call.name.clone())
     }
 }
 
@@ -173,6 +226,40 @@ mod tests {
     async fn truncates_on_a_character_boundary() {
         let message = run("t", json!({"mode": "şşşş"})).await;
         assert_eq!(message.content, "şş\n[output truncated]");
+    }
+
+    #[tokio::test]
+    async fn keeps_content_blocks_and_truncates_their_text() {
+        let image = ContentBlock::image_base64("image/png", "AAAA");
+        let shown = image.clone();
+        let tool = FnTool::with_runtime("img", "", move |_: Args, _: ToolRuntime| {
+            let image = shown.clone();
+            async move { Ok(vec![ContentBlock::text("abc"), ContentBlock::text("defg"), image]) }
+        })
+        .unwrap()
+        .with_extras(Map::from_iter([("defer_loading".to_owned(), Value::Bool(true))]));
+        let mut registry =
+            ToolRegistry::new(ToolLimits { timeout: Duration::from_secs(1), max_output_bytes: 5 });
+        registry.register(Arc::new(tool)).unwrap();
+        let call = ToolCall { id: "1".into(), name: "img".into(), args: json!({"mode": "x"}) };
+        let message = registry.execute(&call).await;
+        assert_eq!(
+            message.content_blocks,
+            [
+                ContentBlock::text("abc"),
+                ContentBlock::text(
+                    "de
+[output truncated]"
+                ),
+                image
+            ]
+        );
+        assert_eq!(
+            message.content,
+            "abcde
+[output truncated]"
+        );
+        assert_eq!(registry.extras()["img"]["defer_loading"], json!(true));
     }
 
     #[test]

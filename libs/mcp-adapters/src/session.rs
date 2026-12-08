@@ -3,19 +3,25 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use langchain_core::{Error, Result, SecretString};
+use langchain_core::{Error, Message, Result, SecretString};
 use rmcp::model::{
-    ClientCapabilities, ClientConfig, GetPromptRequestParams, GetPromptResult, Implementation,
-    PaginatedRequestParams, Prompt, ProtocolVersion, ReadResourceRequestParams, Resource,
+    CallToolRequest, CallToolResult, CancelledNotificationParam, ClientCapabilities, ClientConfig,
+    ClientRequest, ContentBlock, GetPromptRequestParams, GetPromptResult, Implementation,
+    PaginatedRequestParams, ProgressToken, Prompt, PromptMessage, ProtocolVersion,
+    ReadResourceRequestParams, RequestId, Resource, Role, ServerPeerInfo, ServerResult,
 };
-use rmcp::service::{Peer, RunningService};
+use rmcp::service::{Peer, PeerRequestOptions, RunningService};
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::{Map, Value};
 
-use crate::config::{Connection, McpLimits};
-use crate::convert::{redact, resource_text, result_text, service_error, truncate};
+use crate::callbacks::{
+    CallbackContext, Callbacks, Handler, ProgressCallback, SharedRoutes, add_route, finish_route,
+};
+use crate::config::{Connection, McpAuth, McpLimits};
+use crate::convert::{redact, resource_text, service_error, truncate};
+use crate::resource::McpBlob;
 use crate::stdio::{self, ServerProcess, StderrTail};
-use crate::{http, tool};
+use crate::{http, sse, tool};
 
 /// The protocol revision offered in the `initialize` handshake.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::LATEST_WITH_INITIALIZE;
@@ -39,7 +45,8 @@ struct Inner {
     // Declared before `service`: a server that ends when its input closes
     // could otherwise leave the programs it started behind.
     process: Mutex<Option<ServerProcess>>,
-    service: tokio::sync::Mutex<Option<RunningService<RoleClient, ClientConfig>>>,
+    service: tokio::sync::Mutex<Option<RunningService<RoleClient, Handler>>>,
+    routes: SharedRoutes,
     stderr: Option<StderrTail>,
     secrets: Vec<SecretString>,
     limits: McpLimits,
@@ -60,12 +67,42 @@ impl McpSession {
         connection: &Connection,
         limits: McpLimits,
     ) -> Result<Self> {
+        Self::connect_with_callbacks(name, connection, limits, Callbacks::default(), None).await
+    }
+
+    /// Like [`connect`](Self::connect), with callbacks for what the server
+    /// sends besides answers: its log messages and requests for user input
+    /// reach them with the context of this server and `tool_name`, as in
+    /// Python's `create_session` with callbacks; the progress callback is
+    /// used by the tools loaded from this session. Elicitation is declared
+    /// to the server only when its callback is set.
+    ///
+    /// The connection's [`SessionOptions`](crate::SessionOptions)
+    /// (Python's `session_kwargs`) add sampling, roots, a request deadline
+    /// and the client's name; the callbacks given here take precedence over
+    /// the logging and elicitation callbacks set there.
+    pub async fn connect_with_callbacks(
+        name: impl Into<String>,
+        connection: &Connection,
+        limits: McpLimits,
+        callbacks: Callbacks,
+        tool_name: Option<&str>,
+    ) -> Result<Self> {
         let name = name.into();
-        let info = ClientConfig::new(
+        let options = connection.session_kwargs();
+        let mut limits = limits;
+        if let Some(timeout) = options.read_timeout {
+            limits.call_timeout = timeout;
+        }
+        let config = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("langchain-rust", env!("CARGO_PKG_VERSION")),
         )
         .with_protocol_version(PROTOCOL_VERSION);
+        let mut context = CallbackContext::new(name.clone());
+        context.tool_name = tool_name.map(str::to_owned);
+        let info = Handler::new(config, callbacks, options, context);
+        let routes = std::sync::Arc::clone(&info.routes);
         let (service, process, stderr, secrets) = match connection {
             Connection::Stdio(stdio) => {
                 let (process, transport, tail) =
@@ -83,15 +120,11 @@ impl McpSession {
                     }
                 }
             }
-            Connection::StreamableHttp(connection) => {
-                let secrets = http::secrets(connection);
-                let transport = http::transport(connection, &limits)?;
-                let started = tokio::time::timeout(limits.startup_timeout, info.serve(transport));
-                match started.await {
-                    Ok(Ok(service)) => (service, None, None, secrets),
-                    Ok(Err(e)) => {
-                        return Err(startup_error(&name, &redact(&e.to_string(), &secrets), None));
-                    }
+            remote => {
+                let started = open_remote(&name, info, remote, &limits);
+                match tokio::time::timeout(limits.startup_timeout, started).await {
+                    Ok(Ok((service, secrets))) => (service, None, None, secrets),
+                    Ok(Err(e)) => return Err(e),
                     Err(_) => {
                         let reason = format!("no answer within {:?}", limits.startup_timeout);
                         return Err(startup_error(&name, &reason, None));
@@ -105,6 +138,7 @@ impl McpSession {
                 peer: service.peer().clone(),
                 process: Mutex::new(process),
                 service: tokio::sync::Mutex::new(Some(service)),
+                routes,
                 stderr,
                 secrets,
                 limits,
@@ -173,12 +207,34 @@ impl McpSession {
 
     /// The tools of this server as agent tools; see [`load_mcp_tools`](crate::load_mcp_tools).
     pub async fn tools(&self, prefix: Option<&str>) -> Result<Vec<tool::McpTool>> {
-        tool::load(self, prefix).await
+        crate::load_mcp_tools(self, prefix).await
     }
 
-    /// Calls a tool by its name on the server and returns its text. A result the
-    /// server marks as an error becomes [`Error::Tool`].
-    pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<String> {
+    /// What the server said about itself in the handshake: protocol
+    /// version, capabilities, implementation and instructions, Python's
+    /// `InitializeResult` from `get_server_info`.
+    pub fn server_info(&self) -> Option<Arc<ServerPeerInfo>> {
+        self.inner.peer.peer_info()
+    }
+
+    /// Calls a tool by its name on the server and returns its result as the
+    /// server sent it, like `ClientSession.call_tool` in Python. A result the
+    /// server marks as an error is not an `Err`; see
+    /// [`convert_call_tool_result`](crate::convert_call_tool_result) for what
+    /// a tool makes of it.
+    pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<CallToolResult> {
+        self.call_tool_with_progress(name, arguments, None).await
+    }
+
+    /// Like [`call_tool`](Self::call_tool), and asks the server for progress,
+    /// which then reaches `progress` with its context, like Python's
+    /// `ClientSession.call_tool(..., progress_callback=...)`.
+    pub async fn call_tool_with_progress(
+        &self,
+        name: &str,
+        arguments: Value,
+        progress: Option<(Arc<dyn ProgressCallback>, CallbackContext)>,
+    ) -> Result<CallToolResult> {
         let arguments = match arguments {
             Value::Object(map) => Some(map),
             Value::Null => None,
@@ -186,8 +242,34 @@ impl McpSession {
         };
         let mut params = rmcp::model::CallToolRequestParams::new(name.to_owned());
         params.arguments = arguments;
-        let result = self.bounded(self.inner.peer.call_tool(params)).await?;
-        result_text(result, self.inner.limits.max_result_bytes)
+        let Some((callback, context)) = progress else {
+            return self.bounded(self.inner.peer.call_tool(params)).await;
+        };
+        // `rmcp` gives every request a progress token of its own; the
+        // progress of this call is routed by that token.
+        let call = async {
+            let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
+            let handle =
+                self.inner.peer.send_request_with_option(request, PeerRequestOptions::no_options());
+            let handle = handle.await?;
+            let token = handle.progress_token.clone();
+            add_route(&self.inner.routes, token.clone(), callback, context);
+            let mut guard = CallGuard {
+                peer: &self.inner.peer,
+                routes: &self.inner.routes,
+                id: Some(handle.id.clone()),
+                token: Some(token),
+            };
+            let response = handle.await_response().await;
+            guard.id = None;
+            match response? {
+                ServerResult::CallToolResult(result) => Ok(result),
+                // A result without content.
+                ServerResult::EmptyResult(_) => Ok(CallToolResult::default()),
+                _ => Err(rmcp::ServiceError::UnexpectedResponse),
+            }
+        };
+        self.bounded(call).await
     }
 
     /// Lists the resources, reading at most [`McpLimits::max_pages`] pages.
@@ -215,6 +297,40 @@ impl McpSession {
         let result = self.bounded(self.inner.peer.read_resource(params)).await?;
         let parts: Vec<String> = result.contents.iter().map(resource_text).collect();
         Ok(truncate(parts.join("\n"), self.inner.limits.max_result_bytes))
+    }
+
+    /// Reads resources as blobs, Python's `load_mcp_resources`: the given
+    /// URIs, or every listed resource when `uris` is `None` (templates of
+    /// dynamic resources are not listed, so they are left out).
+    pub async fn load_resources(&self, uris: Option<&[String]>) -> Result<Vec<McpBlob>> {
+        let uris = match uris {
+            Some(uris) => uris.to_vec(),
+            None => self.list_resources().await?.into_iter().map(|r| r.uri).collect(),
+        };
+        let mut blobs = Vec::new();
+        for uri in uris {
+            blobs.extend(self.get_resource(&uri).await?);
+        }
+        Ok(blobs)
+    }
+
+    /// Reads one resource as blobs, Python's `get_mcp_resource`: one blob for
+    /// each part, text as it is and binary data decoded.
+    pub async fn get_resource(&self, uri: &str) -> Result<Vec<McpBlob>> {
+        let params = ReadResourceRequestParams::new(uri);
+        let result = self.bounded(self.inner.peer.read_resource(params)).await?;
+        result.contents.into_iter().map(|contents| McpBlob::from_contents(uri, contents)).collect()
+    }
+
+    /// Fetches a prompt as messages, Python's `load_mcp_prompt`. Only text
+    /// is supported, from the user or the assistant.
+    pub async fn load_prompt(
+        &self,
+        name: &str,
+        arguments: BTreeMap<String, String>,
+    ) -> Result<Vec<Message>> {
+        let prompt = self.get_prompt(name, arguments).await?;
+        prompt.messages.iter().map(prompt_message).collect()
     }
 
     /// Lists the prompts, reading at most [`McpLimits::max_pages`] pages.
@@ -248,6 +364,15 @@ impl McpSession {
         self.bounded(self.inner.peer.get_prompt(params)).await
     }
 
+    /// Tells the server that the roots changed, Python's
+    /// `ClientSession.send_roots_list_changed`; it then asks for them again
+    /// with `roots/list`, answered by the
+    /// [`ListRootsCallback`](crate::ListRootsCallback) of the connection's
+    /// [`SessionOptions`](crate::SessionOptions).
+    pub async fn send_roots_list_changed(&self) -> Result<()> {
+        self.bounded(self.inner.peer.notify_roots_list_changed()).await
+    }
+
     /// Ends the connection and stops a stdio server. Later requests fail.
     pub async fn close(&self) {
         // The server first: one that ends when its input closes could otherwise
@@ -274,6 +399,89 @@ impl McpSession {
     }
 }
 
+/// Ends the progress route of a call and, if the call was abandoned (its
+/// future dropped, as on a timeout), tells the server to cancel it, as
+/// `rmcp` does for its own requests.
+struct CallGuard<'a> {
+    peer: &'a Peer<RoleClient>,
+    routes: &'a SharedRoutes,
+    id: Option<RequestId>,
+    token: Option<ProgressToken>,
+}
+
+impl Drop for CallGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            finish_route(self.routes, token);
+        }
+        let Some(id) = self.id.take() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let peer = self.peer.clone();
+        runtime.spawn(async move {
+            let params = CancelledNotificationParam::new(
+                Some(id),
+                Some("request abandoned by the caller".to_owned()),
+            );
+            let _ = peer.notify_cancelled(params).await;
+        });
+    }
+}
+
+/// Connects to a server over the network and completes the handshake;
+/// returns the session and the secrets to keep out of error text.
+async fn open_remote(
+    name: &str,
+    info: Handler,
+    connection: &Connection,
+    limits: &McpLimits,
+) -> Result<(RunningService<RoleClient, Handler>, Vec<SecretString>)> {
+    let auth_of = async |auth: Option<&Arc<dyn McpAuth>>| match auth {
+        Some(auth) => auth.headers().await,
+        None => Ok(BTreeMap::new()),
+    };
+    let (started, secrets) = match connection {
+        Connection::Stdio(_) => {
+            return Err(Error::Config("a stdio server is not reached over the network".into()));
+        }
+        Connection::StreamableHttp(connection) => {
+            let auth = auth_of(connection.auth.as_ref()).await?;
+            let secrets = http::secrets(connection.secret_headers.values().chain(auth.values()));
+            let transport = http::transport(connection, &auth, limits)?;
+            (info.serve(transport).await, secrets)
+        }
+        Connection::Sse(connection) => {
+            let auth = auth_of(connection.auth.as_ref()).await?;
+            let secrets = http::secrets(connection.secret_headers.values().chain(auth.values()));
+            let transport = match sse::connect(connection, &auth, limits).await {
+                Ok(transport) => transport,
+                Err(e @ Error::Config(_)) => return Err(e),
+                Err(e) => return Err(startup_error(name, &redact(&e.to_string(), &secrets), None)),
+            };
+            (info.serve(transport).await, secrets)
+        }
+        #[cfg(feature = "websocket")]
+        Connection::Websocket(connection) => {
+            let transport = match crate::websocket::connect(connection, limits).await {
+                Ok(transport) => transport,
+                Err(e @ Error::Config(_)) => return Err(e),
+                Err(e) => return Err(startup_error(name, &redact(&e.to_string(), &[]), None)),
+            };
+            (info.serve(transport).await, Vec::new())
+        }
+        #[cfg(not(feature = "websocket"))]
+        Connection::Websocket(_) => {
+            return Err(Error::Config(
+                "WebSocket connections need the `websocket` feature of langchain-mcp-adapters"
+                    .into(),
+            ));
+        }
+    };
+    match started {
+        Ok(service) => Ok((service, secrets)),
+        Err(e) => Err(startup_error(name, &redact(&e.to_string(), &secrets), None)),
+    }
+}
+
 fn startup_error(name: &str, reason: &str, stderr: Option<&StderrTail>) -> Error {
     let mut message = format!("MCP server `{name}` could not be started: {reason}");
     if let Some(text) = stderr.map(StderrTail::text).filter(|t| !t.trim().is_empty()) {
@@ -283,4 +491,26 @@ fn startup_error(name: &str, reason: &str, stderr: Option<&StderrTail>) -> Error
         message.push_str(text[start..].trim());
     }
     Error::Transport { message, retryable: false }
+}
+
+/// Python's `convert_mcp_prompt_message_to_langchain_message`.
+fn prompt_message(message: &PromptMessage) -> Result<Message> {
+    let ContentBlock::Text(text) = &message.content else {
+        let kind = match &message.content {
+            ContentBlock::Image(_) => "image",
+            ContentBlock::Audio(_) => "audio",
+            ContentBlock::Resource(_) => "resource",
+            ContentBlock::ResourceLink(_) => "resource_link",
+            _ => "unknown",
+        };
+        return Err(Error::InvalidInput(format!(
+            "Unsupported prompt message content type: {kind}"
+        )));
+    };
+    match message.role {
+        Role::User => Ok(Message::human(text.text.clone())),
+        Role::Assistant => Ok(Message::ai(text.text.clone())),
+        #[allow(unreachable_patterns)]
+        _ => Err(Error::InvalidInput("Unsupported prompt message role".into())),
+    }
 }

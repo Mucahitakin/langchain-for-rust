@@ -22,6 +22,8 @@ libs/
 ├── checkpoint/         langgraph-checkpoint: kayıt ve uzun süreli hafıza (anlamsal arama, TTL)
 ├── checkpoint-sqlite/  langgraph-checkpoint-sqlite: kalıcı kayıt ve kalıcı Store
 ├── checkpoint-postgres/ langgraph-checkpoint-postgres: Postgres kaydı ve Store (pgvector varsa onu kullanır)
+├── checkpoint-mongodb/ langgraph-checkpoint-mongodb: MongoDB kaydı ve Store
+├── checkpoint-redis/   langgraph-checkpoint-redis: Redis kaydı (tam ve sığ), Store ve düğüm önbelleği
 ├── langgraph/          langgraph: durumlu graf motoru
 │   └── src/
 │       ├── graph/             StateGraph, kenarlar, doğrulama, Mermaid çizimi
@@ -32,7 +34,8 @@ libs/
 │   └── src/agents/
 │       └── middleware/        özetleme, PII, araç ve model limiti, retry, yedek model, korumalar,
 │                              yapılacaklar, LLM ile araç seçimi, araç emülatörü
-├── mcp-adapters/       langchain-mcp-adapters: MCP sunucularının araçları (stdio, HTTP)
+├── mcp-adapters/       langchain-mcp-adapters: MCP araçları, prompt'ları, kaynakları (stdio, HTTP, SSE,
+│                       websocket); LangChain araçlarını MCP sunucusu yapma (`server` özelliği)
 ├── deepagents/         deepagents: uzun ve açık uçlu işler için agent
 │   └── src/
 │       ├── backends/          dosyalar: konuşma içinde, diskte, Store'da, karışık
@@ -60,7 +63,11 @@ libs/
     ├── qdrant/       Qdrant vektör veritabanı (REST)
     ├── redis/        Redis vektör deposu (RediSearch), sohbet geçmişi, ByteStore, model önbelleği
     ├── weaviate/     Weaviate vektör veritabanı (REST + GraphQL)
-    └── mongodb/      MongoDB Atlas Vector Search (resmi sürücü, rustls)
+    ├── mongodb/      MongoDB Atlas Vector Search (resmi sürücü, rustls)
+    ├── neo4j/        Neo4jGraph, Neo4jVector, sohbet geçmişi, GraphCypherQAChain (HTTP Query API)
+    ├── cloudflare/   Workers AI sohbet, embedding, rerank; Vectorize, D1, AI Search
+    ├── apify/  exa/  Apify aktörleri ve dataset'leri; Exa arama
+    └── daytona/  runloop/  e2b/   deepagents için sandbox sağlayıcıları
 ```
 
 ## Hangisi ne zaman?
@@ -434,17 +441,44 @@ Bunlar da yalnızca sahte sunucuyla test edildi.
   SHA-256 hash). Router geçmişli kullanım (`with_history`), Rubric'te grader middleware/durum
   seçenekleri.
 
+## Python eşitliği turu 2
+
+- **Checkpoint:** Python'un v4 checkpoint düzeni, `CheckpointMetadata` (`source`, `step`, `parents`,
+  `run_id`), görev bazında bekleyen yazmalar (`put_writes`), `get_state_history` ve metadata
+  filtreleri; tamamlanmış görevler devamda yeniden çalışmaz. Bellek, SQLite, Postgres, MongoDB ve
+  Redis kayıtları Python'un tablo/anahtar düzenini kullanır; eski kayıtlar okunur. Önbellek ve
+  kayıtlar msgpack (`JsonPlusSerializer`) kullanır; `CachePolicy::with_key_func`.
+- **Agent grafı:** her middleware kancası ayrı düğümdür (`PIIMiddleware[email].before_model`),
+  adım limiti 10.007 ve hata metni Python'unkiyle aynıdır. Dönüştürücüler yalnızca
+  `stream_events_v3`'te çalışır (Python'daki `version="v3"`).
+- **Mesajlar:** içerik blokları Python v1 standardındadır (`url`, `base64`, `file_id`); araç
+  mesajları resim ve dosya taşır. OpenAI `file` / `input_audio`, Anthropic `document`, Google
+  `fileData` / `inlineData` Python entegrasyonları gibi gönderilir. Araçlarda `tags`, `metadata`,
+  `extras`, `response_format`.
+- **MCP:** artifact ve içerik blokları, interceptor'lar, log/ilerleme/elicitation/sampling/roots
+  callback'leri, her çağrıda yeni oturum, SSE ve websocket (`websocket` özelliği), `to_fastmcp`.
+- **Faz 5:** few-shot prompt'lar ve örnek seçiciler, `RunnablePassthrough`/`RunnableBranch`/
+  `RunnableWithFallbacks`/`RunnableRetry` vb., Python'daki çıktı ayrıştırıcıları ve
+  `OutputFixingParser`/`RetryOutputParser`, düz metin LLM (`OpenAi`, `OllamaLlm`), tiktoken ile
+  bölme ve tüm dil ayırıcıları, Markdown/HTML/JSON bölücüleri, `SemanticChunker`,
+  `SelfQueryRetriever` (vektör depoları için çeviriciler), `MultiVectorRetriever`,
+  `TimeWeightedVectorStoreRetriever`, `MergerRetriever`, sıkıştırıcılar, `LLMListwiseRerank`.
+- **Entegrasyonlar:** Neo4j, Cloudflare, Apify, Exa, Figma, GitBook, Google Scholar/Trends/Lens/
+  Jobs/Finance/Places/Search, SearchApi; Daytona, Runloop ve E2B sandbox'ları.
+
+Gerçek sunucuya karşı test edilenler (Docker): Postgres (pgvector), MongoDB, Redis, Neo4j ve
+Shell'in Docker modu. Model sağlayıcıları ve bulut servisleri sahte sunucuyla test edilir.
+
 ## Henüz yok
 
-- **langgraph:** Düğüm önbelleği yalnızca bellekte tutulur. Store'da `PoolConfig.min_size` yok;
-  `embed` sağlayıcı adı olarak değil `Embeddings` nesnesi olarak verilir.
+- **langgraph:** Python v3 akışının `run.values` / `run.messages` / alt graf görünümleri; düğüm
+  içinde yazılan `branch:to:X` kayıtları (kenarlar adım sonunda çözülür); DeltaChannel.
 - **langchain:** LangSmith'e gönderim (izleme `tracing` ve `CallbackHandler` ile yapılır).
-  `Pii` akan token'ları gizlemez (Python'daki stream transformer karşılığı yok); MCP araçlarının
-  `structuredContent`'i artifact olarak değil metin içinde döner.
-- **langchain-community:** JS paketinde olup burada olmayanlar var (Apify, Figma, GitBook, Google
-  Places/Scholar/Trends, SearchApi vb.); tarayıcı gerektiren yükleyiciler eklenmeyecek.
-- **deepagents:** hazır sandbox sağlayıcıları (Modal, Daytona, E2B vb.); `SandboxBackend` ve
-  `BaseSandbox` ile eklenebilir. Arka plan alt agent'ları aynı
-  süreçte çalışır ve kayıtları bellektedir; Agent Server üzerinden uzak çalıştırma yoktur. PDF'ten
-  yalnızca metin okunur (`pdf` özelliği), düzen kaybolur.
-- Sunucu, Studio ve LangSmith gibi platform ürünleri kapsam dışıdır.
+  `can_jump_to` bildirimi yoktur. Metin bloklarında alıntı/not alanları ve reasoning blokları yok.
+  Kütüphane URL indirmez: Python'un indirip gömdüğü Google URL'leri `fileData` olarak gider.
+- **Metin bölme:** NLTK, spaCy ve Konlpy bölücüleri (saf Rust karşılığı yok).
+- **langchain-community:** Cloudflare Browser Run, Apify'ın yeni yardımcıları; tarayıcı gerektiren
+  yükleyiciler eklenmeyecek.
+- **deepagents:** Modal ve NVIDIA OpenShell (gRPC), AgentCore, Vercel ve Databricks sandbox'ları.
+  Arka plan alt agent'ları aynı süreçte çalışır; Agent Server üzerinden uzak çalıştırma yoktur.
+- **Bedrock** şimdilik yok. Sunucu, Studio ve LangSmith gibi platform ürünleri kapsam dışıdır.

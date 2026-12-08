@@ -17,12 +17,29 @@ use crate::{Error, Result};
 
 /// Runs a model on messages and returns the full reply.
 #[derive(Clone)]
-pub struct ModelRunnable(Arc<dyn ChatModel>);
+pub struct ModelRunnable {
+    model: Arc<dyn ChatModel>,
+    bound: ChatRequest,
+}
+
+/// The request for `messages` with the bound settings.
+fn bound_request(bound: &ChatRequest, messages: Vec<Message>) -> ChatRequest {
+    ChatRequest { messages, ..bound.clone() }
+}
 
 impl ModelRunnable {
     /// Wraps a model.
     pub fn new(model: Arc<dyn ChatModel>) -> Self {
-        Self(model)
+        Self { model, bound: ChatRequest::default() }
+    }
+
+    /// Sends every call with the settings of `request` (tools, tool choice,
+    /// stop sequences, temperature, and so on); its messages are ignored.
+    /// Python's `model.bind(**kwargs)` and `bind_tools`.
+    #[must_use]
+    pub fn bind(mut self, request: ChatRequest) -> Self {
+        self.bound = ChatRequest { messages: Vec::new(), ..request };
+        self
     }
 }
 
@@ -31,7 +48,7 @@ impl Runnable for ModelRunnable {
     type Output = AiMessage;
 
     async fn invoke(&self, input: Vec<Message>) -> Result<AiMessage> {
-        self.0.generate(&ChatRequest::new(input)).await
+        self.model.generate(&bound_request(&self.bound, input)).await
     }
 }
 
@@ -39,18 +56,29 @@ impl StreamRunnable for ModelRunnable {
     type Chunk = AiMessageChunk;
 
     async fn stream(&self, input: Vec<Message>) -> Result<BoxStream<'static, Result<Self::Chunk>>> {
-        self.0.stream(&ChatRequest::new(input)).await
+        self.model.stream(&bound_request(&self.bound, input)).await
     }
 }
 
 /// Runs a model on messages and returns only its text.
 #[derive(Clone)]
-pub struct ModelText(Arc<dyn ChatModel>);
+pub struct ModelText {
+    model: Arc<dyn ChatModel>,
+    bound: ChatRequest,
+}
 
 impl ModelText {
     /// Wraps a model.
     pub fn new(model: Arc<dyn ChatModel>) -> Self {
-        Self(model)
+        Self { model, bound: ChatRequest::default() }
+    }
+
+    /// Sends every call with the settings of `request`; see
+    /// [`ModelRunnable::bind`].
+    #[must_use]
+    pub fn bind(mut self, request: ChatRequest) -> Self {
+        self.bound = ChatRequest { messages: Vec::new(), ..request };
+        self
     }
 }
 
@@ -59,7 +87,7 @@ impl Runnable for ModelText {
     type Output = String;
 
     async fn invoke(&self, input: Vec<Message>) -> Result<String> {
-        Ok(self.0.generate(&ChatRequest::new(input)).await?.text())
+        Ok(self.model.generate(&bound_request(&self.bound, input)).await?.text())
     }
 }
 
@@ -67,7 +95,7 @@ impl StreamRunnable for ModelText {
     type Chunk = String;
 
     async fn stream(&self, input: Vec<Message>) -> Result<BoxStream<'static, Result<String>>> {
-        let chunks = self.0.stream(&ChatRequest::new(input)).await?;
+        let chunks = self.model.stream(&bound_request(&self.bound, input)).await?;
         Ok(chunks.map_ok(|chunk| chunk.text()).try_filter(|text| ready(!text.is_empty())).boxed())
     }
 }

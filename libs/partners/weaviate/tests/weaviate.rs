@@ -338,3 +338,31 @@ fn rejects_bad_settings() {
     assert!(store.clone().with_tenant("").is_err());
     assert!(store.with_filter(WeaviateFilter::new().gt("x", f64::INFINITY)).is_err());
 }
+
+#[tokio::test]
+async fn structured_filters_travel_with_queries() {
+    use langchain_core::structured_query::{
+        Comparator, Comparison, FilterDirective, Operation, Operator, SelfQueryVectorStore,
+    };
+
+    let server = server(true, json!([])).await;
+    let filter: FilterDirective = Operation::new(
+        Operator::And,
+        vec![
+            Comparison::new(Comparator::Eq, "lang", "en").into(),
+            Comparison::new(Comparator::Gte, "year", 2020).into(),
+        ],
+    )
+    .into();
+    let filtered = Arc::new(store(&server)).with_structured_filter(&filter).unwrap();
+    filtered.similarity_search("hello", 1, None).await.unwrap();
+    let sent = queries(&server).await;
+    assert!(
+        sent[0].contains(concat!(
+            r#"where:{operator:And,operands:[{path:["lang"],operator:Equal,valueText:"en"},"#,
+            r#"{path:["year"],operator:GreaterThanEqual,valueInt:2020}]}"#
+        )),
+        "{}",
+        sent[0]
+    );
+}

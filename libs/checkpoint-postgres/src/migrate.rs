@@ -15,10 +15,17 @@ const TABLE: &str = "CREATE TABLE IF NOT EXISTS langgraph_migrations (
     PRIMARY KEY (component, version)
 )";
 
-/// Starts a transaction that holds the migration lock.
-pub(crate) async fn begin(client: &mut Object) -> Result<Transaction<'_>> {
+/// Starts a transaction that holds the migration lock until it ends, so
+/// that one `setup` at a time changes tables, whichever process runs it.
+pub(crate) async fn lock(client: &mut Object) -> Result<Transaction<'_>> {
     let transaction = client.transaction().await.map_err(database)?;
     transaction.execute("SELECT pg_advisory_xact_lock($1)", &[&LOCK]).await.map_err(database)?;
+    Ok(transaction)
+}
+
+/// [`lock`], then creates `langgraph_migrations` if needed.
+pub(crate) async fn begin(client: &mut Object) -> Result<Transaction<'_>> {
+    let transaction = lock(client).await?;
     transaction.batch_execute(TABLE).await.map_err(database)?;
     Ok(transaction)
 }

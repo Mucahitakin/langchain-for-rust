@@ -32,6 +32,9 @@ pub(crate) const COMPAT: Compatibility = Compatibility {
     stream_usage_option: false,
     native_structured_output: false,
     reasoning_field: Some("reasoning"),
+    // Images only, as before; its LangChain integration sends them as
+    // `image_url` parts.
+    media_types: langchain_openai::IMAGE_MEDIA_TYPES,
     ..Compatibility::openai()
 };
 

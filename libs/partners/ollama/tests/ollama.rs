@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use langchain_core::language_models::{ToolChoice, collect_stream};
-use langchain_core::messages::ImageSource;
+use langchain_core::messages::DataContent;
 use langchain_core::tools::ToolDefinition;
 use langchain_core::*;
 use langchain_ollama::{ChatOllama, HttpConfig, OllamaEmbeddings};
@@ -34,13 +34,16 @@ async fn sends_images_tools_and_results() {
             {"function": {"name": "t", "arguments": {"x": 1}}},
             {"function": {"name": "t", "arguments": {"x": 2}}}]}});
     let server = serve("/api/chat", ResponseTemplate::new(200).set_body_json(reply)).await;
-    let source = ImageSource::Base64 { media_type: "image/png".into(), data: "AAAA".into() };
     let mut request = ChatRequest::new(vec![
-        Message::human_blocks(vec![ContentBlock::text("h"), ContentBlock::Image { source }]),
+        Message::human_blocks(vec![
+            ContentBlock::text("h"),
+            ContentBlock::image_base64("image/png", "AAAA"),
+        ]),
         Message::Tool(ToolMessage {
             tool_call_id: "c".into(),
             name: "t".into(),
             content: "r".into(),
+            content_blocks: Vec::new(),
             is_error: false,
             artifact: None,
         }),
@@ -110,4 +113,62 @@ async fn checks_the_number_of_embeddings() {
     let embeddings = OllamaEmbeddings::with_config("e", HttpConfig::new(server.uri())).unwrap();
     assert_eq!(embeddings.embed_query("a").await.unwrap(), [1.0, 2.0]);
     assert!(embeddings.embed_documents(&["a".into(), "b".into()]).await.is_err());
+}
+
+#[tokio::test]
+async fn a_multimodal_result_sends_its_text_and_images() {
+    let reply = json!({"model": "m", "done": true, "done_reason": "stop",
+        "message": {"role": "assistant", "content": "ok"}});
+    let server = serve("/api/chat", ResponseTemplate::new(200).set_body_json(reply)).await;
+    let image = ContentBlock::image_base64("image/png", "AAAA");
+    let result = ToolMessage::new("c1", "t", "").with_blocks(vec![
+        ContentBlock::text("a"),
+        image,
+        ContentBlock::text("b"),
+    ]);
+    let request = ChatRequest::new(vec![Message::human("h"), result.into()]);
+    model(&server).generate(&request).await.unwrap();
+    let body: Value = server.received_requests().await.unwrap()[0].body_json().unwrap();
+    assert_eq!(
+        body["messages"][1],
+        json!({"role": "tool", "content": "a\nb", "images": ["AAAA"], "tool_name": "t"})
+    );
+}
+
+#[tokio::test]
+async fn user_text_is_joined_by_line_breaks_and_only_base64_images_are_sent() {
+    let reply = json!({"model": "m", "done": true, "done_reason": "stop",
+        "message": {"role": "assistant", "content": "ok"}});
+    let server = serve("/api/chat", ResponseTemplate::new(200).set_body_json(reply)).await;
+    let blocks = vec![
+        ContentBlock::text("a"),
+        ContentBlock::image_base64("image/png", "AAAA"),
+        ContentBlock::text("b"),
+    ];
+    let request = ChatRequest::new(vec![Message::human_blocks(blocks)]);
+    model(&server).generate(&request).await.unwrap();
+    let body: Value = server.received_requests().await.unwrap()[0].body_json().unwrap();
+    assert_eq!(body["messages"][0], json!({"role": "user", "content": "a\nb", "images": ["AAAA"]}));
+
+    let cases = [
+        (ContentBlock::image_url("https://x.test/a.png"), "in-line base64"),
+        (ContentBlock::Image(DataContent::from_file_id("f")), "in-line base64"),
+        (ContentBlock::Audio(DataContent::from_base64("audio/wav", "UklG")), "audio not supported"),
+        (
+            ContentBlock::File(DataContent::from_base64("application/pdf", "JVBE")),
+            "file not supported",
+        ),
+    ];
+    for (block, message) in cases {
+        let user = ChatRequest::new(vec![Message::human_blocks(vec![block.clone()])]);
+        let tool = ChatRequest::new(vec![
+            Message::human("h"),
+            ToolMessage::new("c1", "t", "").with_blocks(vec![block]).into(),
+        ]);
+        for request in [user, tool] {
+            let error = model(&server).generate(&request).await.unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

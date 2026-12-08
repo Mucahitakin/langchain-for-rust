@@ -17,13 +17,18 @@
 //!   [`ProviderPreferences`] and [`ChatOpenRouter::with_fallback_models`].
 //! - Errors may arrive inside the stream, or as `finish_reason: error`; both
 //!   end the stream with an error.
+//! - Media goes as `ChatOpenRouter` sends it
+//!   (`langchain_openai::MediaFormat::OpenRouter`):
+//!   images as `image_url`, base64 audio as `input_audio`, video as
+//!   `video_url`, and a file as `file` whose `file_data` is its URL or a
+//!   `data:` URL. File ids are an error.
 
 mod chat_models;
 
 pub use chat_models::{ChatOpenRouter, ProviderPreferences};
 pub use langchain_openai::{HttpConfig, reasoning_text};
 
-use langchain_openai::Compatibility;
+use langchain_openai::{Compatibility, MediaFormat};
 
 const API_KEY_VARIABLE: &str = "OPENROUTER_API_KEY";
 const BASE_URL: &str = "https://openrouter.ai/api/v1";
@@ -33,5 +38,27 @@ const COMPAT: Compatibility = Compatibility {
     native_structured_output: false,
     reasoning_field: Some("reasoning"),
     message_names: false,
+    // Its LangChain integration sends no tool extras.
+    tool_extras: &[],
+    // `ChatOpenRouter` sends video as `video_url` and files as `file` with a
+    // URL or `data:` URL.
+    media: MediaFormat::OpenRouter,
+    media_types: MEDIA_TYPES,
+    // Its LangChain integration does not copy prompt cache breakpoints.
+    prompt_cache_breakpoints: false,
     ..Compatibility::openai()
 };
+
+/// Images, PDF files, WAV and MP3 audio, and MP4 video; whether a model
+/// takes them depends on the model.
+const MEDIA_TYPES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/*",
+    "application/pdf",
+    "audio/wav",
+    "audio/mp3",
+    "video/mp4",
+];

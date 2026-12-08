@@ -206,7 +206,7 @@ impl AutoMode {
                 .with_output_schema(OutputSchema::of::<Verdict>("auto_mode_verdict")?);
         // Called directly so that the verdict is not streamed as an answer.
         let reply = self.classifier.generate(&chat).await?;
-        let verdict: Verdict = JsonOutputParser::new().parse(&reply.text())?;
+        let verdict: Verdict = JsonOutputParser::new().parse_lenient(&reply.text())?;
         if !(0.0..=1.0).contains(&verdict.probability) {
             return Err(Error::InvalidInput(
                 "the auto mode decision model gave a probability outside 0..=1".into(),
@@ -247,6 +247,14 @@ fn blocked(reason: &str) -> ToolOutput {
 
 #[async_trait]
 impl Middleware for AutoMode {
+    fn name(&self) -> String {
+        "AutoModeMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_tool_call(&self, request: ToolRequest, next: NextTool<'_>) -> Result<ToolOutput> {
         if !self.tools.contains(&request.call.name) {
             return next.run(request).await;

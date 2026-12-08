@@ -106,8 +106,8 @@ pub struct DebugCheckpoint {
     pub checkpoint_id: String,
     /// The checkpoint before it.
     pub parent_id: Option<String>,
-    /// Steps finished in the thread.
-    pub step: u64,
+    /// Python's step, as in checkpoint metadata (`-1` for the first input).
+    pub step: i64,
     /// What made it.
     pub source: Source,
     /// The whole state.
@@ -121,7 +121,7 @@ pub struct DebugCheckpoint {
 pub struct DebugTask {
     /// Identifier of the task, as [`Context::task_id`](super::Context::task_id).
     pub task_id: String,
-    /// Steps finished in the thread before this task's step.
+    /// The step the task runs in, Python's `langgraph_step`.
     pub step: u64,
     /// The argument given with [`Goto::Send`](super::Goto::Send).
     pub arg: Option<Value>,
@@ -132,7 +132,7 @@ pub struct DebugTask {
 pub struct DebugTaskResult {
     /// Identifier of the task.
     pub task_id: String,
-    /// Steps finished in the thread before this task's step.
+    /// The step the task ran in, Python's `langgraph_step`.
     pub step: u64,
     /// The command it returned: `{"update": ..., "goto": ...}`. For a failure
     /// with an error handler, the command that goes to the handler.

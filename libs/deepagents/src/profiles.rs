@@ -147,6 +147,10 @@ pub(crate) struct SystemSuffix(pub(crate) String);
 
 #[async_trait]
 impl Middleware for SystemSuffix {
+    fn hooks(&self) -> langchain::agents::middleware::Hooks {
+        langchain::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_model_call(
         &self,
         mut request: ModelRequest,
@@ -162,6 +166,10 @@ pub(crate) struct ExcludedTools(pub(crate) BTreeSet<String>);
 
 #[async_trait]
 impl Middleware for ExcludedTools {
+    fn hooks(&self) -> langchain::agents::middleware::Hooks {
+        langchain::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_model_call(
         &self,
         mut request: ModelRequest,

@@ -13,7 +13,7 @@ use langchain_core::{AiMessage, ChatModel, ChatRequest, Document, Error, Result,
 use langgraph_checkpoint::{CheckpointSaver, Interrupt, Store, Task, ThreadKey};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::{EventKind, Route, Sink, Status, StreamMode, Trace, Writer, json, to_json};
 use crate::graph::{Graph, State};
@@ -39,6 +39,12 @@ pub(crate) struct Scope {
     pub writer: Option<Arc<Writer>>,
     /// The run of this graph, if anyone receives run events.
     pub trace: Option<Trace>,
+    /// The checkpoints of the graphs around this one, by namespace: Python's
+    /// `checkpoint_map`, saved as the `parents` of checkpoint metadata.
+    pub parents: Arc<BTreeMap<String, String>>,
+    /// Metadata of the run, copied into checkpoint metadata like Python's
+    /// `config["metadata"]`.
+    pub metadata: Arc<Map<String, Value>>,
 }
 
 /// What a subgraph asks of the node that runs it.
@@ -112,6 +118,8 @@ pub struct Context {
     pub(crate) scope: Arc<Scope>,
     pub(crate) task: Arc<Task>,
     pub(crate) step: u64,
+    /// The checkpoint the task's step started from.
+    pub(crate) checkpoint_id: Arc<str>,
     pub(crate) attempt: u32,
     pub(crate) remaining_steps: usize,
     pub(crate) cell: Arc<Mutex<TaskCell>>,
@@ -131,7 +139,8 @@ impl Context {
         &self.task.id
     }
 
-    /// Steps finished in this thread.
+    /// The step this task runs in, Python's `langgraph_step`: `0` applies
+    /// new input, the first nodes run in step `1`.
     pub fn step(&self) -> u64 {
         self.step
     }
@@ -203,8 +212,22 @@ impl Context {
     /// `on_tool_start` for run events. Until it ends, it is the call that
     /// [`tool_progress`](Self::tool_progress) reports on.
     pub fn tool_started(&self, call: &ToolCall) {
+        self.tool_started_with(call, &[], None);
+    }
+
+    /// Like [`tool_started`](Self::tool_started), for a tool with these
+    /// [`tags`](Tool::tags) and [`metadata`](Tool::metadata), which the
+    /// events of the call carry, as in LangChain's `on_tool_start`.
+    pub fn tool_started_with(
+        &self,
+        call: &ToolCall,
+        tags: &[String],
+        metadata: Option<&Map<String, Value>>,
+    ) {
         let trace = self.trace.as_ref().map(|trace| {
-            let trace = trace.child(&call.name, [("tool_call_id", call.id.clone().into())]);
+            let trace = trace
+                .child(&call.name, [("tool_call_id", call.id.clone().into())])
+                .tagged(tags, metadata);
             trace.emit(EventType::OnToolStart, EventData::input(call.args.clone()));
             trace
         });
@@ -244,11 +267,8 @@ impl Context {
     /// [`StreamMode::Tools`].
     pub fn tool_failed(&self, call: &ToolCall, error: &Error) {
         let message = ToolMessage {
-            tool_call_id: call.id.clone(),
-            name: call.name.clone(),
-            content: visible_text(error),
             is_error: true,
-            artifact: None,
+            ..ToolMessage::new(call.id.clone(), call.name.clone(), visible_text(error))
         };
         if let Some(trace) = self.end_tool_run(&call.id) {
             let data =
@@ -271,24 +291,25 @@ impl Context {
     /// [`tool_started`](Self::tool_started) and
     /// [`tool_ended`](Self::tool_ended) or [`tool_failed`](Self::tool_failed).
     /// Returns the output, shortened to the limit, or the error of the tool,
-    /// a panic, or a timeout.
+    /// a panic, or a timeout. The events carry the tool's
+    /// [`tags`](Tool::tags) and [`metadata`](Tool::metadata).
     pub async fn call_tool(
         &self,
         tool: &dyn Tool,
         call: &ToolCall,
         limits: &ToolLimits,
     ) -> Result<String> {
-        self.tool_started(call);
+        self.tool_started_with(call, tool.tags(), tool.metadata());
         let result =
             limits.guard(tool.call(call.args.clone())).await.map(|text| limits.truncate(text));
         match &result {
-            Ok(text) => self.tool_ended(&ToolMessage {
-                tool_call_id: call.id.clone(),
-                name: call.name.clone(),
-                content: text.clone(),
-                is_error: false,
-                artifact: None,
-            }),
+            Ok(text) => {
+                self.tool_ended(&ToolMessage::new(
+                    call.id.clone(),
+                    call.name.clone(),
+                    text.clone(),
+                ));
+            }
             Err(error) => self.tool_failed(call, error),
         }
         result
@@ -304,20 +325,13 @@ impl Context {
         limits: &ToolLimits,
         runtime: ToolRuntime,
     ) -> Result<ToolCommand> {
-        self.tool_started(call);
-        let result =
-            limits.guard(tool.call_with_runtime(call.args.clone(), runtime)).await.map(|mut c| {
-                c.content = limits.truncate(c.content);
-                c
-            });
+        self.tool_started_with(call, tool.tags(), tool.metadata());
+        let result = limits
+            .guard(tool.call_with_runtime(call.args.clone(), runtime))
+            .await
+            .map(|command| limits.truncate_command(command));
         match &result {
-            Ok(command) => self.tool_ended(&ToolMessage {
-                tool_call_id: call.id.clone(),
-                name: call.name.clone(),
-                content: command.content.clone(),
-                is_error: command.is_error,
-                artifact: command.artifact.clone(),
-            }),
+            Ok(command) => self.tool_ended(&command.to_message(call.id.clone(), call.name.clone())),
             Err(error) => self.tool_failed(call, error),
         }
         result
@@ -483,9 +497,12 @@ impl Context {
         if let Some(trace) = &trace {
             trace.emit(EventType::OnChainStart, EventData::input(json(&input)));
         }
+        let mut parents = (*scope.parents).clone();
+        parents.insert(scope.namespace.clone(), self.checkpoint_id.to_string());
         let child = Scope {
             key,
             namespace,
+            parents: Arc::new(parents),
             nested: true,
             handoff: Arc::clone(&handoff),
             store: graph.0.options.store.clone().or_else(|| scope.store.clone()),

@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine;
-use langchain::messages::ImageSource;
 use langchain::{ContentBlock, Message};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -44,11 +43,7 @@ pub(crate) fn reference(blob: &str, media_type: &str) -> ContentBlock {
 
 /// A block with the content itself.
 pub(crate) fn inline(media_type: &str, data: String) -> ContentBlock {
-    if media_type.starts_with("image/") {
-        ContentBlock::Image { source: ImageSource::Base64 { media_type: media_type.into(), data } }
-    } else {
-        ContentBlock::Media { media_type: media_type.into(), data }
-    }
+    ContentBlock::from_base64(media_type, data)
 }
 
 /// Base64 of blobs that were used recently.
@@ -85,13 +80,10 @@ impl Cache {
             };
             let mut blocks = Vec::with_capacity(content.len());
             for block in content {
-                let (media_type, data) = match block {
-                    ContentBlock::Image { source: ImageSource::Base64 { media_type, data } }
-                    | ContentBlock::Media { media_type, data } => (media_type, data),
-                    other => {
-                        blocks.push(other.clone());
-                        continue;
-                    }
+                let inline = block.data().and_then(|d| d.mime_type.as_ref().zip(d.base64.as_ref()));
+                let Some((media_type, data)) = inline else {
+                    blocks.push(block.clone());
+                    continue;
                 };
                 let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok();
                 let stored = match bytes {

@@ -92,7 +92,7 @@ impl ParentDocumentRetriever {
     /// parents get random ids.
     pub async fn add_documents(&self, documents: Vec<Document>) -> Result<Vec<String>> {
         let parents = match &self.parent_splitter {
-            Some(splitter) => splitter.split_documents(&documents),
+            Some(splitter) => splitter.split_documents(&documents)?,
             None => documents,
         };
         let mut stored = Vec::with_capacity(parents.len());
@@ -100,7 +100,7 @@ impl ParentDocumentRetriever {
         for mut parent in parents {
             let id = parent.id.take().unwrap_or_else(random_id);
             parent.id = Some(id.clone());
-            for mut child in self.child_splitter.split_documents(std::slice::from_ref(&parent)) {
+            for mut child in self.child_splitter.split_documents(std::slice::from_ref(&parent))? {
                 child.id = None;
                 child.metadata.insert(self.id_key.clone(), Value::String(id.clone()));
                 children.push(child);

@@ -374,17 +374,20 @@ impl ToolNode {
         };
         let runtime = ctx.tool_runtime(&call.id, state);
         match ctx.call_tool_with_runtime(&**tool, &call, &self.limits, runtime).await {
-            Ok(ToolCommand { content, is_error, artifact, update, goto }) => Ok(ToolAnswer {
-                message: ToolMessage {
-                    tool_call_id: call.id,
-                    name: call.name,
-                    content,
-                    is_error,
-                    artifact,
-                },
-                update,
-                goto,
-            }),
+            Ok(ToolCommand { content, content_blocks, is_error, artifact, update, goto }) => {
+                Ok(ToolAnswer {
+                    message: ToolMessage {
+                        tool_call_id: call.id,
+                        name: call.name,
+                        content,
+                        content_blocks,
+                        is_error,
+                        artifact,
+                    },
+                    update,
+                    goto,
+                })
+            }
             Err(error @ (Error::Interrupted | Error::Handoff)) => Err(error),
             Err(error) => {
                 let text = match &self.errors {
@@ -425,7 +428,7 @@ fn to_json(message: &Message) -> Result<Value> {
 }
 
 fn failure(id: String, name: String, content: String) -> ToolMessage {
-    ToolMessage { tool_call_id: id, name, content, is_error: true, artifact: None }
+    ToolMessage { is_error: true, ..ToolMessage::new(id, name, content) }
 }
 
 /// Whether the last message is a model reply with tool calls.

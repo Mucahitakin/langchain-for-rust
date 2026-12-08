@@ -174,6 +174,7 @@ pub struct SupabaseVectorStore {
     table: String,
     query_name: String,
     filter: Value,
+    postgrest_filter: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -225,6 +226,7 @@ impl SupabaseVectorStore {
             table: DEFAULT_TABLE.into(),
             query_name: DEFAULT_QUERY_NAME.into(),
             filter: json!({}),
+            postgrest_filter: None,
         })
     }
 
@@ -254,6 +256,26 @@ impl SupabaseVectorStore {
     pub fn with_filter_json(mut self, filter: Value) -> Self {
         self.filter = filter;
         self
+    }
+
+    /// Adds this PostgREST logical filter, such as
+    /// `metadata->>lang.eq.en,metadata->year.gt.2020`, to every search as the
+    /// `and=(...)` query parameter of the match function call, as Python's
+    /// `postgrest_filter` argument does. PostgREST applies it to the rows the
+    /// function returns, so a selective filter can return fewer than `k`.
+    #[must_use]
+    pub fn with_postgrest_filter(mut self, filter: impl Into<String>) -> Self {
+        self.postgrest_filter = Some(filter.into());
+        self
+    }
+
+    /// The path of the match function call, with the PostgREST filter.
+    fn rpc_path(&self) -> String {
+        let path = format!("/rest/v1/rpc/{}", self.query_name);
+        match &self.postgrest_filter {
+            Some(filter) => format!("{path}?and={}", percent_encode(&format!("({filter})"))),
+            None => path,
+        }
     }
 
     /// Stores documents with vectors computed elsewhere, returning their ids.
@@ -332,8 +354,7 @@ impl SupabaseVectorStore {
             "match_count": n,
             "filter": self.filter,
         });
-        let rows: Vec<Row> =
-            self.http.post_json(&format!("/rest/v1/rpc/{}", self.query_name), &body).await?;
+        let rows: Vec<Row> = self.http.post_json(&self.rpc_path(), &body).await?;
         let mut hits = Vec::with_capacity(k);
         for row in rows {
             let id = match row.id {

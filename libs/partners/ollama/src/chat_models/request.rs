@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 
 use langchain_core::language_models::{ChatRequest, ToolChoice};
-use langchain_core::messages::ImageSource;
 use langchain_core::tools::ToolDefinition;
 use langchain_core::{ContentBlock, Error, Message, Result};
 use serde::Serialize;
@@ -94,31 +93,64 @@ fn wire_message(message: &Message) -> Result<WireMessage<'_>> {
     };
     Ok(match message {
         Message::System { content, .. } => plain("system", content.into()),
+        // List content: its text blocks joined by line breaks and its images
+        // as images, as in LangChain's `ChatOllama`.
         Message::Human { content, .. } => WireMessage {
             images: content.iter().filter_map(image).collect::<Result<_>>()?,
-            ..plain("user", message.text().into())
+            ..plain("user", joined_text(content))
         },
         Message::Ai(reply) => WireMessage {
             tool_calls: reply.content.iter().filter_map(tool_call).collect(),
             ..plain("assistant", reply.text().into())
         },
         Message::Tool(result) => {
-            // This API has no error flag, so the failure goes into the text.
-            let text = if result.is_error {
-                format!("Error: {}", result.content).into()
+            // List content: its text blocks joined by line breaks and its
+            // images as images, as in LangChain's `ChatOllama`.
+            let (text, images) = if result.is_multimodal() {
+                let images = result.content_blocks.iter().filter_map(image);
+                (joined_text(&result.content_blocks), images.collect::<Result<_>>()?)
             } else {
-                Cow::from(&result.content)
+                (Cow::from(&result.content), Vec::new())
             };
-            WireMessage { tool_name: Some(&result.name), ..plain("tool", text) }
+            // This API has no error flag, so the failure goes into the text.
+            let text = if result.is_error { format!("Error: {text}").into() } else { text };
+            WireMessage { tool_name: Some(&result.name), images, ..plain("tool", text) }
         }
     })
 }
 
+/// The text blocks joined by line breaks.
+fn joined_text(blocks: &[ContentBlock]) -> Cow<'_, str> {
+    let mut texts = blocks.iter().filter_map(|block| match block {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    });
+    match (texts.next(), texts.next()) {
+        (None, _) => Cow::Borrowed(""),
+        (Some(only), None) => Cow::Borrowed(only),
+        (Some(first), Some(second)) => {
+            let mut out = format!("{first}\n{second}");
+            for text in texts {
+                out.push('\n');
+                out.push_str(text);
+            }
+            Cow::Owned(out)
+        }
+    }
+}
+
+/// The base64 data of an image block, LangChain's
+/// `_get_image_from_data_content_block`: other data blocks, and images that
+/// are not inline base64, are an error.
 fn image(block: &ContentBlock) -> Option<Result<&str>> {
+    let invalid = |message: String| Some(Err(Error::InvalidInput(format!("ollama: {message}"))));
     match block {
-        ContentBlock::Image { source: ImageSource::Base64 { data, .. } } => Some(Ok(data)),
-        ContentBlock::Image { .. } => {
-            Some(Err(Error::InvalidInput("Ollama accepts only base64 images".into())))
+        ContentBlock::Image(data) => match &data.base64 {
+            Some(base64) if !base64.is_empty() => Some(Ok(base64)),
+            _ => invalid("Image data only supported through in-line base64 format.".into()),
+        },
+        other if other.data().is_some() => {
+            invalid(format!("Blocks of type {} not supported.", other.type_name()))
         }
         _ => None,
     }

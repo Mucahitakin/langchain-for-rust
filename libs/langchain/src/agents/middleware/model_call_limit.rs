@@ -21,6 +21,14 @@ pub struct ModelCallLimit {
 
 #[async_trait]
 impl Middleware for ModelCallLimit {
+    fn name(&self) -> String {
+        "ModelCallLimitMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE.with_before_model().with_after_model()
+    }
+
     async fn before_model(&self, state: &AgentState, _: &Context) -> Result<Hook> {
         let over = |limit: Option<u64>, used: u64| limit.is_some_and(|max| used >= max);
         if !over(self.per_run, state.run.model_calls)

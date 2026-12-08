@@ -181,3 +181,27 @@ fn validates_names() {
     assert!(store.clone().with_database("x y").is_err());
     assert!(store.with_partition("p\"").is_err());
 }
+
+#[tokio::test]
+async fn structured_filters_travel_as_expressions_on_the_metadata_field() {
+    use langchain_core::structured_query::{
+        Comparator, Comparison, FilterDirective, Operation, Operator, SelfQueryVectorStore,
+    };
+
+    let server = server(true, hits(false)).await;
+    let filter: FilterDirective = Operation::new(
+        Operator::And,
+        vec![
+            Comparison::new(Comparator::Eq, "lang", "en").into(),
+            Comparison::new(Comparator::In, "year", json!([2020, 2021])).into(),
+        ],
+    )
+    .into();
+    let filtered = Arc::new(store(&server)).with_structured_filter(&filter).unwrap();
+    filtered.similarity_search("alpha", 2, None).await.unwrap();
+    let sent = bodies(&server, "/v2/vectordb/entities/search").await;
+    assert_eq!(
+        sent[0]["filter"],
+        r#"(( metadata["lang"] == "en" ) and ( metadata["year"] in [2020, 2021] ))"#
+    );
+}

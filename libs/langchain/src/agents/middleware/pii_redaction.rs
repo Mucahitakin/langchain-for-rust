@@ -175,9 +175,12 @@ impl PiiRedaction {
             Message::Human { content, .. } => self.redact_blocks(content, markers)?,
             Message::Ai(reply) => self.redact_blocks(&mut reply.content, markers)?,
             Message::Tool(result) => {
-                if let Cow::Owned(clean) = self.redact(&result.content, markers)? {
-                    result.content = clean;
-                }
+                result.edit_text(|text| {
+                    Ok::<_, langchain_core::Error>(match self.redact(text, markers)? {
+                        Cow::Borrowed(_) => None,
+                        Cow::Owned(clean) => Some(clean),
+                    })
+                })?;
             }
         }
         Ok(())
@@ -233,6 +236,10 @@ impl Markers {
 
 #[async_trait]
 impl Middleware for PiiRedaction {
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_model_call(
         &self,
         mut request: ModelRequest,

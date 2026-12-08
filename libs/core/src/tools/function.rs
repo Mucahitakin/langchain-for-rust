@@ -7,9 +7,9 @@ use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use super::{Tool, ToolCommand, ToolDefinition, ToolRuntime};
+use super::{Tool, ToolCommand, ToolDefinition, ToolResponseFormat, ToolRuntime};
 use crate::{Error, Result};
 
 type Handler =
@@ -24,6 +24,10 @@ pub struct FnTool {
     handler: Handler,
     requires_approval: bool,
     return_direct: bool,
+    tags: Vec<String>,
+    metadata: Option<Map<String, Value>>,
+    extras: Option<Map<String, Value>>,
+    response_format: ToolResponseFormat,
 }
 
 impl FnTool {
@@ -57,13 +61,15 @@ impl FnTool {
         Fut: Future<Output = Result<(String, T)>> + Send + 'static,
         T: Serialize,
     {
-        Self::with_runtime(name, description, move |args: A, _: ToolRuntime| {
+        let mut tool = Self::with_runtime(name, description, move |args: A, _: ToolRuntime| {
             let call = function(args);
             async move {
                 let (content, artifact) = call.await?;
                 ToolCommand::new(content).with_artifact(artifact)
             }
-        })
+        })?;
+        tool.response_format = ToolResponseFormat::ContentAndArtifact;
+        Ok(tool)
     }
 
     /// Creates a tool that also gets the [`ToolRuntime`] of the run that
@@ -98,7 +104,16 @@ impl FnTool {
                     Box::pin(async move { Err(error) })
                 }
             });
-        Ok(Self { definition, handler, requires_approval: false, return_direct: false })
+        Ok(Self {
+            definition,
+            handler,
+            requires_approval: false,
+            return_direct: false,
+            tags: Vec::new(),
+            metadata: None,
+            extras: None,
+            response_format: ToolResponseFormat::Content,
+        })
     }
 
     /// Requires approval before every call. Use it for anything with side effects.
@@ -115,6 +130,27 @@ impl FnTool {
         self.return_direct = true;
         self
     }
+
+    /// Adds tags to the events of each call; see [`Tool::tags`].
+    #[must_use]
+    pub fn with_tags<S: Into<String>>(mut self, tags: impl IntoIterator<Item = S>) -> Self {
+        self.tags.extend(tags.into_iter().map(Into::into));
+        self
+    }
+
+    /// Adds metadata to the events of each call; see [`Tool::metadata`].
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: Map<String, Value>) -> Self {
+        self.metadata.get_or_insert_default().extend(metadata);
+        self
+    }
+
+    /// Sets provider-specific settings of the tool; see [`Tool::extras`].
+    #[must_use]
+    pub fn with_extras(mut self, extras: Map<String, Value>) -> Self {
+        self.extras.get_or_insert_default().extend(extras);
+        self
+    }
 }
 
 #[async_trait]
@@ -129,6 +165,22 @@ impl Tool for FnTool {
 
     fn return_direct(&self) -> bool {
         self.return_direct
+    }
+
+    fn tags(&self) -> &[String] {
+        &self.tags
+    }
+
+    fn metadata(&self) -> Option<&Map<String, Value>> {
+        self.metadata.as_ref()
+    }
+
+    fn response_format(&self) -> ToolResponseFormat {
+        self.response_format
+    }
+
+    fn extras(&self) -> Option<&Map<String, Value>> {
+        self.extras.as_ref()
     }
 
     async fn call(&self, args: Value) -> Result<String> {

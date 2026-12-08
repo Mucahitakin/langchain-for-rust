@@ -30,6 +30,13 @@ const COMPAT: Compatibility = Compatibility {
     // Mistral has `json_schema`, but whether it is enforced depends on the model.
     native_structured_output: false,
     message_names: false,
+    // Its LangChain integration sends no tool extras.
+    tool_extras: &[],
+    // Images only, as before; its LangChain integration sends them as
+    // `image_url` parts.
+    media_types: langchain_openai::IMAGE_MEDIA_TYPES,
+    // Its LangChain integration does not copy prompt cache breakpoints.
+    prompt_cache_breakpoints: false,
     ..Compatibility::openai()
 };
 

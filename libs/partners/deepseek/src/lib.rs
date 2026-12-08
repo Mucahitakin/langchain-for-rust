@@ -15,6 +15,8 @@
 //!   JSON mode (`json_object`) with the schema in a system message, and
 //!   [`ChatModel::supports_native_structured_output`] is `false`.
 //! - The API takes text only, so [`ChatModel::supports_media`] is `false`.
+//! - A multimodal tool result is sent as one string, the JSON of its content
+//!   parts, as `ChatDeepSeek` sends it.
 //! - `finish_reason: insufficient_system_resource` is a retryable error.
 //!
 //! [`ChatModel::supports_native_structured_output`]: langchain_core::ChatModel::supports_native_structured_output
@@ -37,5 +39,7 @@ const COMPAT: Compatibility = Compatibility {
     json_schema: false,
     reasoning_field: Some("reasoning_content"),
     echo_reasoning: true,
+    // `ChatDeepSeek` sends the parts of a multimodal tool result as a JSON string.
+    tool_content_as_json: true,
     ..Compatibility::openai()
 };

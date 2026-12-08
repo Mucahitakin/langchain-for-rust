@@ -375,3 +375,28 @@ async fn hides_the_key_in_control_plane_errors() {
     assert!(matches!(error, Error::Provider { status: Some(404), .. }));
     assert!(!format!("{error:?}").contains(KEY));
 }
+
+#[tokio::test]
+async fn structured_filters_travel_with_queries() {
+    use langchain_core::structured_query::{
+        Comparator, Comparison, FilterDirective, Operation, Operator, SelfQueryVectorStore,
+    };
+
+    let server = server_with(json!({"matches": []})).await;
+    let filter: FilterDirective = Operation::new(
+        Operator::And,
+        vec![
+            Comparison::new(Comparator::Gt, "year", 2000).into(),
+            Comparison::new(Comparator::In, "genre", "drama").into(),
+        ],
+    )
+    .into();
+    let filtered = Arc::new(store(&server)).with_structured_filter(&filter).unwrap();
+    filtered.similarity_search("q", 2, None).await.unwrap();
+    assert_eq!(
+        bodies(&server, "/query").await[0]["filter"],
+        json!({"$and": [{"year": {"$gt": 2000}}, {"genre": {"$in": ["drama"]}}]})
+    );
+    let like: FilterDirective = Comparison::new(Comparator::Like, "genre", "d").into();
+    assert!(Arc::new(store(&server)).with_structured_filter(&like).is_err());
+}

@@ -1,18 +1,30 @@
 //! Text parser.
 
-use crate::Result;
-use crate::messages::AiMessage;
-use crate::runnables::Runnable;
+use futures::stream::BoxStream;
 
-/// Returns the text of a reply.
+use super::{BaseOutputParser, BaseTransformOutputParser};
+use crate::Result;
+
+/// Returns the text of a reply. Python's `StrOutputParser`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StrOutputParser;
 
-impl Runnable for StrOutputParser {
-    type Input = AiMessage;
+impl BaseOutputParser for StrOutputParser {
     type Output = String;
 
-    async fn invoke(&self, input: AiMessage) -> Result<String> {
-        Ok(input.text())
+    fn parse(&self, text: &str) -> Result<String> {
+        Ok(text.to_owned())
+    }
+}
+
+impl BaseTransformOutputParser for StrOutputParser {
+    type Chunk = String;
+
+    /// Passes text chunks through.
+    fn transform(
+        &self,
+        input: BoxStream<'static, Result<String>>,
+    ) -> BoxStream<'static, Result<String>> {
+        input
     }
 }

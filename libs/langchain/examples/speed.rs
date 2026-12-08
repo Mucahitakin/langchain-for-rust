@@ -28,9 +28,9 @@ fn main() -> Result<()> {
     let paragraph = "Rust bellek güvenliğini çöp toplayıcı olmadan sağlar. ".repeat(12) + "\n\n";
     let text = paragraph.repeat(10 * 1024 * 1024 / paragraph.len());
     let splitter = RecursiveCharacterTextSplitter::new(SplitterConfig::new(1000, 200)?);
-    let chunks = splitter.split_text(&text).len();
+    let chunks = splitter.split_text(&text)?.len();
     let time = median(|| {
-        black_box(splitter.split_text(black_box(&text)));
+        let _ = black_box(splitter.split_text(black_box(&text)));
     });
     println!("split {} MiB into {chunks} chunks: {time:.2?}", text.len() / 1024 / 1024);
 

@@ -135,6 +135,11 @@ impl ChatModel for ChatOpenAi {
         self.compat.native_structured_output
     }
 
+    /// As [`Compatibility::media_types`] says.
+    fn supports_media(&self, media_type: &str) -> bool {
+        self.compat.media_types.contains(&media_type)
+    }
+
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
         let body = WireRequest::new(&self.model, request, false, &self.compat, &self.extra)?;
         let response: WireResponse = self.http.post_json(&self.path, &body).await?;

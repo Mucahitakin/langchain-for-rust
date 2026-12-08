@@ -309,6 +309,17 @@ struct AsyncTool {
 
 #[async_trait]
 impl Middleware for AsyncSubAgents {
+    fn name(&self) -> String {
+        "AsyncSubAgentMiddleware".into()
+    }
+
+    fn hooks(&self) -> langchain::agents::middleware::Hooks {
+        langchain::agents::middleware::Hooks::NONE
+            .with_before_agent()
+            .with_before_model()
+            .with_after_model()
+    }
+
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         let descriptions = [
             (Kind::Start, ToolDefinition::of::<Start>("start_async_task", self.0.start.clone())?),

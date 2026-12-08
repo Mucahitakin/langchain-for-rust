@@ -87,7 +87,9 @@ where
     /// Creates a task with retries, a timeout, or a cache.
     ///
     /// With [`NodeOptions::cache`], results are kept in memory for the life of
-    /// this task value (and its clones), keyed by the input.
+    /// this task value (and its clones), keyed by the input. Unlike Python,
+    /// the entrypoint's [`CompileOptions::cache`](crate::CompileOptions) is not
+    /// used for tasks.
     pub fn with_options<F, Fut>(
         name: impl Into<String>,
         options: NodeOptions,

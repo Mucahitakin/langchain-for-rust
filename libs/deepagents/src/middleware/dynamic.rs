@@ -105,6 +105,10 @@ impl DynamicSubAgents {
 
 #[async_trait]
 impl Middleware for DynamicSubAgents {
+    fn hooks(&self) -> langchain::agents::middleware::Hooks {
+        langchain::agents::middleware::Hooks::NONE
+    }
+
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         Ok(vec![self.0.clone()])
     }

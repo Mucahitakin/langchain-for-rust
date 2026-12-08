@@ -12,6 +12,14 @@
 //! [`GoogleCredentials::application_default`]), the project from
 //! `GOOGLE_CLOUD_PROJECT` (or the service account key's `project_id`), and
 //! the location from `GOOGLE_CLOUD_LOCATION` (default `us-central1`).
+//!
+//! Data blocks of user messages go as LangChain's `ChatVertexAI` sends them:
+//! URLs as `fileData` (MIME type guessed from the extension when missing; an
+//! image `data:` URL as `inlineData`), base64 data as `inlineData`. A file id
+//! fails the request with [`Error::InvalidInput`], as in LangChain, and tool
+//! results are sent as text. LangChain downloads image `http(s)` URLs and
+//! inlines their bytes; this library never fetches anything and sends them as
+//! `fileData`.
 
 mod auth;
 mod chat;

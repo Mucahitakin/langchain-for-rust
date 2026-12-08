@@ -204,3 +204,23 @@ async fn errors_hide_the_password() {
     assert!(matches!(error, Error::Provider { status: Some(401), .. }), "{text}");
     assert!(!text.contains(PASSWORD) && !text.contains("YWRtaW46YWRtaW4tcHctNzc3"), "{text}");
 }
+
+#[tokio::test]
+async fn structured_filters_travel_as_the_knn_filter() {
+    use langchain_core::structured_query::{
+        Comparator, Comparison, FilterDirective, Operation, Operator, SelfQueryVectorStore,
+    };
+
+    let hits = json!([{"_id": "a", "_score": 0.9, "_source": {"text": "hello", "metadata": {}}}]);
+    let server = server(true, hits).await;
+    let filter: FilterDirective =
+        Operation::new(Operator::Not, vec![Comparison::new(Comparator::Like, "lang", "en").into()])
+            .into();
+    let filtered = Arc::new(store(&server)).with_structured_filter(&filter).unwrap();
+    filtered.similarity_search("hello", 1, None).await.unwrap();
+    let sent = requests(&server, "POST", "/docs/_search").await[0].body_json::<Value>().unwrap();
+    assert_eq!(
+        sent["query"]["knn"]["embedding"]["filter"],
+        json!({"bool": {"must_not": [{"fuzzy": {"metadata.lang": {"value": "en"}}}]}})
+    );
+}

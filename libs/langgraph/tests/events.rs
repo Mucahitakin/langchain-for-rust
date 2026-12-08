@@ -65,6 +65,8 @@ async fn a_two_node_graph_reports_nested_runs_in_order() {
         names(&events),
         [
             "on_chain_start LangGraph",
+            // The state after the input, like Python's values stream.
+            "on_chain_stream LangGraph",
             "on_chain_start a",
             "on_chain_end a",
             "on_chain_stream LangGraph",
@@ -77,11 +79,12 @@ async fn a_two_node_graph_reports_nested_runs_in_order() {
     let root = &events[0];
     assert!(root.parent_ids.is_empty());
     assert_eq!(root.data.input, Some(json!("in")));
-    assert_eq!(events[7].run_id, root.run_id);
-    assert_eq!(events[7].data.output, Some(json!(["in", "a", "b"])));
-    assert_eq!(events[3].data.chunk, Some(json!(["in", "a"])));
+    assert_eq!(events[8].run_id, root.run_id);
+    assert_eq!(events[8].data.output, Some(json!(["in", "a", "b"])));
+    assert_eq!(events[1].data.chunk, Some(json!(["in"])));
+    assert_eq!(events[4].data.chunk, Some(json!(["in", "a"])));
 
-    let (start_a, end_a) = (&events[1], &events[2]);
+    let (start_a, end_a) = (&events[2], &events[3]);
     assert_eq!(start_a.run_id, end_a.run_id);
     assert_ne!(start_a.run_id, root.run_id);
     assert_eq!(start_a.parent_ids, std::slice::from_ref(&root.run_id));
@@ -89,7 +92,7 @@ async fn a_two_node_graph_reports_nested_runs_in_order() {
     assert_eq!(end_a.data.output, Some(json!("a")));
     assert_eq!(start_a.metadata["langgraph_node"], "a");
     assert_eq!(start_a.metadata["langgraph_step"], 1);
-    assert_eq!(events[4].metadata["langgraph_step"], 2);
+    assert_eq!(events[5].metadata["langgraph_step"], 2);
     assert!(events.iter().all(|event| event.tags == ["t"] && event.metadata["user"] == "u1"));
 }
 
@@ -116,8 +119,10 @@ async fn a_subgraph_is_a_run_inside_the_node_that_calls_it() {
         names(&events),
         [
             "on_chain_start main",
+            "on_chain_stream main",
             "on_chain_start outer",
             "on_chain_start inner",
+            "on_chain_stream inner",
             "on_chain_start x",
             "on_chain_end x",
             "on_chain_stream inner",
@@ -127,14 +132,14 @@ async fn a_subgraph_is_a_run_inside_the_node_that_calls_it() {
             "on_chain_end main",
         ]
     );
-    let (root, outer, inner) = (&events[0], &events[1], &events[2]);
+    let (root, outer, inner) = (&events[0], &events[2], &events[3]);
     assert_eq!(inner.parent_ids, [root.run_id.clone(), outer.run_id.clone()]);
     assert_eq!(
-        events[3].parent_ids,
+        events[5].parent_ids,
         [root.run_id.clone(), outer.run_id.clone(), inner.run_id.clone()]
     );
-    assert_eq!(events[6].data.output, Some(json!(["go", "x"])));
-    assert_eq!(events[3].metadata["langgraph_node"], "x");
+    assert_eq!(events[8].data.output, Some(json!(["go", "x"])));
+    assert_eq!(events[5].metadata["langgraph_node"], "x");
 }
 
 fn model_graph(model: Arc<FakeChatModel>) -> Graph<MessagesState> {
@@ -425,9 +430,9 @@ async fn filters_pick_events_by_name_type_and_tag() {
     let only_a = run(EventFilter::new().include_names(["a"])).await;
     assert_eq!(names(&only_a), ["on_chain_start a", "on_chain_end a"]);
     let no_nodes = run(EventFilter::new().exclude_names(["a", "b"])).await;
-    assert_eq!(no_nodes.len(), 4);
+    assert_eq!(no_nodes.len(), 5);
     assert!(run(EventFilter::new().include_types(["tool"])).await.is_empty());
-    assert_eq!(run(EventFilter::new().include_tags(["t"])).await.len(), 8);
+    assert_eq!(run(EventFilter::new().include_tags(["t"])).await.len(), 9);
     assert!(run(EventFilter::new().exclude_tags(["t"])).await.is_empty());
 }
 
@@ -502,7 +507,7 @@ async fn failing_handlers_do_not_break_the_run_unless_strict() {
         .with_callback(recorder.clone());
     let output = two_nodes().invoke("in".into(), &config).await.unwrap();
     assert_eq!(output.state.0, ["in", "a", "b"]);
-    assert_eq!(recorder.events().len(), 8);
+    assert_eq!(recorder.events().len(), 9);
 
     let strict =
         RunConfig::default().with_callback(Arc::new(Failing { panics: false, strict: true }));
@@ -539,8 +544,10 @@ async fn dropping_the_stream_stops_the_run() {
     let mut events = graph.stream_events(Input::New("in".into()), config);
     let first = events.next().await.unwrap().unwrap();
     assert_eq!(first.event, EventType::OnChainStart);
-    let second = events.next().await.unwrap().unwrap();
-    assert_eq!(second.name, "wait");
+    let input = events.next().await.unwrap().unwrap();
+    assert_eq!(input.event, EventType::OnChainStream);
+    let third = events.next().await.unwrap().unwrap();
+    assert_eq!(third.name, "wait");
     assert!(!dropped.load(Ordering::SeqCst));
     drop(events);
     assert!(dropped.load(Ordering::SeqCst));
@@ -565,12 +572,13 @@ async fn failed_runs_end_with_an_error_event_and_the_error() {
         names(&events),
         [
             "on_chain_start LangGraph",
+            "on_chain_stream LangGraph",
             "on_chain_start a",
             "on_chain_error a",
             "on_chain_error LangGraph"
         ]
     );
-    assert_eq!(events[2].data.error.as_deref(), Some("tool error: boom"));
+    assert_eq!(events[3].data.error.as_deref(), Some("tool error: boom"));
 }
 
 #[tokio::test]
@@ -588,8 +596,8 @@ async fn interrupted_nodes_end_with_an_error_event() {
         .unwrap();
     let config = RunConfig::thread("t").unwrap();
     let events = collect(&graph, "in".into(), config.clone()).await;
-    assert_eq!(events[2].event, EventType::OnChainError);
-    assert_eq!(events[3].event, EventType::OnChainEnd);
+    assert_eq!(events[3].event, EventType::OnChainError);
+    assert_eq!(events[4].event, EventType::OnChainEnd);
     assert_eq!(events[0].metadata["thread_id"], "t");
     let resumed: Vec<StreamEvent> = graph
         .stream_events(Input::Resume(Answers::One(json!("because"))), config)

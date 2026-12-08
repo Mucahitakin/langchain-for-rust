@@ -88,6 +88,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyhow"
+version = "1.0.105"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
+
+[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -219,6 +225,21 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
+name = "bit-set"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
+dependencies = [
+ "bit-vec",
+]
+
+[[package]]
+name = "bit-vec"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bitflags"
@@ -438,6 +459,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
 dependencies = [
  "memchr",
+ "regex-automata",
  "serde_core",
 ]
 
@@ -779,7 +801,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1188,6 +1210,28 @@ name = "fallible-streaming-iterator"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+
+[[package]]
+name = "fancy-regex"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e24cb5a94bcae1e5408b0effca5cd7172ea3c5755049c5f3af4cd283a165298"
+dependencies = [
+ "bit-set",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "fancy-regex"
+version = "0.19.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d301f5bf187b3c295fce6468d3875037a0bccc5f6b151c63cac2f85babf21912"
+dependencies = [
+ "bit-set",
+ "regex-automata",
+ "regex-syntax",
+]
 
 [[package]]
 name = "fast-float2"
@@ -2091,6 +2135,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "langchain-apify"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "fastrand",
+ "futures",
+ "langchain-core",
+ "langchain-http",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
+name = "langchain-cloudflare"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "fastrand",
+ "futures",
+ "langchain-core",
+ "langchain-http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
 name = "langchain-cohere"
 version = "0.1.0"
 dependencies = [
@@ -2145,8 +2222,10 @@ name = "langchain-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "fastrand",
  "futures",
+ "regex",
  "schemars",
  "serde",
  "serde_json",
@@ -2154,6 +2233,22 @@ dependencies = [
  "thiserror",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "langchain-daytona"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "deepagents",
+ "fastrand",
+ "langchain-core",
+ "langchain-http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wiremock",
 ]
 
 [[package]]
@@ -2186,6 +2281,35 @@ dependencies = [
  "thiserror",
  "tokio",
  "zip",
+]
+
+[[package]]
+name = "langchain-e2b"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "deepagents",
+ "langchain-core",
+ "langchain-http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wiremock",
+]
+
+[[package]]
+name = "langchain-exa"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "langchain-core",
+ "langchain-http",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wiremock",
 ]
 
 [[package]]
@@ -2259,13 +2383,22 @@ name = "langchain-mcp-adapters"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "langchain-core",
  "process-wrap",
  "reqwest",
  "rmcp",
+ "rustls",
+ "rustls-platform-verifier",
  "serde_json",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tracing",
  "url",
  "wiremock",
 ]
@@ -2297,11 +2430,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "langchain-neo4j"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "fancy-regex 0.14.0",
+ "langchain-core",
+ "langchain-http",
+ "md-5",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "wiremock",
+]
+
+[[package]]
 name = "langchain-ollama"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "futures",
  "langchain-core",
  "langchain-http",
  "serde",
@@ -2385,10 +2537,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "langchain-runloop"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "deepagents",
+ "futures",
+ "langchain-core",
+ "langchain-http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
 name = "langchain-text-splitters"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "fancy-regex 0.19.2",
+ "html5ever",
  "langchain-core",
+ "serde",
+ "serde_json",
+ "tiktoken-rs",
+ "tokio",
+ "tracing",
+ "unicode-general-category",
 ]
 
 [[package]]
@@ -2439,7 +2616,24 @@ name = "langgraph-checkpoint"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "fastrand",
  "langchain-core",
+ "rmpv",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "langgraph-checkpoint-mongodb"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "langchain-core",
+ "langgraph-checkpoint",
+ "mongodb",
  "serde",
  "serde_json",
  "tokio",
@@ -2451,6 +2645,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
+ "futures",
  "langchain-core",
  "langgraph-checkpoint",
  "rustls",
@@ -2461,6 +2656,21 @@ dependencies = [
  "tokio-postgres-rustls",
  "url",
  "webpki-roots",
+]
+
+[[package]]
+name = "langgraph-checkpoint-redis"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "langchain-core",
+ "langgraph-checkpoint",
+ "redis",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -3383,6 +3593,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "ryu",
+ "sha1_smol",
  "socket2",
  "tokio",
  "tokio-rustls",
@@ -3526,16 +3737,22 @@ version = "3.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd5a841e76c67fd1268613d8117baaf6b021019b07bc152b2dca77865865fc2d"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
  "bytes",
  "futures",
  "http",
+ "http-body",
+ "http-body-util",
  "indexmap",
  "jiff",
  "libc",
+ "pastey",
  "percent-encoding",
  "pin-project-lite",
+ "rand 0.10.4",
  "reqwest",
+ "schemars",
  "serde",
  "serde_json",
  "sha2",
@@ -3544,9 +3761,30 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "tower-service",
  "tracing",
  "unicode-general-category",
  "unicode-normalization",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "rmp"
+version = "0.8.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ba8be72d372b2c9b35542551678538b562e7cf86c3315773cae48dfbfe7790c"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "rmpv"
+version = "1.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a4e1d4b9b938a26d2996af33229f0ca0956c652c1375067f0b45291c1df8417"
+dependencies = [
+ "rmp",
 ]
 
 [[package]]
@@ -3953,9 +4191,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash",
  "indexmap",
@@ -4007,6 +4245,12 @@ dependencies = [
  "cpufeatures",
  "digest",
 ]
+
+[[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
 
 [[package]]
 name = "sha2"
@@ -4347,6 +4591,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiktoken-rs"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2aeff724640cfe13037336ddf35befdffd2909cbdb65cf041cc8a4cf8c584cfa"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bstr",
+ "fancy-regex 0.19.2",
+ "regex",
+ "rustc-hash",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4513,6 +4771,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4639,6 +4909,22 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.10.4",
+ "sha1",
+ "thiserror",
+]
 
 [[package]]
 name = "twox-hash"

@@ -42,6 +42,11 @@ const COMPAT: Compatibility = Compatibility {
     stream_usage_option: false,
     response_fields: &["citations", "search_results", "images", "related_questions", "videos"],
     message_names: false,
+    // Its LangChain integration sends no tool extras.
+    tool_extras: &[],
+    // Images only, as before; its LangChain integration sends them as
+    // `image_url` parts.
+    media_types: langchain_openai::IMAGE_MEDIA_TYPES,
     ..Compatibility::openai()
 };
 

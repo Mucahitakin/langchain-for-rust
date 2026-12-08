@@ -55,6 +55,7 @@ async fn sends_a_tool_conversation() {
             tool_call_id: "c".into(),
             name: "t".into(),
             content: "no".into(),
+            content_blocks: Vec::new(),
             is_error: true,
             artifact: None,
         }),

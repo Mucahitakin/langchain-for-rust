@@ -143,6 +143,7 @@ pub async fn check_tool_call(model: &dyn ChatModel, server: &MockServer) -> Valu
             tool_call_id: call.id,
             name: call.name,
             content: "sunny".into(),
+            content_blocks: Vec::new(),
             is_error: false,
             artifact: None,
         }),

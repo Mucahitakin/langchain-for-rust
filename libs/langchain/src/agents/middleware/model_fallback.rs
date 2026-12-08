@@ -22,6 +22,14 @@ impl ModelFallback {
 
 #[async_trait]
 impl Middleware for ModelFallback {
+    fn name(&self) -> String {
+        "ModelFallbackMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_model_call(
         &self,
         request: ModelRequest,

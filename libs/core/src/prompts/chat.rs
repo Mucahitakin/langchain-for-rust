@@ -1,7 +1,7 @@
 //! Chat templates.
 
 use super::string::is_identifier;
-use super::{PromptArgs, PromptTemplate};
+use super::{FewShotChatMessagePromptTemplate, PromptArgs, PromptTemplate};
 use crate::messages::Message;
 use crate::runnables::Runnable;
 use crate::{Error, Result};
@@ -13,6 +13,7 @@ enum Part {
     Ai(PromptTemplate),
     Placeholder { name: String, optional: bool },
     Fixed(Message),
+    FewShot(Box<FewShotChatMessagePromptTemplate>),
 }
 
 /// Builds a conversation from templates, fixed messages, and placeholders.
@@ -58,23 +59,49 @@ impl ChatPromptTemplate {
         self.with(Part::Fixed(message))
     }
 
-    /// Fills every part.
+    /// Inserts example conversations. Python puts a
+    /// `FewShotChatMessagePromptTemplate` in `from_messages`.
+    #[must_use]
+    pub fn few_shot(self, examples: FewShotChatMessagePromptTemplate) -> Self {
+        self.with(Part::FewShot(Box::new(examples)))
+    }
+
+    /// Fills every part. Few-shot parts whose selector needs I/O work only
+    /// with [`aformat_messages`](Self::aformat_messages).
     pub fn format_messages(&self, args: &PromptArgs) -> Result<Vec<Message>> {
         let mut out = Vec::with_capacity(self.parts.len());
         for part in &self.parts {
+            format_part(part, args, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Fills every part, selecting few-shot examples asynchronously. Python's
+    /// `aformat_messages`.
+    pub async fn aformat_messages(&self, args: &PromptArgs) -> Result<Vec<Message>> {
+        let mut out = Vec::with_capacity(self.parts.len());
+        for part in &self.parts {
             match part {
-                Part::System(t) => out.push(Message::system(t.format(args)?)),
-                Part::Human(t) => out.push(Message::human(t.format(args)?)),
-                Part::Ai(t) => out.push(Message::ai(t.format(args)?)),
-                Part::Fixed(message) => out.push(message.clone()),
-                Part::Placeholder { name, optional } => match args.messages.get(name) {
-                    Some(messages) => out.extend_from_slice(messages),
-                    None if *optional => {}
-                    None => return Err(Error::Template(format!("missing messages `{name}`"))),
-                },
+                Part::FewShot(examples) => out.extend(examples.aformat_messages(args).await?),
+                part => format_part(part, args, &mut out)?,
             }
         }
         Ok(out)
+    }
+
+    /// Distinct text variables of the message templates, sorted.
+    pub fn input_variables(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .parts
+            .iter()
+            .flat_map(|part| match part {
+                Part::System(t) | Part::Human(t) | Part::Ai(t) => t.input_variables(),
+                _ => Vec::new(),
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        names
     }
 
     fn slot(self, name: &str, optional: bool) -> Result<Self> {
@@ -90,12 +117,28 @@ impl ChatPromptTemplate {
     }
 }
 
+fn format_part(part: &Part, args: &PromptArgs, out: &mut Vec<Message>) -> Result<()> {
+    match part {
+        Part::System(t) => out.push(Message::system(t.format(args)?)),
+        Part::Human(t) => out.push(Message::human(t.format(args)?)),
+        Part::Ai(t) => out.push(Message::ai(t.format(args)?)),
+        Part::Fixed(message) => out.push(message.clone()),
+        Part::Placeholder { name, optional } => match args.messages.get(name) {
+            Some(messages) => out.extend_from_slice(messages),
+            None if *optional => {}
+            None => return Err(Error::Template(format!("missing messages `{name}`"))),
+        },
+        Part::FewShot(examples) => out.extend(examples.format_messages(args)?),
+    }
+    Ok(())
+}
+
 impl Runnable for ChatPromptTemplate {
     type Input = PromptArgs;
     type Output = Vec<Message>;
 
     async fn invoke(&self, input: PromptArgs) -> Result<Vec<Message>> {
-        self.format_messages(&input)
+        self.aformat_messages(&input).await
     }
 }
 

@@ -31,14 +31,23 @@ all = [
     "duckduckgo",
     "dynamodb",
     "elasticsearch",
+    "figma",
     "file-history",
     "firecrawl",
     "firestore",
     "fireworks",
     "gcs",
+    "gitbook",
     "github",
     "gmail",
     "google-calendar",
+    "google-finance",
+    "google-jobs",
+    "google-lens",
+    "google-places",
+    "google-scholar",
+    "google-search",
+    "google-trends",
     "hnsw",
     "huggingface",
     "ibm",
@@ -61,6 +70,7 @@ all = [
     "postgres-history",
     "recursive-url",
     "replicate",
+    "searchapi",
     "searxng",
     "serpapi",
     "serper",
@@ -178,6 +188,20 @@ duckduckgo = ["tools-http", "dep:scraper"]
 gmail = ["tools-http", "dep:base64"]
 # Tools: Google Calendar REST API v3 (list and create events).
 google-calendar = ["tools-http"]
+# Tools: Google Finance, Jobs, Lens, Scholar and Trends through SerpApi,
+# like the `*QueryRun` tools of LangChain Python.
+google-finance = ["tools-http"]
+google-jobs = ["tools-http"]
+google-lens = ["tools-http"]
+google-scholar = ["tools-http"]
+google-trends = ["tools-http"]
+# Tool: Google Places text search and place details (`GooglePlacesTool`).
+google-places = ["tools-http"]
+# Tools: Google Custom Search JSON API (`GoogleSearchRun`,
+# `GoogleSearchResults`).
+google-search = ["tools-http"]
+# Tools: SearchApi.io (`SearchApiRun`, `SearchApiResults`).
+searchapi = ["tools-http"]
 # Tool: a SearxNG instance's JSON search API.
 searxng = ["tools-http"]
 # Tool: SerpApi (Google results).
@@ -227,6 +251,11 @@ youtube = ["document-loaders", "rest", "dep:quick-xml", "dep:url"]
 # Document loader: the pages of a Confluence space over the REST API
 # (`ConfluencePagesLoader`).
 confluence = ["document-loaders", "rest", "dep:base64"]
+# Document loader: the nodes of a Figma file (`FigmaFileLoader`).
+figma = ["document-loaders", "rest"]
+# Document loader: a GitBook page or every page of its sitemap
+# (`GitbookLoader`).
+gitbook = ["sitemap", "dep:scraper"]
 # Document loader: the issues of a Jira project over the REST API v3
 # (`JiraProjectLoader`).
 jira = ["document-loaders", "rest", "dep:base64"]

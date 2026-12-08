@@ -148,6 +148,7 @@ async fn calls_tools_and_sends_results_back() {
             tool_call_id: "call_0".into(),
             name: "weather".into(),
             content: "sunny".into(),
+            content_blocks: Vec::new(),
             is_error: false,
             artifact: None,
         }),

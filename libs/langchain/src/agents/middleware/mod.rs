@@ -17,6 +17,7 @@ mod model_router;
 mod openai_moderation;
 mod pii;
 mod pii_redaction;
+mod pii_stream;
 mod provider;
 mod provider_tool_search;
 mod redaction;
@@ -41,7 +42,7 @@ pub use anthropic_tools::{
     TEXT_EDITOR_FILES_KEY, TEXT_EDITOR_TOOL_NAME, TEXT_EDITOR_TOOL_TYPE,
 };
 pub use auto_mode::{AUTO_MODE_INSTRUCTIONS, AutoMode, AutoModeFailure};
-pub use base::{Hook, Jump, Middleware, ModelRequest, NextModel, NextTool, ToolRequest};
+pub use base::{Hook, Hooks, Jump, Middleware, ModelRequest, NextModel, NextTool, ToolRequest};
 pub use content_filter::ContentFilter;
 pub use context_editing::ContextEditing;
 pub use dynamic_system_prompt::DynamicSystemPrompt;

@@ -7,9 +7,11 @@
 
 mod metadata;
 mod store;
+mod translator;
 
 pub use langchain_http::HttpConfig;
 pub use store::PineconeVectorStore;
+pub use translator::PineconeTranslator;
 
 /// Data plane API version sent in `X-Pinecone-Api-Version`.
 pub const API_VERSION: &str = "2026-07";

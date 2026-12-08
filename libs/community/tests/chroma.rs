@@ -186,3 +186,27 @@ fn validates_names_and_urls() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn structured_filters_travel_as_where() {
+    use langchain_core::structured_query::{
+        Comparator, Comparison, FilterDirective, Operation, Operator, SelfQueryVectorStore,
+    };
+
+    let server = server(reply(false)).await;
+    let filter: FilterDirective = Operation::new(
+        Operator::Or,
+        vec![
+            Comparison::new(Comparator::Eq, "lang", "en").into(),
+            Comparison::new(Comparator::Gte, "year", 2020).into(),
+        ],
+    )
+    .into();
+    let filtered = Arc::new(store(&server)).with_structured_filter(&filter).unwrap();
+    filtered.similarity_search("alpha", 2, None).await.unwrap();
+    let sent = bodies(&server, &format!("{BASE}/{ID}/query")).await;
+    assert_eq!(
+        sent[0]["where"],
+        json!({"$or": [{"lang": {"$eq": "en"}}, {"year": {"$gte": 2020}}]})
+    );
+}

@@ -7,7 +7,7 @@ mod function;
 mod registry;
 mod runtime;
 
-pub use base::{Tool, ToolDefinition};
+pub use base::{Tool, ToolDefinition, ToolResponseFormat};
 pub use function::FnTool;
 pub use registry::{ToolLimits, ToolRegistry, visible_error};
 pub use runtime::{StreamWriter, ToolCommand, ToolRuntime};

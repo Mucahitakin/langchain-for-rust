@@ -26,10 +26,12 @@
 mod filter;
 mod graphql;
 mod store;
+mod translator;
 
 pub use filter::{WeaviateFilter, WeaviateValue};
 pub use langchain_http::HttpConfig;
 pub use store::{WeaviateDistance, WeaviateVectorStore};
+pub use translator::WeaviateTranslator;
 
 /// Environment variable read by [`WeaviateVectorStore::from_env`] for the
 /// URL.

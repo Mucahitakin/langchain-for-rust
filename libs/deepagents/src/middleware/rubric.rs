@@ -210,11 +210,10 @@ type Configure = dyn Fn(AgentBuilder) -> AgentBuilder + Send + Sync;
 ///
 /// Like in Deep Agents, a run that ended at a limit (the turn or token
 /// limit, a cut-off or declined reply, or middleware that ended it) is graded
-/// too. It cannot be sent back, because the agent does not go past its
-/// limits: on `needs_revision` the feedback is added and the status stays
-/// `needs_revision`, so the next input of the conversation goes on with the
-/// same grading run. In Deep Agents the agent would loop between the limit
-/// and the grader until `max_iterations` passes were used.
+/// and sent back too. The agent checks its limits again before the model
+/// call, so a run at a limit goes straight back to the grader with the
+/// feedback added, until `max_iterations` passes were used, all within the
+/// same run.
 pub struct RubricMiddleware {
     model: Arc<dyn ChatModel>,
     system_prompt: Option<String>,
@@ -470,6 +469,10 @@ impl RubricMiddleware {
 
 #[async_trait]
 impl Middleware for RubricMiddleware {
+    fn hooks(&self) -> langchain::agents::middleware::Hooks {
+        langchain::agents::middleware::Hooks::NONE.with_before_agent().with_after_agent()
+    }
+
     fn state_schema(&self) -> Result<Option<StateSchema>> {
         if self.max_iterations == 0 {
             return Err(Error::Config(
@@ -495,9 +498,6 @@ impl Middleware for RubricMiddleware {
     }
 
     async fn after_agent(&self, state: &AgentState, context: &Context) -> Result<Hook> {
-        // Runs that ended at a limit are graded too, but only a completed
-        // run can be sent back: the agent does not go past its limits.
-        let completed = state.finish == Some(Finish::Completed);
         let mut current: RubricState = state.extra()?;
         let Some(rubric) = given(&current).map(str::to_owned) else {
             return Ok(Hook::default());
@@ -568,9 +568,9 @@ impl Middleware for RubricMiddleware {
         }
         let mut hook = hook;
         hook.update.messages.push(Message::human(feedback));
-        if completed {
-            hook.jump = Some(Jump::Model);
-        }
+        // Also after a limit, as in Deep Agents: the limit ends the run again
+        // and the grader runs again, until `max_iterations`.
+        hook.jump = Some(Jump::Model);
         Ok(hook)
     }
 }
@@ -774,7 +774,10 @@ fn render_block(block: &ContentBlock) -> String {
     match block {
         ContentBlock::Text { text } => text.clone(),
         ContentBlock::Image { .. } => "[image]".into(),
-        ContentBlock::Media { media_type, .. } => format!("[media: {media_type}]"),
+        other if other.data().is_some() => {
+            let media_type = other.data().and_then(|d| d.mime_type.as_deref());
+            format!("[media: {}]", media_type.unwrap_or(other.type_name()))
+        }
         ContentBlock::ToolCall(call) => {
             let args = Value::to_string(&call.args);
             format!("<tool_call name=\"{}\">{args}</tool_call>", call.name)

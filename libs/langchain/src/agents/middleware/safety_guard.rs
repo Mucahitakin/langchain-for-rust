@@ -128,7 +128,7 @@ impl SafetyGuard {
             .with_output_schema(OutputSchema::of::<Verdict>("safety_verdict")?);
         // Called directly so that the verdict is not streamed as the answer.
         let reply = self.judge.generate(&chat).await?;
-        JsonOutputParser::new().parse(&reply.text())
+        JsonOutputParser::new().parse_lenient(&reply.text())
     }
 
     /// Reason to block the content, if it is blocked.
@@ -147,6 +147,10 @@ impl SafetyGuard {
 
 #[async_trait]
 impl Middleware for SafetyGuard {
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE.with_before_agent().with_after_model()
+    }
+
     async fn before_agent(&self, state: &AgentState, _: &Context) -> Result<Hook> {
         if !self.input {
             return Ok(Hook::default());

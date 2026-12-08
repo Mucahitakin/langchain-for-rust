@@ -250,6 +250,7 @@ impl ToolStrategy {
                                 tool_call_id: call.id.clone(),
                                 name: call.name.clone(),
                                 content,
+                                content_blocks: Vec::new(),
                                 is_error: false,
                                 artifact: None,
                             }),
@@ -283,6 +284,7 @@ impl ToolStrategy {
                 tool_call_id: call.id.clone(),
                 name: call.name.clone(),
                 content: content.clone(),
+                content_blocks: Vec::new(),
                 is_error: true,
                 artifact: None,
             })

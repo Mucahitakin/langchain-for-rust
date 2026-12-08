@@ -201,6 +201,7 @@ fn answer_calls(reply: &AiMessage, handoff: &str, target: &str) -> Vec<Message> 
                 tool_call_id: id.clone(),
                 name: name.clone(),
                 content,
+                content_blocks: Vec::new(),
                 is_error: !mine,
                 artifact: None,
             })
@@ -314,6 +315,7 @@ fn hand_back(worker: &str, finish: Option<Finish>, task_id: &str) -> [Message; 2
         tool_call_id: id,
         name: BACK.into(),
         content,
+        content_blocks: Vec::new(),
         is_error: false,
         artifact: None,
     };

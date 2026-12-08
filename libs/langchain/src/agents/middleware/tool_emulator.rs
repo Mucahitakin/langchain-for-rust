@@ -47,6 +47,14 @@ impl ToolEmulator {
 
 #[async_trait]
 impl Middleware for ToolEmulator {
+    fn name(&self) -> String {
+        "LLMToolEmulator".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_tool_call(&self, request: ToolRequest, next: NextTool<'_>) -> Result<ToolOutput> {
         let tool = next.parts.tools.get(&request.call.name);
         let Some(definition) = tool.filter(|_| self.emulates(&request.call.name)) else {

@@ -182,6 +182,14 @@ impl SubAgents {
 
 #[async_trait]
 impl Middleware for SubAgents {
+    fn name(&self) -> String {
+        "SubAgentMiddleware".into()
+    }
+
+    fn hooks(&self) -> langchain::agents::middleware::Hooks {
+        langchain::agents::middleware::Hooks::NONE
+    }
+
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         Ok(vec![self.0.clone()])
     }

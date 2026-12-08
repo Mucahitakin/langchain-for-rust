@@ -63,16 +63,22 @@ impl ChatModel for ChatGoogleGenerativeAi {
         true
     }
 
+    /// Images, audio, video, PDF and plain text; see
+    /// [`gemini::supports_media`](crate::gemini::supports_media).
+    fn supports_media(&self, media_type: &str) -> bool {
+        crate::gemini::supports_media(media_type)
+    }
+
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
         let path = format!("/models/{}:generateContent", self.model);
-        let body = WireRequest::new(request, PROVIDER);
+        let body = WireRequest::new(request, PROVIDER)?;
         let response: WireResponse = self.http.post_json(&path, &body).await?;
         response.into_message(PROVIDER)
     }
 
     async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
         let path = format!("/models/{}:streamGenerateContent?alt=sse", self.model);
-        let bytes = self.http.post_stream(&path, &WireRequest::new(request, PROVIDER)).await?;
+        let bytes = self.http.post_stream(&path, &WireRequest::new(request, PROVIDER)?).await?;
         let max = self.http.max_response_bytes();
         Ok(chunk_stream(decode_sse(bytes, max), Decoder::new(PROVIDER, max)))
     }

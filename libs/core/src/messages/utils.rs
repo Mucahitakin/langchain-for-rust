@@ -260,7 +260,7 @@ pub fn count_tokens_approximately(messages: &[Message]) -> usize {
             Message::System { content, .. } => content.len(),
             Message::Human { content, .. } => content.iter().map(block).sum(),
             Message::Ai(reply) => reply.content.iter().map(block).sum(),
-            Message::Tool(result) => result.content.len(),
+            Message::Tool(result) => result.blocks().iter().map(block).sum(),
         };
         total.saturating_add(MESSAGE_OVERHEAD_BYTES).saturating_add(size)
     });
@@ -274,20 +274,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::messages::{AiMessage, ImageSource, ToolCall, ToolMessage};
+    use crate::messages::{AiMessage, ToolCall, ToolMessage};
 
     fn call(id: &str) -> ContentBlock {
         ContentBlock::ToolCall(ToolCall { id: id.into(), name: "search".into(), args: json!({}) })
     }
 
     fn result(id: &str, name: &str) -> Message {
-        Message::Tool(ToolMessage {
-            tool_call_id: id.into(),
-            name: name.into(),
-            content: "ok".into(),
-            is_error: false,
-            artifact: None,
-        })
+        Message::Tool(ToolMessage::new(id, name, "ok"))
     }
 
     fn conversation() -> Vec<Message> {
@@ -362,9 +356,8 @@ mod tests {
         assert_eq!(count_text_tokens_approximately("abcde"), 2);
         // 16 overhead + 8 text bytes.
         assert_eq!(count_tokens_approximately(&[Message::human("12345678")]), 6);
-        let image = Message::human_blocks(vec![ContentBlock::Image {
-            source: ImageSource::Url { url: "https://example.com/a.png".into() },
-        }]);
+        let image =
+            Message::human_blocks(vec![ContentBlock::image_url("https://example.com/a.png")]);
         assert_eq!(count_tokens_approximately(&[image]), (16 + 6000) / 4);
         assert!(count_tokens_approximately(&conversation()) > 6 * 4);
     }

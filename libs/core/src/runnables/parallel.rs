@@ -34,7 +34,9 @@ where
     }
 }
 
-/// Runs named steps concurrently on copies of the same input.
+/// Runs named steps concurrently on copies of the same input and returns
+/// their outputs by name. Python's `RunnableParallel` (also `RunnableMap`);
+/// use `O = serde_json::Value` for steps with different output types.
 pub struct ParallelMap<I, O> {
     steps: BTreeMap<String, BoxRunnable<I, O>>,
 }
@@ -55,7 +57,21 @@ impl<I: Send, O: Send> ParallelMap<I, O> {
         self.steps.insert(name.into(), BoxRunnable::new(runnable));
         self
     }
+
+    /// The step names, sorted.
+    pub fn names(&self) -> Vec<String> {
+        self.steps.keys().cloned().collect()
+    }
+
+    pub(super) fn steps(&self) -> impl Iterator<Item = (&String, &BoxRunnable<I, O>)> {
+        self.steps.iter()
+    }
 }
+
+/// Python's name for [`ParallelMap`].
+pub type RunnableParallel<I, O> = ParallelMap<I, O>;
+/// Python's other name for [`ParallelMap`].
+pub type RunnableMap<I, O> = ParallelMap<I, O>;
 
 impl<I: Send, O: Send> Default for ParallelMap<I, O> {
     fn default() -> Self {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use langchain_core::tools::{Tool, ToolLimits};
 use langchain_core::utils::OutputSchema;
 use langchain_core::{ChatModel, Error, Result};
-use langgraph::{CheckpointSaver, CompileOptions, Store};
+use langgraph::{CheckpointSaver, CompileOptions, Store, StreamTransformerFactory};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -55,6 +55,7 @@ pub struct AgentBuilder {
     context_schema: Option<(TypeId, &'static str)>,
     name: Option<String>,
     options: CompileOptions,
+    transformers: Vec<StreamTransformerFactory>,
 }
 
 impl AgentBuilder {
@@ -73,6 +74,7 @@ impl AgentBuilder {
             context_schema: None,
             name: None,
             options: CompileOptions::default(),
+            transformers: Vec::new(),
         }
     }
 
@@ -239,10 +241,14 @@ impl AgentBuilder {
 
     /// Pauses the run before these steps, LangChain's `interrupt_before`;
     /// continue with [`Agent::resume`](super::Agent::resume) and
-    /// [`Input::Continue`](langgraph::Input::Continue). The steps are
-    /// `before_agent`, `before_model`, `model`, `after_model`, `tools`, and
-    /// `after_agent`. Requires a checkpointer, here or in the graph around
-    /// the agent, and is ignored when the agent runs inside another graph.
+    /// [`Input::Continue`](langgraph::Input::Continue). The steps are named
+    /// as in Python: `model`, `tools` (if the agent has tools), and
+    /// `"{name}.{hook}"` for each hook of each middleware (see
+    /// [`Middleware::name`] and [`Middleware::hooks`]), such as
+    /// `"SummarizationMiddleware.before_model"`; approval through interrupts
+    /// adds `"HumanInTheLoopMiddleware.after_model"`. Requires a
+    /// checkpointer, here or in the graph around the agent, and is ignored
+    /// when the agent runs inside another graph.
     pub fn interrupt_before<'a>(mut self, nodes: impl IntoIterator<Item = &'a str>) -> Self {
         self.options.interrupt_before.extend(nodes.into_iter().map(str::to_owned));
         self
@@ -252,6 +258,18 @@ impl AgentBuilder {
     /// [`interrupt_before`](Self::interrupt_before).
     pub fn interrupt_after<'a>(mut self, nodes: impl IntoIterator<Item = &'a str>) -> Self {
         self.options.interrupt_after.extend(nodes.into_iter().map(str::to_owned));
+        self
+    }
+
+    /// Changes the events of every v3 stream
+    /// ([`Agent::stream_events_v3`](super::Agent::stream_events_v3)),
+    /// Python's `transformers` of `create_agent`; see
+    /// [`StreamTransformer`](langgraph::StreamTransformer).
+    /// They run after those of the middleware
+    /// ([`Middleware::transformers`]), in the order given; a factory given
+    /// twice, here or by middleware, runs once.
+    pub fn transformer(mut self, factory: StreamTransformerFactory) -> Self {
+        self.transformers.push(factory);
         self
     }
 
@@ -296,12 +314,22 @@ impl AgentBuilder {
         if let Some(name) = self.approve_tools.keys().find(|name| !tools.contains_key(*name)) {
             return Err(Error::Config(format!("there is no tool `{name}` to approve")));
         }
+        let layout = nodes::Layout::new(&self.middleware, &self.approval, !tools.is_empty())?;
+        let names = layout.nodes();
         let steps = self.options.interrupt_before.iter().chain(&self.options.interrupt_after);
-        if let Some(step) = steps.into_iter().find(|step| !nodes::NODES.contains(&step.as_str())) {
+        if let Some(step) = steps.into_iter().find(|step| !names.contains(step)) {
             return Err(Error::Config(format!(
                 "an agent has no step `{step}` to interrupt; it has {}",
-                nodes::NODES.join(", ")
+                names.join(", ")
             )));
+        }
+        // Python's `_dedupe_transformers`: by identity, in order.
+        let mut options = self.options;
+        let declared = self.middleware.iter().flat_map(|middleware| middleware.transformers());
+        for factory in declared.chain(self.transformers) {
+            if !options.transformers.iter().any(|known| Arc::ptr_eq(known, &factory)) {
+                options.transformers.push(factory);
+            }
         }
         let names = tools.keys().map(String::as_str).collect();
         let structured = Structured::resolve(self.response_format, &*self.model, &names)?;
@@ -320,8 +348,9 @@ impl AgentBuilder {
             structured,
             context_schema: self.context_schema,
             name: self.name.clone(),
+            layout,
         };
-        let graph = nodes::build(parts, self.options)?;
+        let graph = nodes::build(parts, options)?;
         Ok(Agent {
             graph,
             max_parallel_tools: self.limits.max_parallel_tools,

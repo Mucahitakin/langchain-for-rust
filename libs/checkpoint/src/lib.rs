@@ -1,15 +1,26 @@
 //! Interfaces and in-memory implementations for graph persistence.
 //!
-//! A [`CheckpointSaver`] keeps the progress of one conversation ("thread"). A
-//! [`Store`] keeps data shared between conversations.
+//! A [`CheckpointSaver`] keeps the progress of one conversation ("thread"), with
+//! Python LangGraph's checkpoint model; values are stored with a
+//! [`Serializer`], MessagePack by default as in Python. A
+//! [`Store`] keeps data shared between conversations. A [`Cache`] keeps node
+//! results for reuse.
 
+pub mod cache;
 pub mod checkpoint;
+pub mod serializer;
 pub mod store;
 
-pub use checkpoint::{
-    Checkpoint, CheckpointSaver, InMemorySaver, Interrupt, SavedCheckpoint, Source, Task,
-    TaskProgress, ThreadKey,
+pub use cache::{
+    Cache, CacheEntries, FullKey, InMemoryCache, Namespace, default_cache_key, hash_key,
 };
+pub use checkpoint::{
+    CHECKPOINT_VERSION, ChannelVersions, Checkpoint, CheckpointConfig, CheckpointMetadata,
+    CheckpointSaver, CheckpointTuple, ERROR, INTERRUPT, InMemorySaver, Interrupt, ListOptions,
+    NO_WRITES, PendingWrite, PruneStrategy, RESUME, SCHEDULED, Source, TASKS, Task, TaskProgress,
+    ThreadKey, get_checkpoint_metadata, iso_now, next_version, uuid6, write_index,
+};
+pub use serializer::{JsonPlusSerializer, JsonSerializer, Serializer};
 pub use store::{
     AsyncBatchedStore, Clock, GetOp, InMemoryStore, IndexConfig, Indexing, Item, ListNamespacesOp,
     MatchCondition, NamespaceMatchType, Op, OpResult, PutOp, PutOptions, SearchItem, SearchOp,

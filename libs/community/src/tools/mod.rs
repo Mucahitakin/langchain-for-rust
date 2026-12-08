@@ -40,10 +40,34 @@ pub mod duckduckgo;
 pub mod gmail;
 #[cfg(feature = "google-calendar")]
 pub mod google_calendar;
+#[cfg(feature = "google-finance")]
+pub mod google_finance;
+#[cfg(feature = "google-jobs")]
+pub mod google_jobs;
+#[cfg(feature = "google-lens")]
+pub mod google_lens;
+#[cfg(feature = "google-places")]
+pub mod google_places;
+#[cfg(feature = "google-scholar")]
+pub mod google_scholar;
+#[cfg(feature = "google-search")]
+pub mod google_search;
+#[cfg(feature = "google-trends")]
+pub mod google_trends;
+#[cfg(feature = "searchapi")]
+pub mod searchapi;
 #[cfg(feature = "searxng")]
 pub mod searxng;
 #[cfg(feature = "serpapi")]
 pub mod serpapi;
+#[cfg(any(
+    feature = "google-finance",
+    feature = "google-jobs",
+    feature = "google-lens",
+    feature = "google-scholar",
+    feature = "google-trends"
+))]
+mod serpapi_engine;
 #[cfg(feature = "serper")]
 pub mod serper;
 #[cfg(feature = "stackexchange")]
@@ -79,6 +103,22 @@ pub use gmail::{
 };
 #[cfg(feature = "google-calendar")]
 pub use google_calendar::{GoogleCalendarClient, GoogleCalendarCreate, GoogleCalendarView};
+#[cfg(feature = "google-finance")]
+pub use google_finance::{GoogleFinanceAPIWrapper, GoogleFinanceQueryRun};
+#[cfg(feature = "google-jobs")]
+pub use google_jobs::{GoogleJobsAPIWrapper, GoogleJobsQueryRun};
+#[cfg(feature = "google-lens")]
+pub use google_lens::{GoogleLensAPIWrapper, GoogleLensQueryRun};
+#[cfg(feature = "google-places")]
+pub use google_places::{GooglePlacesAPIWrapper, GooglePlacesTool};
+#[cfg(feature = "google-scholar")]
+pub use google_scholar::{GoogleScholarAPIWrapper, GoogleScholarQueryRun};
+#[cfg(feature = "google-search")]
+pub use google_search::{GoogleSearchAPIWrapper, GoogleSearchResults, GoogleSearchRun};
+#[cfg(feature = "google-trends")]
+pub use google_trends::{GoogleTrendsAPIWrapper, GoogleTrendsQueryRun};
+#[cfg(feature = "searchapi")]
+pub use searchapi::{SearchApiAPIWrapper, SearchApiResults, SearchApiRun};
 #[cfg(feature = "searxng")]
 pub use searxng::SearxngSearch;
 #[cfg(feature = "serpapi")]

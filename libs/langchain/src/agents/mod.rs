@@ -18,7 +18,7 @@ mod structured;
 mod tool;
 mod typed_state;
 
-pub use agent::{Agent, create_agent, create_agent_from};
+pub use agent::{AGENT_STEP_LIMIT, Agent, create_agent, create_agent_from};
 pub use approval::{
     Approval, ApprovalCall, ApprovalRequest, Decision, DecisionKind, InterruptMode, ToolApprover,
 };

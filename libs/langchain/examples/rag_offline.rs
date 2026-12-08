@@ -16,7 +16,8 @@ const TEXT: &str = "Rust bellek güvenliğini derleme zamanında sağlar.\n\n\
 #[tokio::main]
 async fn main() -> Result<()> {
     let splitter = RecursiveCharacterTextSplitter::new(SplitterConfig::new(80, 0)?);
-    let parts = splitter.split_documents(&[Document::new(TEXT).with_metadata("kaynak", "örnek")]);
+    let parts =
+        splitter.split_documents(&[Document::new(TEXT).with_metadata("kaynak", "örnek")])?;
 
     let store = InMemoryVectorStore::new(Arc::new(HashEmbeddings::new(512)));
     store.add_documents(parts).await?;

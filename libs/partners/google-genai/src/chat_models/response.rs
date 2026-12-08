@@ -88,7 +88,7 @@ pub(super) enum Meaning {
     /// A thought summary: neither text nor needed again.
     Thought,
     Text(String),
-    Call(ContentBlock),
+    Call(Box<ContentBlock>),
     /// Kept only in the raw parts.
     Other,
 }
@@ -108,7 +108,7 @@ pub(super) fn read_part(part: &Value, call_number: usize) -> Meaning {
         format!("{GENERATED_ID_PREFIX}{call_number}_{:016x}", fastrand::u64(..))
     });
     let name = field("name").unwrap_or_default();
-    Meaning::Call(match call.get("args") {
+    Meaning::Call(Box::new(match call.get("args") {
         None | Some(Value::Null) => ContentBlock::ToolCall(ToolCall { id, name, args: json!({}) }),
         Some(args @ Value::Object(_)) => {
             ContentBlock::ToolCall(ToolCall { id, name, args: args.clone() })
@@ -119,7 +119,7 @@ pub(super) fn read_part(part: &Value, call_number: usize) -> Meaning {
             args: other.to_string(),
             error: "arguments are not a JSON object".into(),
         },
-    })
+    }))
 }
 
 pub(super) fn provider_block(provider: &str, parts: Vec<Value>) -> ContentBlock {
@@ -156,7 +156,7 @@ impl WireResponse {
                 },
                 Meaning::Call(block) => {
                     calls += 1;
-                    message.content.push(block);
+                    message.content.push(*block);
                 }
                 Meaning::Other => {}
             }

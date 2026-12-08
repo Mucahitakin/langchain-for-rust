@@ -76,16 +76,21 @@ impl ChatModel for ChatVertexAi {
         true
     }
 
+    /// Images, audio, video, PDF and plain text, as on the Gemini API.
+    fn supports_media(&self, media_type: &str) -> bool {
+        langchain_google_genai::gemini::supports_media(media_type)
+    }
+
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
         let path = format!("{}:generateContent", self.resource);
-        let body = GeminiRequest::new(request, PROVIDER);
+        let body = GeminiRequest::new(request, PROVIDER)?;
         let response: GeminiResponse = self.http.post_json(&path, &body).await?;
         response.into_message(PROVIDER)
     }
 
     async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
         let path = format!("{}:streamGenerateContent?alt=sse", self.resource);
-        let bytes = self.http.post_stream(&path, &GeminiRequest::new(request, PROVIDER)).await?;
+        let bytes = self.http.post_stream(&path, &GeminiRequest::new(request, PROVIDER)?).await?;
         let max = self.http.max_response_bytes();
         Ok(chunk_stream(decode_sse(bytes, max), GeminiStreamDecoder::new(PROVIDER, max)))
     }

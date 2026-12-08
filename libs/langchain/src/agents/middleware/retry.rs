@@ -18,6 +18,14 @@ pub struct ModelRetry(pub RetryPolicy);
 
 #[async_trait]
 impl Middleware for ModelRetry {
+    fn name(&self) -> String {
+        "ModelRetryMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_model_call(
         &self,
         request: ModelRequest,
@@ -45,6 +53,14 @@ impl ToolRetry {
 
 #[async_trait]
 impl Middleware for ToolRetry {
+    fn name(&self) -> String {
+        "ToolRetryMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_tool_call(&self, request: ToolRequest, next: NextTool<'_>) -> Result<ToolOutput> {
         if !self.tools.contains(&request.call.name) {
             return next.run(request).await;

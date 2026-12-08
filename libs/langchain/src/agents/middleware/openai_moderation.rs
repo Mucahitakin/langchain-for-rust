@@ -204,7 +204,7 @@ fn replace_text(message: &mut Message, text: String) {
         Message::System { content, .. } => *content = text,
         Message::Human { content, .. } => replace_blocks(content, text),
         Message::Ai(reply) => replace_blocks(&mut reply.content, text),
-        Message::Tool(result) => result.content = text,
+        Message::Tool(result) => result.set_text(text),
     }
 }
 
@@ -216,6 +216,17 @@ fn new_input(state: &AgentState) -> Option<usize> {
 
 #[async_trait]
 impl Middleware for OpenAiModeration {
+    fn name(&self) -> String {
+        "OpenAIModerationMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+            .with_before_agent()
+            .with_before_model()
+            .with_after_model()
+    }
+
     async fn before_agent(&self, state: &AgentState, _: &Context) -> Result<Hook> {
         match new_input(state) {
             Some(index) if self.input => self.check(state, &[index], Stage::Input).await,

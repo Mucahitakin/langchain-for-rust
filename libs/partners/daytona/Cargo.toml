@@ -1,0 +1,26 @@
+[package]
+name = "langchain-daytona"
+description = "Daytona sandboxes for Deep Agents."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+deepagents = { path = "../../deepagents" }
+fastrand.workspace = true
+langchain-core.workspace = true
+langchain-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true

@@ -1,4 +1,5 @@
-//! Durable checkpoints and long-term memory in PostgreSQL.
+//! Durable checkpoints and long-term memory in PostgreSQL. Python
+//! `langgraph.checkpoint.postgres`.
 //!
 //! [`PostgresSaver`] and [`PostgresStore`] behave like the SQLite and
 //! in-memory implementations. Both share one connection pool if built with
@@ -22,33 +23,92 @@
 //! ```
 //!
 //! Call `setup` once per database before use (it is idempotent and safe to
-//! run from several processes at once); it creates or upgrades the tables,
-//! all named `langgraph_*`, in the first schema of the search path.
+//! run from several processes at once: each runs in one transaction holding
+//! an advisory lock); it creates or upgrades the tables in the first schema
+//! of the search path.
 //!
-//! Values are stored as `JSONB`, which cannot hold the NUL character; such
-//! values, keys and identifiers are refused with [`Error::InvalidInput`].
-//! Data is not encrypted at rest by this crate; protect the database like the
-//! conversations themselves, and connect over TLS (`sslmode=require`) when the
-//! server is not on the same machine.
+//! # Tables
+//!
+//! [`PostgresSaver`] uses the tables of Python's `PostgresSaver`, so that a
+//! database can be shared with Python:
+//!
+//! | Table                   | Columns                                                                                                    |
+//! |-------------------------|------------------------------------------------------------------------------------------------------------|
+//! | `checkpoint_migrations` | `v`: the migrations of Python's `MIGRATIONS` list applied                                                  |
+//! | `checkpoints`           | `thread_id`, `checkpoint_ns`, `checkpoint_id`, `parent_checkpoint_id`, `type`, `checkpoint` (JSONB), `metadata` (JSONB) |
+//! | `checkpoint_blobs`      | `thread_id`, `checkpoint_ns`, `channel`, `version`, `type`, `blob`                                         |
+//! | `checkpoint_writes`     | `thread_id`, `checkpoint_ns`, `checkpoint_id`, `task_id`, `idx`, `channel`, `type`, `blob`, `task_path`    |
+//!
+//! As in Python:
+//!
+//! * the `checkpoint` document keeps channel values that are null, text,
+//!   numbers or booleans; every other value is stored once per channel
+//!   version in `checkpoint_blobs`, as the `type` and bytes of
+//!   [`Serializer::dumps_typed`](langgraph_checkpoint::Serializer::dumps_typed)
+//!   (MessagePack by default), when the channel is in `new_versions`;
+//! * `list` filters metadata with `metadata @> filter` (JSON containment),
+//!   orders by checkpoint identifier, newest first, and lists every
+//!   namespace when `checkpoint_ns` is `None` and every thread without a
+//!   config;
+//! * a write is stored under the index of
+//!   [`write_index`](langgraph_checkpoint::write_index); a batch of writes
+//!   that are all special (`__error__`, `__interrupt__`, ...) replaces what is
+//!   stored, any other batch keeps values already stored; pending writes come
+//!   back ordered by task path, task and index;
+//! * checkpoints of format 3 and older written by Python get the pending
+//!   sends of their parent as the `__pregel_tasks` channel;
+//! * `prune` keeps the latest checkpoint of each namespace or deletes whole
+//!   threads; see [`PostgresSaver`]'s `prune`.
+//!
+//! Differences: Python builds the three `thread_id` indexes with
+//! `CREATE INDEX CONCURRENTLY`, which cannot run in a transaction; here they
+//! are built with `CREATE INDEX IF NOT EXISTS` inside the `setup`
+//! transaction (same names and columns, recorded under the same migration
+//! numbers). Text channel values containing NUL, which `JSONB` cannot hold,
+//! are stored as blobs instead of failing. The `DeltaChannel` support of
+//! Python (delta history, refusing to prune such threads) is not offered.
+//!
+//! Databases written by earlier versions of this crate, with the tables
+//! `langgraph_checkpoints` and `langgraph_progress`, are converted by
+//! `setup` in the same transaction: every old checkpoint and the progress of
+//! its tasks are upgraded with
+//! [`legacy::upgrade`](langgraph_checkpoint::checkpoint::legacy::upgrade)
+//! into the tables above (keeping rows already there), then the old tables
+//! and their entry in `langgraph_migrations` are dropped.
+//!
+//! [`PostgresStore`] keeps its own tables, `langgraph_store_items` and
+//! `langgraph_store_vectors`, versioned in `langgraph_migrations`.
+//!
+//! Metadata and store values are stored as `JSONB`, which cannot hold the
+//! NUL character; such values, keys and identifiers are refused with
+//! [`Error::InvalidInput`]. Data is not encrypted at rest by this crate;
+//! protect the database like the conversations themselves, and connect over
+//! TLS (`sslmode=require`) when the server is not on the same machine.
 //!
 //! # Testing
 //!
 //! The tests that need a database read its URL from
-//! `LANGGRAPH_TEST_POSTGRES_URL` and pass without running when it is unset.
-//! `docker-compose.yml` in this crate starts a suitable server with pgvector:
+//! `LANGGRAPH_TEST_POSTGRES_URL` and pass without running when it is unset;
+//! each works in its own schema and drops it. `docker-compose.yml` in this
+//! crate starts a suitable server with pgvector:
 //!
 //! ```text
 //! docker compose -f libs/checkpoint-postgres/docker-compose.yml up -d --wait
 //! LANGGRAPH_TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:55432/postgres //!     cargo test -p langgraph-checkpoint-postgres
 //! docker compose -f libs/checkpoint-postgres/docker-compose.yml down
 //! ```
+//!
+//! `tests/conformance.rs` runs the checks every saver passes,
+//! `tests/layout.rs` the rows as Python lays them out, Python rows of older
+//! formats, `prune` and the conversion of the old tables, and
+//! `tests/store_conformance.rs` and `tests/pool.rs` the store and the pool.
 
 mod connect;
 mod migrate;
 mod saver;
 mod store;
 
-pub use connect::{ConnectOptions, connect_pool};
+pub use connect::{ConnectOptions, PoolConfig, connect_pool};
 pub use deadpool_postgres::Pool;
 pub use saver::{MAX_ID, MAX_NAMESPACE, MAX_THREAD_ID, PostgresSaver};
 pub use store::{

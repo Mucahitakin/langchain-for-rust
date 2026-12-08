@@ -393,6 +393,11 @@ impl MilvusVectorStore {
         &self.collection
     }
 
+    /// The names of the fields the store reads and writes.
+    pub fn fields(&self) -> &MilvusFields {
+        &self.fields
+    }
+
     /// The body of every request: collection and optional database.
     fn body(&self) -> Map<String, Value> {
         let mut body = Map::new();

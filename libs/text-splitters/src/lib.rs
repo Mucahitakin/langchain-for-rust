@@ -1,14 +1,45 @@
-//! Text splitters.
+//! Text splitters, ported from Python's `langchain-text-splitters`.
 //!
-//! Chunks are slices of the input, so splitting copies no text until you ask
-//! for owned [`Document`](langchain_core::Document)s.
+//! Splitters return owned chunks: merged chunks may join parts with a
+//! separator, and token splitters decode text, so chunks are not always
+//! slices of the input.
 
 mod base;
 mod character;
+mod code;
+#[cfg(feature = "html")]
+mod html;
+mod json;
 mod language;
+mod markdown;
+mod py_str;
+mod pyregex;
 mod recursive;
+mod semantic;
+mod sentence_transformers;
+#[cfg(feature = "tiktoken")]
+mod token;
 
-pub use base::{SplitterConfig, TextSplitter};
+pub use base::{
+    HuggingFaceTokenizer, KeepSeparator, SplitterConfig, TextSplitter, Tokenizer,
+    split_text_on_tokens,
+};
 pub use character::CharacterTextSplitter;
+pub use code::{
+    JSFrameworkTextSplitter, LatexTextSplitter, MarkdownTextSplitter, PythonCodeTextSplitter,
+};
+#[cfg(feature = "html")]
+pub use html::{
+    CustomHandler, HtmlElement, HtmlHeaderTextSplitter, HtmlSection, HtmlSectionSplitter,
+    HtmlSemanticPreservingSplitter,
+};
+pub use json::RecursiveJsonSplitter;
 pub use language::Language;
+pub use markdown::{ExperimentalMarkdownSyntaxTextSplitter, LineType, MarkdownHeaderTextSplitter};
 pub use recursive::RecursiveCharacterTextSplitter;
+pub use semantic::{BreakpointThresholdType, DEFAULT_SENTENCE_SPLIT_REGEX, SemanticChunker};
+pub use sentence_transformers::{
+    SentenceTransformersTokenTextSplitter, SentenceTransformersTokenizer,
+};
+#[cfg(feature = "tiktoken")]
+pub use token::{SpecialTokens, TiktokenEncoder, TiktokenOptions, TokenTextSplitter};

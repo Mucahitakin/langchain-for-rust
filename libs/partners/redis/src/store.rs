@@ -382,6 +382,15 @@ impl RedisVectorStore {
         Ok(self)
     }
 
+    /// Adds this pre-filter, in Redis query syntax and sent as written, to
+    /// every search, as Python's `filter` argument does: the KNN query
+    /// becomes `({query})=>[KNN ...]`. Escape user text in it yourself.
+    #[must_use]
+    pub fn with_filter_query(mut self, query: impl Into<String>) -> Self {
+        self.filter = Some(query.into());
+        self
+    }
+
     /// The index layout.
     pub fn config(&self) -> &RedisConfig {
         &self.config

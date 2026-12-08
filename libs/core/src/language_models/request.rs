@@ -1,5 +1,7 @@
 //! Provider-neutral request.
 
+use std::collections::BTreeMap;
+
 use crate::messages::Message;
 use crate::tools::ToolDefinition;
 use crate::utils::OutputSchema;
@@ -40,6 +42,11 @@ pub struct ChatRequest {
     /// reads only its own entry, which should be a JSON object; each provider
     /// crate documents the keys it understands and ignores the rest.
     pub provider_options: serde_json::Map<String, serde_json::Value>,
+    /// Provider-specific settings of tools, by tool name: the
+    /// [`extras`](crate::Tool::extras) of each tool that has any, LangChain's
+    /// `BaseTool.extras`. Each provider sends the keys its LangChain
+    /// integration sends and ignores the rest; see the provider crates.
+    pub tool_extras: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
 impl ChatRequest {
@@ -53,6 +60,22 @@ impl ChatRequest {
     pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
         self.tools = tools;
         self
+    }
+
+    /// Sets the provider-specific settings of tools; see
+    /// [`tool_extras`](Self::tool_extras).
+    #[must_use]
+    pub fn with_tool_extras(
+        mut self,
+        extras: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    ) -> Self {
+        self.tool_extras = extras;
+        self
+    }
+
+    /// The provider-specific settings of the tool `name`, if it has any.
+    pub fn extras_of(&self, name: &str) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        self.tool_extras.get(name)
     }
 
     /// Sets the tool choice.

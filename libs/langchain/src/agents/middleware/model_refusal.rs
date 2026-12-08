@@ -36,6 +36,14 @@ impl ModelRefusal {
 
 #[async_trait]
 impl Middleware for ModelRefusal {
+    fn name(&self) -> String {
+        "ModelRefusalMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_model_call(
         &self,
         request: ModelRequest,

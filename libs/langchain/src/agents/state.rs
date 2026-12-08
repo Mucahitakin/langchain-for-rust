@@ -120,6 +120,7 @@ impl AgentState {
                     tool_call_id: id.clone(),
                     name: name.clone(),
                     content: "cancelled: this call was not run".into(),
+                    content_blocks: Vec::new(),
                     is_error: true,
                     artifact: None,
                 })
@@ -227,6 +228,15 @@ impl State for AgentState {
             self.run = Counters::default();
             self.finish = None;
             self.close_open_calls();
+            // A structured answer, its retries, and a tool's request to end
+            // belong to the run that gave them.
+            for key in [
+                super::structured::RESPONSE_KEY,
+                super::structured::RETRIES_KEY,
+                super::nodes::JUMP_KEY,
+            ] {
+                self.data.remove(key);
+            }
         }
         if let Some(messages) = update.replace_messages {
             self.messages = messages;

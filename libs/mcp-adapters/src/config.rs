@@ -3,9 +3,16 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use langchain_core::SecretString;
+use async_trait::async_trait;
+use langchain_core::{Result, SecretString};
+use rmcp::model::{Implementation, SamplingCapability};
+
+use crate::callbacks::{
+    ElicitationCallback, ListRootsCallback, LoggingMessageCallback, SamplingCallback,
+};
 
 /// How to reach one MCP server.
 #[derive(Debug, Clone)]
@@ -14,6 +21,37 @@ pub enum Connection {
     Stdio(StdioConnection),
     /// A server reached with the Streamable HTTP transport.
     StreamableHttp(HttpConnection),
+    /// A server reached with the older HTTP with Server-Sent Events
+    /// transport (protocol revision 2024-11-05), Python's `SSEConnection`.
+    Sse(SseConnection),
+    /// A server reached over a WebSocket, Python's `WebsocketConnection`.
+    /// Connecting needs the `websocket` feature, as Python needs the
+    /// `websockets` package.
+    Websocket(WebsocketConnection),
+}
+
+impl Connection {
+    /// The options of the client session, Python's `session_kwargs`.
+    pub fn session_kwargs(&self) -> &SessionOptions {
+        match self {
+            Self::Stdio(c) => &c.session_kwargs,
+            Self::StreamableHttp(c) => &c.session_kwargs,
+            Self::Sse(c) => &c.session_kwargs,
+            Self::Websocket(c) => &c.session_kwargs,
+        }
+    }
+}
+
+impl From<SseConnection> for Connection {
+    fn from(connection: SseConnection) -> Self {
+        Self::Sse(connection)
+    }
+}
+
+impl From<WebsocketConnection> for Connection {
+    fn from(connection: WebsocketConnection) -> Self {
+        Self::Websocket(connection)
+    }
 }
 
 impl From<StdioConnection> for Connection {
@@ -35,6 +73,10 @@ impl From<HttpConnection> for Connection {
 /// ones named with [`inherit_env`](Self::inherit_env), and the values set with
 /// [`env`](Self::env). It is stopped together with every program it started when
 /// the session is closed or dropped, or when it does not start in time.
+///
+/// As in Python, `${NAME}` in the values of [`env`](Self::env) is replaced
+/// by the variable `NAME` of this process when the server is started (only
+/// the braced form; unknown names are left as they are).
 #[derive(Debug, Clone)]
 pub struct StdioConnection {
     /// Program to run. Without a directory it is looked up in the `PATH` given
@@ -48,6 +90,8 @@ pub struct StdioConnection {
     pub inherit_env: Vec<String>,
     /// Working directory; the current one when `None`.
     pub cwd: Option<PathBuf>,
+    /// Options of the client session, Python's `session_kwargs`.
+    pub session_kwargs: SessionOptions,
 }
 
 impl StdioConnection {
@@ -86,7 +130,15 @@ impl StdioConnection {
             env: BTreeMap::new(),
             inherit_env: Vec::new(),
             cwd: None,
+            session_kwargs: SessionOptions::default(),
         }
+    }
+
+    /// Sets the options of the client session, Python's `session_kwargs`.
+    #[must_use]
+    pub fn session_kwargs(mut self, options: SessionOptions) -> Self {
+        self.session_kwargs = options;
+        self
     }
 
     /// Sets a variable for the child.
@@ -129,6 +181,12 @@ pub struct HttpConnection {
     /// Allows unencrypted HTTP to other machines. Credentials and tool
     /// arguments are then readable on the network.
     pub allow_insecure_http: bool,
+    /// Credentials asked for when a session is opened, Python's `auth`.
+    pub auth: Option<Arc<dyn McpAuth>>,
+    /// Changes the HTTP client, Python's `httpx_client_factory`.
+    pub http_client_factory: Option<HttpClientFactory>,
+    /// Options of the client session, Python's `session_kwargs`.
+    pub session_kwargs: SessionOptions,
 }
 
 impl HttpConnection {
@@ -140,6 +198,108 @@ impl HttpConnection {
             secret_headers: BTreeMap::new(),
             connect_timeout: Duration::from_secs(10),
             allow_insecure_http: false,
+            auth: None,
+            http_client_factory: None,
+            session_kwargs: SessionOptions::default(),
+        }
+    }
+
+    /// Sets the source of credentials, Python's `auth`; see [`McpAuth`].
+    #[must_use]
+    pub fn auth(mut self, auth: Arc<dyn McpAuth>) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+
+    /// Sets the hook that changes the HTTP client, Python's
+    /// `httpx_client_factory`; see [`HttpClientFactory`].
+    #[must_use]
+    pub fn http_client_factory(mut self, factory: HttpClientFactory) -> Self {
+        self.http_client_factory = Some(factory);
+        self
+    }
+
+    /// Sets the options of the client session, Python's `session_kwargs`.
+    #[must_use]
+    pub fn session_kwargs(mut self, options: SessionOptions) -> Self {
+        self.session_kwargs = options;
+        self
+    }
+
+    /// Adds a header.
+    #[must_use]
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(name.into(), value.into());
+        self
+    }
+
+    /// Adds a credential header, for example `("Authorization", "Bearer …")`.
+    #[must_use]
+    pub fn secret_header(mut self, name: impl Into<String>, value: SecretString) -> Self {
+        self.secret_headers.insert(name.into(), value);
+        self
+    }
+
+    /// Adds `Authorization: Bearer <token>`.
+    #[must_use]
+    pub fn bearer_token(self, token: &SecretString) -> Self {
+        let value = SecretString::new(format!("Bearer {}", token.expose().trim()));
+        self.secret_header("Authorization", value)
+    }
+}
+
+/// A server reached with the HTTP with Server-Sent Events transport of
+/// protocol revision 2024-11-05, Python's `SSEConnection`.
+///
+/// The client opens an event stream at [`url`](Self::url) (a `GET`); the
+/// server's first event names the endpoint to which messages are posted,
+/// which must have the same scheme, host and port. The same rules as for
+/// [`HttpConnection`] apply: TLS except for loopback addresses, no
+/// redirects, and secret headers that never appear in `Debug` output or
+/// error messages.
+#[derive(Debug, Clone)]
+pub struct SseConnection {
+    /// URL of the event stream, for example `https://example.com/sse`.
+    pub url: String,
+    /// Headers sent with every request.
+    pub headers: BTreeMap<String, String>,
+    /// Credential headers sent with every request, such as `Authorization`.
+    pub secret_headers: BTreeMap<String, SecretString>,
+    /// Deadline for connecting and for each posted message, Python's
+    /// `timeout` (5 seconds).
+    pub timeout: Duration,
+    /// Longest wait for data on the event stream before the connection is
+    /// given up, Python's `sse_read_timeout` (5 minutes).
+    pub sse_read_timeout: Duration,
+    /// Allows unencrypted HTTP to other machines. Credentials and tool
+    /// arguments are then readable on the network.
+    pub allow_insecure_http: bool,
+    /// Credentials asked for when a session is opened, Python's `auth`.
+    pub auth: Option<Arc<dyn McpAuth>>,
+    /// Changes the HTTP client, Python's `httpx_client_factory`.
+    pub http_client_factory: Option<HttpClientFactory>,
+    /// Options of the client session, Python's `session_kwargs`.
+    pub session_kwargs: SessionOptions,
+}
+
+impl SseConnection {
+    /// Python's `DEFAULT_HTTP_TIMEOUT`.
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Python's `DEFAULT_SSE_READ_TIMEOUT`.
+    pub const DEFAULT_SSE_READ_TIMEOUT: Duration = Duration::from_secs(300);
+
+    /// Connects to the event stream at `url`.
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            headers: BTreeMap::new(),
+            secret_headers: BTreeMap::new(),
+            timeout: Self::DEFAULT_TIMEOUT,
+            sse_read_timeout: Self::DEFAULT_SSE_READ_TIMEOUT,
+            allow_insecure_http: false,
+            auth: None,
+            http_client_factory: None,
+            session_kwargs: SessionOptions::default(),
         }
     }
 
@@ -162,6 +322,216 @@ impl HttpConnection {
     pub fn bearer_token(self, token: &SecretString) -> Self {
         let value = SecretString::new(format!("Bearer {}", token.expose().trim()));
         self.secret_header("Authorization", value)
+    }
+
+    /// Sets the source of credentials, Python's `auth`; see [`McpAuth`].
+    #[must_use]
+    pub fn auth(mut self, auth: Arc<dyn McpAuth>) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+
+    /// Sets the hook that changes the HTTP client, Python's
+    /// `httpx_client_factory`; see [`HttpClientFactory`].
+    #[must_use]
+    pub fn http_client_factory(mut self, factory: HttpClientFactory) -> Self {
+        self.http_client_factory = Some(factory);
+        self
+    }
+
+    /// Sets the options of the client session, Python's `session_kwargs`.
+    #[must_use]
+    pub fn session_kwargs(mut self, options: SessionOptions) -> Self {
+        self.session_kwargs = options;
+        self
+    }
+}
+
+/// A server reached over a WebSocket, Python's `WebsocketConnection`.
+///
+/// The client asks for the `mcp` subprotocol and exchanges one JSON-RPC
+/// message per text frame. `wss` is required except for loopback
+/// addresses; redirects are not followed. Connecting needs the `websocket`
+/// feature.
+#[derive(Debug, Clone)]
+pub struct WebsocketConnection {
+    /// URL, for example `wss://example.com/ws`.
+    pub url: String,
+    /// Deadline for connecting and the handshake.
+    pub connect_timeout: Duration,
+    /// Allows unencrypted `ws` to other machines. Tool arguments are then
+    /// readable on the network.
+    pub allow_insecure: bool,
+    /// Options of the client session, Python's `session_kwargs`.
+    pub session_kwargs: SessionOptions,
+}
+
+impl WebsocketConnection {
+    /// Connects to `url`.
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            connect_timeout: Duration::from_secs(10),
+            allow_insecure: false,
+            session_kwargs: SessionOptions::default(),
+        }
+    }
+
+    /// Sets the options of the client session, Python's `session_kwargs`.
+    #[must_use]
+    pub fn session_kwargs(mut self, options: SessionOptions) -> Self {
+        self.session_kwargs = options;
+        self
+    }
+}
+
+/// Supplies credentials for HTTP connections, in the role of Python's
+/// `auth` (an `httpx.Auth`).
+///
+/// It is asked once for every session that is opened (with
+/// [`MultiServerMcpClient`](crate::MultiServerMcpClient), for every tool
+/// call), so it can hand out fresh tokens. Its headers are sent with every
+/// request of the session, replace configured headers of the same name, and
+/// are treated as secrets.
+#[async_trait]
+pub trait McpAuth: Send + Sync {
+    /// The credential headers for a new session, for example
+    /// `("Authorization", "Bearer …")`.
+    async fn headers(&self) -> Result<BTreeMap<String, SecretString>>;
+}
+
+impl std::fmt::Debug for dyn McpAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("McpAuth(..)")
+    }
+}
+
+/// Changes the `reqwest` client of an HTTP connection, in the role of
+/// Python's `httpx_client_factory`: it receives the builder with the
+/// connection's settings and may add proxies, root certificates, client
+/// certificates or timeouts.
+///
+/// Redirects stay disabled whatever it sets, so that credentials never
+/// reach another host.
+#[derive(Clone)]
+pub struct HttpClientFactory(
+    Arc<dyn Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder + Send + Sync>,
+);
+
+impl HttpClientFactory {
+    /// A factory that changes the builder with `f`.
+    pub fn new(
+        f: impl Fn(reqwest::ClientBuilder) -> reqwest::ClientBuilder + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub(crate) fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        (self.0)(builder)
+    }
+}
+
+impl std::fmt::Debug for HttpClientFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HttpClientFactory(..)")
+    }
+}
+
+/// Options of the client session of a connection, Python's
+/// `session_kwargs` (the keyword arguments of `ClientSession`).
+///
+/// A capability is declared to the server only when its callback is set,
+/// as in Python: `sampling` with [`sampling_callback`](Self::sampling_callback),
+/// `roots` (with `listChanged`) with
+/// [`list_roots_callback`](Self::list_roots_callback), and `elicitation`
+/// with an elicitation callback. Without them such requests are refused
+/// with "Sampling not supported" or "List roots not supported".
+///
+/// The callbacks of the client ([`Callbacks`](crate::Callbacks)) take
+/// precedence over the logging and elicitation callbacks set here, as in
+/// Python's `create_session`.
+#[derive(Clone, Default)]
+pub struct SessionOptions {
+    /// Deadline of each request, Python's `read_timeout_seconds`; replaces
+    /// [`McpLimits::call_timeout`] for this session.
+    pub read_timeout: Option<Duration>,
+    /// Answers the server's `sampling/createMessage` requests.
+    pub sampling_callback: Option<Arc<dyn SamplingCallback>>,
+    /// The `sampling` capability declared with a sampling callback,
+    /// Python's `sampling_capabilities`; empty when `None`.
+    pub sampling_capabilities: Option<SamplingCapability>,
+    /// Answers the server's `roots/list` requests.
+    pub list_roots_callback: Option<Arc<dyn ListRootsCallback>>,
+    /// Receives log messages, unless the client has its own callback.
+    pub logging_callback: Option<Arc<dyn LoggingMessageCallback>>,
+    /// Answers requests for user input, unless the client has its own
+    /// callback.
+    pub elicitation_callback: Option<Arc<dyn ElicitationCallback>>,
+    /// What the client says about itself in the handshake, Python's
+    /// `client_info`.
+    pub client_info: Option<Implementation>,
+}
+
+impl SessionOptions {
+    /// No options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the deadline of each request.
+    #[must_use]
+    pub fn read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = Some(timeout);
+        self
+    }
+
+    /// Sets the callback for sampling requests.
+    #[must_use]
+    pub fn sampling_callback(mut self, callback: Arc<dyn SamplingCallback>) -> Self {
+        self.sampling_callback = Some(callback);
+        self
+    }
+
+    /// Sets the callback for `roots/list` requests.
+    #[must_use]
+    pub fn list_roots_callback(mut self, callback: Arc<dyn ListRootsCallback>) -> Self {
+        self.list_roots_callback = Some(callback);
+        self
+    }
+
+    /// Sets the callback for log messages.
+    #[must_use]
+    pub fn logging_callback(mut self, callback: Arc<dyn LoggingMessageCallback>) -> Self {
+        self.logging_callback = Some(callback);
+        self
+    }
+
+    /// Sets the callback for requests for user input.
+    #[must_use]
+    pub fn elicitation_callback(mut self, callback: Arc<dyn ElicitationCallback>) -> Self {
+        self.elicitation_callback = Some(callback);
+        self
+    }
+
+    /// Sets what the client says about itself.
+    #[must_use]
+    pub fn client_info(mut self, info: Implementation) -> Self {
+        self.client_info = Some(info);
+        self
+    }
+}
+
+impl std::fmt::Debug for SessionOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionOptions")
+            .field("read_timeout", &self.read_timeout)
+            .field("sampling_callback", &self.sampling_callback.is_some())
+            .field("sampling_capabilities", &self.sampling_capabilities)
+            .field("list_roots_callback", &self.list_roots_callback.is_some())
+            .field("logging_callback", &self.logging_callback.is_some())
+            .field("elicitation_callback", &self.elicitation_callback.is_some())
+            .field("client_info", &self.client_info)
+            .finish()
     }
 }
 

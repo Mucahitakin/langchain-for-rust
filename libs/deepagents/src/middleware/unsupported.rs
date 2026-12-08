@@ -3,7 +3,6 @@
 use async_trait::async_trait;
 use base64::Engine;
 use langchain::agents::middleware::{Middleware, ModelRequest, NextModel};
-use langchain::messages::ImageSource;
 use langchain::{AiMessage, ChatModel, ContentBlock, Message, Result};
 
 /// Characters of text-like content shown in a preview.
@@ -47,14 +46,16 @@ pub fn replace_unsupported(model: &dyn ChatModel, messages: &mut [Message]) -> u
     for message in messages {
         let Message::Human { content, .. } = message else { continue };
         for block in content.iter_mut() {
-            let (media_type, data) = match &*block {
-                ContentBlock::Image { source: ImageSource::Base64 { media_type, data } } => {
-                    (media_type.clone(), Some(data.clone()))
+            let (media_type, data) = match (&*block, block.data()) {
+                (_, Some(d)) if d.base64.is_some() && d.mime_type.is_some() => {
+                    (d.mime_type.clone().unwrap_or_default(), d.base64.clone())
                 }
-                ContentBlock::Image { source: ImageSource::Url { .. } } => ("image/*".into(), None),
-                ContentBlock::Media { media_type, data } => {
-                    (media_type.clone(), Some(data.clone()))
-                }
+                // An image given by URL or file id.
+                (ContentBlock::Image(_), Some(_)) => ("image/*".into(), None),
+                (_, Some(d)) => match &d.mime_type {
+                    Some(media_type) => (media_type.clone(), None),
+                    None => continue,
+                },
                 _ => continue,
             };
             if !model.supports_media(&media_type) {
@@ -68,6 +69,14 @@ pub fn replace_unsupported(model: &dyn ChatModel, messages: &mut [Message]) -> u
 
 #[async_trait]
 impl Middleware for UnsupportedContent {
+    fn name(&self) -> String {
+        "UnsupportedContentMiddleware".into()
+    }
+
+    fn hooks(&self) -> langchain::agents::middleware::Hooks {
+        langchain::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_model_call(
         &self,
         mut request: ModelRequest,

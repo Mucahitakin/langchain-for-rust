@@ -191,3 +191,84 @@ async fn a_base_sandbox_builds_files_on_commands() {
     assert_eq!(downloaded[0].content.as_ref(), Some(&bytes));
     assert_eq!(downloaded[1].error, Some(FileOperationError::FileNotFound));
 }
+
+/// Runs scripts with [`Sh`] but moves file content through local file calls,
+/// as a provider's file API would, counting the transfers.
+struct Native {
+    sh: Sh,
+    transfers: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl CommandRunner for Native {
+    fn id(&self) -> &str {
+        "native"
+    }
+
+    async fn execute(&self, command: &str, timeout: Option<Duration>) -> Result<ExecuteResponse> {
+        self.sh.execute(command, timeout).await
+    }
+
+    fn file_transfer(&self) -> Option<&dyn deepagents::backends::FileTransfer> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl deepagents::backends::FileTransfer for Native {
+    async fn upload(
+        &self,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> Result<Vec<Option<FileOperationError>>> {
+        self.transfers.fetch_add(files.len(), std::sync::atomic::Ordering::SeqCst);
+        Ok(files
+            .into_iter()
+            .map(|(path, content)| {
+                std::fs::write(path, content).err().map(|_| FileOperationError::Failed)
+            })
+            .collect())
+    }
+
+    async fn download(
+        &self,
+        paths: Vec<String>,
+    ) -> Result<Vec<std::result::Result<Vec<u8>, FileOperationError>>> {
+        self.transfers.fetch_add(paths.len(), std::sync::atomic::Ordering::SeqCst);
+        Ok(paths
+            .into_iter()
+            .map(|path| std::fs::read(path).map_err(|_| FileOperationError::FileNotFound))
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn a_base_sandbox_moves_content_with_the_file_api_of_its_runner() {
+    let Some(sh) = Sh::find() else {
+        eprintln!("no POSIX shell; skipped");
+        return;
+    };
+    let dir = TempDir::new();
+    let root = dir.0.to_str().unwrap().replace('\\', "/");
+    let runner = Native { sh, transfers: std::sync::atomic::AtomicUsize::new(0) };
+    let sandbox = BaseSandbox::new(runner, &root).unwrap();
+
+    // Large enough that base64 in commands would need many chunks.
+    let bytes: Vec<u8> = (0..=255).cycle().take(300_000).collect();
+    sandbox.write_raw(&path("/deep/er/data.bin"), &bytes, false).await.unwrap();
+    assert_eq!(std::fs::read(dir.0.join("deep/er/data.bin")).unwrap(), bytes);
+    let again = sandbox.write_raw(&path("/deep/er/data.bin"), b"x", false).await;
+    assert!(again.unwrap_err().to_string().contains("already exists"));
+    let on_dir = sandbox.write_raw(&path("/deep/er"), b"x", true).await;
+    assert!(on_dir.unwrap_err().to_string().contains("directory"));
+
+    assert_eq!(sandbox.read_raw(&path("/deep/er/data.bin")).await.unwrap(), Some(bytes.clone()));
+    assert_eq!(sandbox.read_raw(&path("/deep/missing")).await.unwrap(), None);
+
+    let uploaded = sandbox.upload_files(vec![(path("/up.txt"), b"up".to_vec())]).await.unwrap();
+    assert_eq!(uploaded[0].error, None);
+    let downloaded = sandbox.download_files(&[path("/up.txt"), path("/nope")]).await.unwrap();
+    assert_eq!(downloaded[0].content.as_deref(), Some(&b"up"[..]));
+    assert_eq!(downloaded[1].error, Some(FileOperationError::FileNotFound));
+    // One write, one read, one upload, two downloads.
+    assert_eq!(sandbox.runner().transfers.load(std::sync::atomic::Ordering::SeqCst), 5);
+}

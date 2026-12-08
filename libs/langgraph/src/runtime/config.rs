@@ -36,7 +36,8 @@ pub enum Answers {
 pub struct RunConfig {
     pub(crate) thread: Option<ThreadKey>,
     pub(crate) checkpoint_id: Option<String>,
-    pub(crate) step_limit: usize,
+    /// Set by the caller; otherwise a default applies.
+    pub(crate) step_limit: Option<usize>,
     pub(crate) max_concurrency: usize,
     pub(crate) context: Option<Arc<dyn Any + Send + Sync>>,
     pub(crate) durability: Durability,
@@ -52,7 +53,7 @@ impl Default for RunConfig {
         Self {
             thread: None,
             checkpoint_id: None,
-            step_limit: 1000,
+            step_limit: None,
             max_concurrency: 64,
             context: None,
             durability: Durability::Sync,
@@ -66,6 +67,9 @@ impl Default for RunConfig {
 }
 
 impl RunConfig {
+    /// The step limit unless one is set, LangGraph's `DEFAULT_RECURSION_LIMIT`.
+    pub const DEFAULT_STEP_LIMIT: usize = 10_007;
+
     /// Settings for a conversation. Requires a checkpointer.
     ///
     /// Whoever picks the identifier can read and change that conversation, so
@@ -81,11 +85,39 @@ impl RunConfig {
         self
     }
 
-    /// Sets the most steps one run may take. Each subgraph counts its own.
+    /// Sets the most steps one run may take, LangGraph's `recursion_limit`;
+    /// [`DEFAULT_STEP_LIMIT`](Self::DEFAULT_STEP_LIMIT) unless set. A run that
+    /// needs more fails with
+    /// [`Error::LimitExceeded`](langchain_core::Error::LimitExceeded) and the
+    /// message of `GraphRecursionError`. Steps are counted as in LangGraph: a
+    /// run from new input may finish within `steps` steps and fails after
+    /// executing one more, one that continues a saved checkpoint (an answer
+    /// to an interrupt, say) gets one step more. Each subgraph counts its own.
     #[must_use]
     pub fn with_step_limit(mut self, steps: usize) -> Self {
-        self.step_limit = steps;
+        self.step_limit = Some(steps);
         self
+    }
+
+    /// The same as [`with_step_limit`](Self::with_step_limit), under
+    /// LangGraph's name.
+    #[must_use]
+    pub fn with_recursion_limit(self, limit: usize) -> Self {
+        self.with_step_limit(limit)
+    }
+
+    /// Sets the step limit unless one was set already, like the defaults a
+    /// graph binds with `with_config` in LangGraph, which a config given to
+    /// the run overrides.
+    #[must_use]
+    pub fn with_default_step_limit(mut self, steps: usize) -> Self {
+        self.step_limit.get_or_insert(steps);
+        self
+    }
+
+    /// The most steps one run may take.
+    pub fn step_limit(&self) -> usize {
+        self.step_limit.unwrap_or(Self::DEFAULT_STEP_LIMIT)
     }
 
     /// Sets how many nodes of a step may run at once.

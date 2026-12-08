@@ -190,6 +190,7 @@ mod tests {
             tool_call_id: "1".into(),
             name: "t".into(),
             content: "ok".into(),
+            content_blocks: Vec::new(),
             is_error: false,
             artifact: None,
         })

@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize as _, Serialize};
 use serde_json::{Map, Value};
 
-use crate::messages::Message;
+use crate::messages::{ContentBlock, Message, ToolMessage};
 use crate::{Error, Result};
 
 /// Sends a value to whoever streams the run, `get_stream_writer()` in
@@ -104,15 +104,26 @@ impl ToolRuntime {
 /// What a tool returns when it also changes the state of the graph or agent
 /// that runs it, LangChain's `Command(update=..., goto=...)` from a tool.
 ///
-/// `content` becomes the [`ToolMessage`](crate::ToolMessage) that answers the
-/// call, and `artifact` its artifact. `update` holds the other changes, by state field: `messages` adds
-/// further messages after that answer, other fields are set. Plain text
-/// converts into a command without changes.
+/// `content` (or, for a multimodal answer, `content_blocks`) becomes the
+/// [`ToolMessage`] that answers the call, and `artifact` its artifact.
+/// `update` holds the other changes, by state field: `messages` adds further
+/// messages after that answer, other fields are set. Plain text and content
+/// blocks convert into a command without changes.
+///
+/// Like LangChain tools, which may return a list of content blocks (such as
+/// the images of an MCP tool), a command answers with plain text or with
+/// blocks: [`blocks`](Self::blocks) sets [`content_blocks`](Self::content_blocks)
+/// and makes [`content`](Self::content) their text, so that code that only
+/// reads text keeps working.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[must_use]
 pub struct ToolCommand {
-    /// Shown to the model.
+    /// Shown to the model, as text. For a multimodal answer, the text of
+    /// [`content_blocks`](Self::content_blocks).
     pub content: String,
+    /// The blocks of a multimodal answer, LangChain's list content; empty for
+    /// plain text. When not empty, they are the answer.
+    pub content_blocks: Vec<ContentBlock>,
     /// Whether the call failed.
     pub is_error: bool,
     /// Data kept in the answer but not shown to the model, LangChain's
@@ -130,6 +141,16 @@ impl ToolCommand {
     /// Answers the call with this text.
     pub fn new(content: impl Into<String>) -> Self {
         Self { content: content.into(), ..Self::default() }
+    }
+
+    /// Answers the call with content blocks, like a LangChain tool that
+    /// returns a list of blocks; [`content`](Self::content) becomes their text.
+    pub fn blocks(blocks: Vec<ContentBlock>) -> Self {
+        Self {
+            content: crate::messages::text_of(&blocks),
+            content_blocks: blocks,
+            ..Self::default()
+        }
     }
 
     /// Answers the call with an error the model can react to.
@@ -177,6 +198,32 @@ impl ToolCommand {
         self
     }
 
+    /// The text of the answer: the text blocks joined for a multimodal one.
+    pub fn text(&self) -> String {
+        if self.content_blocks.is_empty() {
+            self.content.clone()
+        } else {
+            crate::messages::text_of(&self.content_blocks)
+        }
+    }
+
+    /// The answer as a [`ToolMessage`] to the call `tool_call_id` of the
+    /// tool `name`, with the content, the error flag, and the artifact.
+    pub fn to_message(
+        &self,
+        tool_call_id: impl Into<String>,
+        name: impl Into<String>,
+    ) -> ToolMessage {
+        ToolMessage {
+            tool_call_id: tool_call_id.into(),
+            name: name.into(),
+            content: self.content.clone(),
+            content_blocks: self.content_blocks.clone(),
+            is_error: self.is_error,
+            artifact: self.artifact.clone(),
+        }
+    }
+
     /// The messages to add after the answer, from `update["messages"]`.
     pub fn extra_messages(&self) -> Result<Vec<Message>> {
         match self.update.get("messages") {
@@ -197,6 +244,21 @@ impl From<String> for ToolCommand {
 impl From<&str> for ToolCommand {
     fn from(content: &str) -> Self {
         Self::new(content)
+    }
+}
+
+/// A multimodal answer; see [`ToolCommand::blocks`].
+impl From<Vec<ContentBlock>> for ToolCommand {
+    fn from(blocks: Vec<ContentBlock>) -> Self {
+        Self::blocks(blocks)
+    }
+}
+
+/// Content blocks and artifact, LangChain's
+/// `response_format="content_and_artifact"` with list content.
+impl From<(Vec<ContentBlock>, Value)> for ToolCommand {
+    fn from((blocks, artifact): (Vec<ContentBlock>, Value)) -> Self {
+        Self { artifact: Some(artifact), ..Self::blocks(blocks) }
     }
 }
 
@@ -237,6 +299,9 @@ mod tests {
         assert_eq!(command.goto, ["end"]);
         let command = ToolCommand::new("3 rows").with_artifact(json!([1, 2, 3])).unwrap();
         assert_eq!(command.artifact, Some(json!([1, 2, 3])));
+        let command = ToolCommand::from(vec![ContentBlock::text("a"), ContentBlock::text("b")]);
+        assert_eq!((command.content.as_str(), command.content_blocks.len()), ("ab", 2));
+        assert_eq!(command.to_message("1", "t").text(), "ab");
         let command = ToolCommand::from(("x".to_owned(), json!({"a": 1})));
         assert_eq!((command.content.as_str(), command.artifact), ("x", Some(json!({"a": 1}))));
     }

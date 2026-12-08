@@ -13,8 +13,8 @@ pub use composite::CompositeBackend;
 pub use filesystem::FilesystemBackend;
 pub use local_shell::LocalShellBackend;
 pub use sandbox::{
-    BaseSandbox, CommandRunner, FileDownloadResponse, FileOperationError, FileUploadResponse,
-    SandboxBackend, shell_quote,
+    BaseSandbox, CommandRunner, FileDownloadResponse, FileOperationError, FileTransfer,
+    FileUploadResponse, SandboxBackend, shell_quote,
 };
 pub use state::StateBackend;
 pub use store::StoreBackend;

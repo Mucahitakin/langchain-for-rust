@@ -81,13 +81,23 @@ impl ToolError {
 
 #[async_trait]
 impl Middleware for ToolError {
+    fn name(&self) -> String {
+        "ToolErrorMiddleware".into()
+    }
+
+    fn hooks(&self) -> crate::agents::middleware::Hooks {
+        crate::agents::middleware::Hooks::NONE
+    }
+
     async fn wrap_tool_call(&self, request: ToolRequest, next: NextTool<'_>) -> Result<ToolOutput> {
         let call = request.call.clone();
         match next.run(request).await {
             Ok(output) if !output.is_error => Ok(output),
             Ok(output) => match (self.handler)(&ToolFailure::Output(&output), &call) {
                 ToolErrorAction::Keep => Ok(output),
-                ToolErrorAction::Message(content) => Ok(ToolOutput { content, ..output }),
+                ToolErrorAction::Message(content) => {
+                    Ok(ToolOutput { content, content_blocks: Vec::new(), ..output })
+                }
                 ToolErrorAction::Raise => Err(Error::Tool(output.content)),
             },
             Err(error @ (Error::Interrupted | Error::Handoff)) => Err(error),

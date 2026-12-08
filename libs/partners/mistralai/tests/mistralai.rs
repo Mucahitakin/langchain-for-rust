@@ -47,6 +47,7 @@ fn tool_turn(id: &str) -> [Message; 2] {
             tool_call_id: id.into(),
             name: "t".into(),
             content: "ok".into(),
+            content_blocks: Vec::new(),
             is_error: false,
             artifact: None,
         }),
@@ -226,4 +227,49 @@ async fn embeds_in_order() {
     assert_eq!(vectors.len(), 300);
     assert!(vectors.iter().enumerate().all(|(i, v)| v == &[i as f32]));
     assert_eq!(embeddings.embed_query("7").await.unwrap(), [7.0]);
+}
+
+/// Sends image, file and audio blocks with every source in a user message and
+/// in a tool result; returns the two `content` values sent.
+async fn send_media(blocks: Vec<ContentBlock>) -> (Value, Value) {
+    let (server, model) = serve(ResponseTemplate::new(200).set_body_json(json!({
+        "id": "r", "model": "m",
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", "content": "ok"}}]
+    })))
+    .await;
+    let call = ToolCall { id: "c1".into(), name: "t".into(), args: json!({}) };
+    let ai = Message::Ai(AiMessage {
+        content: vec![ContentBlock::ToolCall(call)],
+        ..AiMessage::default()
+    });
+    let result = ToolMessage::new("c1", "t", "").with_blocks(blocks.clone());
+    let request = ChatRequest::new(vec![Message::human_blocks(blocks), ai, result.into()]);
+    model.generate(&request).await.unwrap();
+    let body: Value = server.received_requests().await.unwrap()[0].body_json().unwrap();
+    (body["messages"][0]["content"].clone(), body["messages"][2]["content"].clone())
+}
+
+#[tokio::test]
+async fn media_blocks_go_as_openai_content_parts() {
+    use langchain_core::messages::DataContent;
+    let blocks = vec![
+        ContentBlock::image_url("https://x.test/a.png"),
+        ContentBlock::image_base64("image/png", "AAAA"),
+        ContentBlock::File(
+            DataContent::from_base64("application/pdf", "JVBE").with_filename("a.pdf"),
+        ),
+        ContentBlock::File(DataContent::from_file_id("file-1")),
+        ContentBlock::Audio(DataContent::from_base64("audio/wav", "UklG")),
+    ];
+    let expected = json!([
+        {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBE", "filename": "a.pdf"}},
+        {"type": "file", "file": {"file_id": "file-1"}},
+        {"type": "input_audio", "input_audio": {"data": "UklG", "format": "wav"}},
+    ]);
+    let (user, tool) = send_media(blocks).await;
+    assert_eq!(user, expected);
+    assert_eq!(tool, expected);
 }

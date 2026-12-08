@@ -10,96 +10,85 @@ use langgraph_checkpoint::*;
 use langgraph_checkpoint_postgres::PostgresSaver;
 use serde_json::json;
 
-fn checkpoint(id: &str) -> Checkpoint {
-    Checkpoint {
-        id: id.into(),
-        parent_id: None,
-        step: 1,
-        source: Source::Loop,
-        state: json!({"text": "ğ'; DROP TABLE langgraph_checkpoints; --", "n": 1.5, "big": u64::MAX}),
-        tasks: vec![Task { id: "t".into(), node: "n".into(), arg: Some(json!(1)) }],
-        joins: Default::default(),
-        created_at_ms: 1,
-    }
-}
-
-async fn check(saver: &dyn CheckpointSaver) {
-    let key = ThreadKey::root("a' OR '1'='1").unwrap();
-    let child = ThreadKey { namespace: "|n".into(), ..key.clone() };
-    let other = ThreadKey::root("b").unwrap();
-    assert!(saver.get(&key, None).await.unwrap().is_none());
-    // Identifiers are deliberately not in alphabetical order.
-    for id in ["2", "1"] {
-        saver.put(&key, &checkpoint(id)).await.unwrap();
-    }
-    saver.put(&child, &checkpoint("c")).await.unwrap();
-    saver.put(&other, &checkpoint("o")).await.unwrap();
-
-    let progress = TaskProgress { answers: vec![json!("x")], ..Default::default() };
-    for value in [&TaskProgress::default(), &progress] {
-        saver.put_progress(&key, "2", "t", value).await.unwrap();
-    }
-    let latest = saver.get(&key, None).await.unwrap().unwrap();
-    assert_eq!((latest.checkpoint, latest.progress.len()), (checkpoint("1"), 0));
-    assert_eq!(saver.get(&key, Some("2")).await.unwrap().unwrap().progress["t"], progress);
-    assert!(saver.get(&key, Some("o")).await.unwrap().is_none());
-    let listed = saver.list(&key, 10).await.unwrap();
-    assert_eq!(listed.iter().map(|s| s.checkpoint.id.as_str()).collect::<Vec<_>>(), ["1", "2"]);
-    assert_eq!(saver.list(&key, 1).await.unwrap().len(), 1);
-    assert!(saver.list(&key, 0).await.unwrap().is_empty());
-
-    saver.delete_thread(&key.thread_id).await.unwrap();
-    assert!(saver.get(&key, None).await.unwrap().is_none());
-    assert!(saver.get(&child, None).await.unwrap().is_none());
-    assert!(saver.get(&other, None).await.unwrap().is_some());
-}
+include!("../../checkpoint/tests/common/saver_checks.rs");
 
 #[tokio::test]
 async fn savers_agree() {
-    check(&InMemorySaver::new()).await;
+    check_saver(&InMemorySaver::new(), "").await;
     let Some(db) = TestDb::new().await else { return };
     let saver = PostgresSaver::from_pool(db.pool.clone());
     saver.setup().await.unwrap();
     saver.setup().await.unwrap(); // idempotent
-    check(&saver).await;
+    check_saver(&saver, "pg-").await;
     db.drop_schema().await;
 }
 
 #[tokio::test]
-async fn history_pages_and_limits() {
+async fn setup_runs_once_when_started_together() {
+    let Some(db) = TestDb::new().await else { return };
+    let savers: Vec<PostgresSaver> =
+        (0..4).map(|_| PostgresSaver::from_pool(db.pool.clone())).collect();
+    let results = futures::future::join_all(savers.iter().map(PostgresSaver::setup)).await;
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    let client = db.pool.get().await.unwrap();
+    let versions: Vec<i32> = client
+        .query("SELECT v FROM checkpoint_migrations ORDER BY v", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(versions, (0..10).collect::<Vec<_>>());
+    drop(client);
+    db.drop_schema().await;
+}
+
+#[tokio::test]
+async fn input_is_checked() {
     let Some(db) = TestDb::new().await else { return };
     let saver = PostgresSaver::from_pool(db.pool.clone());
     saver.setup().await.unwrap();
-    let key = ThreadKey::root("history").unwrap();
-    for i in 0..5 {
-        saver.put(&key, &checkpoint(&format!("c{i}"))).await.unwrap();
-    }
-    let ids = |found: Vec<SavedCheckpoint>| {
-        found.into_iter().map(|s| s.checkpoint.id).collect::<Vec<_>>()
-    };
-    assert_eq!(ids(saver.list_before(&key, Some("c3"), 2).await.unwrap()), ["c2", "c1"]);
-    assert_eq!(ids(saver.list_before(&key, Some("c1"), 10).await.unwrap()), ["c0"]);
-    assert!(saver.list_before(&key, Some("missing"), 10).await.unwrap().is_empty());
+    let config = CheckpointConfig::new("checks");
+    let checkpoint = checkpoint_with(json!({"a": 1}));
+    let meta = metadata(Source::Input, -1, "");
 
-    // Duplicate identifiers, oversize keys and NUL are refused.
-    assert!(saver.put(&key, &checkpoint("c0")).await.is_err());
-    let long = ThreadKey { thread_id: "x".repeat(256), namespace: String::new() };
-    assert!(saver.put(&long, &checkpoint("z")).await.is_err());
-    assert!(saver.get(&long, None).await.unwrap().is_none());
-    let mut nul = checkpoint("nul");
-    nul.state = json!("a\u{0}b");
-    assert!(matches!(saver.put(&key, &nul).await, Err(langchain_core::Error::InvalidInput(_))));
+    // Oversize keys are refused when writing and find nothing when reading.
+    let long = CheckpointConfig::new("x".repeat(256));
+    let refused = saver.put(&long, &checkpoint, &meta, &checkpoint.channel_versions).await;
+    assert!(matches!(refused, Err(langchain_core::Error::InvalidInput(_))));
+    assert!(saver.get_tuple(&long).await.unwrap().is_none());
+    assert!(saver.list(Some(&long), &ListOptions::default()).await.unwrap().is_empty());
+
+    // JSONB cannot hold NUL: metadata with it is refused, text channel
+    // values with it are stored as blobs instead of inline.
+    let mut nul_meta = meta.clone();
+    nul_meta.extra.insert("user".into(), json!("a\u{0}b"));
+    let refused = saver.put(&config, &checkpoint, &nul_meta, &checkpoint.channel_versions).await;
+    assert!(matches!(refused, Err(langchain_core::Error::InvalidInput(_))));
+    let text = checkpoint_with(json!({"t": "a\u{0}b"}));
+    let saved = saver.put(&config, &text, &meta, &text.channel_versions).await.unwrap();
+    assert_eq!(saver.get_tuple(&saved).await.unwrap().unwrap().checkpoint, text);
+    let nul_channel = saver.put_writes(&saved, &[("a\u{0}".into(), json!(1))], "t", "").await;
+    assert!(matches!(nul_channel, Err(langchain_core::Error::InvalidInput(_))));
+    let no_id = saver.put_writes(&config, &[("a".into(), json!(1))], "t", "").await;
+    assert!(no_id.is_err());
     db.drop_schema().await;
 }
 
 #[tokio::test]
 async fn survives_a_new_pool() {
     let Some(db) = TestDb::new().await else { return };
-    let key = ThreadKey::root("t").unwrap();
+    let config = CheckpointConfig::new("t");
     let saver = PostgresSaver::from_pool(db.pool.clone());
     saver.setup().await.unwrap();
-    saver.put(&key, &checkpoint("1")).await.unwrap();
+    let checkpoint = checkpoint_with(json!({"a": {"nested": [1, 2]}}));
+    let meta = metadata(Source::Input, -1, "");
+    let saved = saver.put(&config, &checkpoint, &meta, &checkpoint.channel_versions).await.unwrap();
+    saver.put_writes(&saved, &[("a".into(), json!(2))], "task", "~p").await.unwrap();
     let again = PostgresSaver::from_pool(db.pool.clone());
-    assert!(again.get(&key, None).await.unwrap().is_some());
+    let tuple = again.get_tuple(&config).await.unwrap().unwrap();
+    assert_eq!(tuple.checkpoint, checkpoint);
+    assert_eq!(tuple.metadata, meta);
+    assert_eq!(tuple.pending_writes, [("task".into(), "a".into(), json!(2))]);
     db.drop_schema().await;
 }

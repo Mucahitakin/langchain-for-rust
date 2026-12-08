@@ -3,14 +3,14 @@
 use std::borrow::Cow;
 
 use langchain_core::language_models::{ChatRequest, ToolChoice};
-use langchain_core::messages::ImageSource;
+use langchain_core::messages::DataContent;
 use langchain_core::tools::ToolDefinition;
 use langchain_core::{ContentBlock, Error, Message, Result};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::compat::reasoning_text;
-use crate::{Compatibility, DEFER_LOADING, SERVER_TOOLS};
+use crate::{Compatibility, DEFER_LOADING, MediaFormat, SERVER_TOOLS};
 
 /// Fields the request sets itself, which extra body fields may not replace.
 pub(crate) const RESERVED_FIELDS: &[&str] = &[
@@ -72,6 +72,9 @@ struct WireTool<'a> {
     /// Leaves the tool out of the prompt until the model finds it with tool search.
     #[serde(skip_serializing_if = "Option::is_none")]
     defer_loading: Option<bool>,
+    /// Tool extras the server takes, at the top level of the tool object.
+    #[serde(flatten)]
+    extras: Map<String, Value>,
 }
 
 /// Provider options this crate understands; see the crate documentation.
@@ -130,7 +133,23 @@ struct WireMessage<'a> {
 #[serde(untagged)]
 enum Content<'a> {
     Text(Cow<'a, str>),
-    Parts(Vec<Part<'a>>),
+    Parts(Vec<WirePart<'a>>),
+}
+
+/// A content part, with the prompt cache breakpoint LangChain's `ChatOpenAI`
+/// copies from a data block's extras.
+#[derive(Serialize)]
+struct WirePart<'a> {
+    #[serde(flatten)]
+    part: Part<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_breakpoint: Option<&'a Value>,
+}
+
+impl<'a> From<Part<'a>> for WirePart<'a> {
+    fn from(part: Part<'a>) -> Self {
+        Self { part, prompt_cache_breakpoint: None }
+    }
 }
 
 #[derive(Serialize)]
@@ -138,11 +157,32 @@ enum Content<'a> {
 enum Part<'a> {
     Text { text: &'a str },
     ImageUrl { image_url: ImageUrl<'a> },
+    InputAudio { input_audio: InputAudio<'a> },
+    File { file: WireFile<'a> },
+    VideoUrl { video_url: ImageUrl<'a> },
 }
 
 #[derive(Serialize)]
 struct ImageUrl<'a> {
     url: Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<&'a Value>,
+}
+
+#[derive(Serialize)]
+struct InputAudio<'a> {
+    data: &'a str,
+    format: &'a str,
+}
+
+#[derive(Serialize)]
+struct WireFile<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_data: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filename: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -171,10 +211,20 @@ impl<'a> WireRequest<'a> {
             .tools
             .iter()
             .map(|function| {
+                let extras: Map<String, Value> = request
+                    .extras_of(&function.name)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(key, _)| compat.tool_extras.contains(&key.as_str()))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                let deferred = extra.deferred.contains(&function.name.as_str());
                 AnyTool::Function(WireTool {
                     r#type: "function",
                     function,
-                    defer_loading: extra.deferred.contains(&function.name.as_str()).then_some(true),
+                    defer_loading: (deferred && !extras.contains_key("defer_loading"))
+                        .then_some(true),
+                    extras,
                 })
             })
             .collect();
@@ -202,7 +252,9 @@ impl<'a> WireRequest<'a> {
                 Some(json!({"type": "json_object"}))
             }
         };
-        messages.extend(request.messages.iter().map(|m| wire_message(m, compat)));
+        for message in &request.messages {
+            messages.push(wire_message(message, compat)?);
+        }
         let mut tool_choice = request.tool_choice.as_ref().and_then(|c| tool_choice(c, compat));
         let tool_choice_option = if compat.tool_choice_option {
             tool_choice.take_if(|choice| choice.is_string())
@@ -249,21 +301,21 @@ fn plain<'a>(role: &'static str, text: Cow<'a, str>) -> WireMessage<'a> {
     }
 }
 
-fn wire_message<'a>(message: &'a Message, compat: &Compatibility) -> WireMessage<'a> {
-    let mut wire = wire_message_body(message, compat);
+fn wire_message<'a>(message: &'a Message, compat: &Compatibility) -> Result<WireMessage<'a>> {
+    let mut wire = wire_message_body(message, compat)?;
     if compat.message_names && !matches!(message, Message::Tool(_)) {
         wire.name = message.name();
     }
-    wire
+    Ok(wire)
 }
 
-fn wire_message_body<'a>(message: &'a Message, compat: &Compatibility) -> WireMessage<'a> {
-    match message {
+fn wire_message_body<'a>(message: &'a Message, compat: &Compatibility) -> Result<WireMessage<'a>> {
+    Ok(match message {
         Message::System { content, .. } => plain("system", content.into()),
         Message::Human { content, .. } => match content.as_slice() {
             [ContentBlock::Text { text }] => plain("user", text.into()),
             blocks => WireMessage {
-                content: Some(Content::Parts(blocks.iter().filter_map(part).collect())),
+                content: Some(Content::Parts(parts(blocks, compat)?)),
                 ..plain("user", "".into())
             },
         },
@@ -281,17 +333,84 @@ fn wire_message_body<'a>(message: &'a Message, compat: &Compatibility) -> WireMe
         }
         Message::Tool(result) => {
             // This API has no error flag, so the failure goes into the text.
-            let text = if result.is_error {
-                format!("Error: {}", result.content).into()
+            let content = if result.is_multimodal() {
+                // List content goes as content parts, as in LangChain.
+                let mut parts = Vec::with_capacity(result.content_blocks.len() + 1);
+                if result.is_error {
+                    parts.push(Part::Text { text: "Error: " }.into());
+                }
+                parts.extend(self::parts(&result.content_blocks, compat)?);
+                if compat.tool_content_as_json {
+                    Content::Text(python_json(&parts)?.into())
+                } else {
+                    Content::Parts(parts)
+                }
+            } else if result.is_error {
+                Content::Text(format!("Error: {}", result.content).into())
             } else {
-                Cow::from(&result.content)
+                Content::Text(Cow::from(&result.content))
             };
             WireMessage {
+                content: Some(content),
                 tool_call_id: Some(compat.tool_call_id(&result.tool_call_id)),
                 name: compat.tool_message_names.then_some(result.name.as_str()),
-                ..plain("tool", text)
+                ..plain("tool", "".into())
             }
         }
+    })
+}
+
+/// `value` as Python's `json.dumps` writes it: `", "` and `": "` between
+/// items, and non-ASCII characters escaped.
+fn python_json(value: &impl Serialize) -> Result<String> {
+    let mut out = Vec::new();
+    let mut serializer = serde_json::Serializer::with_formatter(&mut out, PythonFormatter);
+    value.serialize(&mut serializer).map_err(|e| Error::InvalidInput(e.to_string()))?;
+    String::from_utf8(out).map_err(|e| Error::InvalidInput(e.to_string()))
+}
+
+struct PythonFormatter;
+
+impl serde_json::ser::Formatter for PythonFormatter {
+    fn begin_array_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        if first { Ok(()) } else { writer.write_all(b", ") }
+    }
+
+    fn begin_object_key<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        if first { Ok(()) } else { writer.write_all(b", ") }
+    }
+
+    fn begin_object_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        writer.write_all(b": ")
+    }
+
+    fn write_string_fragment<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> std::io::Result<()> {
+        for c in fragment.chars() {
+            if c.is_ascii() {
+                writer.write_all(&[c as u8])?;
+            } else {
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    write!(writer, "\\u{unit:04x}")?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -307,19 +426,126 @@ fn echoed_reasoning(blocks: &[ContentBlock], compat: &Compatibility) -> Option<M
     found.then(|| Map::from_iter([(field.to_owned(), Value::String(text))]))
 }
 
-fn part(block: &ContentBlock) -> Option<Part<'_>> {
-    match block {
-        ContentBlock::Text { text } => Some(Part::Text { text }),
-        ContentBlock::Image { source } => {
-            let url = match source {
-                ImageSource::Url { url } => Cow::from(url),
-                ImageSource::Base64 { media_type, data } => {
-                    format!("data:{media_type};base64,{data}").into()
-                }
-            };
-            Some(Part::ImageUrl { image_url: ImageUrl { url } })
+/// The content parts of these blocks; blocks other than text and data are
+/// left out.
+fn parts<'a>(blocks: &'a [ContentBlock], compat: &Compatibility) -> Result<Vec<WirePart<'a>>> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        if let Some(part) = part(block, compat)? {
+            let breakpoint = block
+                .data()
+                .filter(|_| compat.prompt_cache_breakpoints)
+                .and_then(|data| data.extras.get("prompt_cache_breakpoint"));
+            out.push(WirePart { part, prompt_cache_breakpoint: breakpoint });
         }
-        _ => None,
+    }
+    Ok(out)
+}
+
+/// A content block as LangChain's `convert_to_openai_data_block` (or, for
+/// OpenRouter, `ChatOpenRouter`'s `_format_message_content`) sends it.
+fn part<'a>(block: &'a ContentBlock, compat: &Compatibility) -> Result<Option<Part<'a>>> {
+    let invalid =
+        |message: &str| Err(Error::InvalidInput(format!("{}: {message}", compat.provider)));
+    let openrouter = compat.media == MediaFormat::OpenRouter;
+    Ok(Some(match block {
+        ContentBlock::Text { text } => Part::Text { text },
+        ContentBlock::Image(data) => Part::ImageUrl { image_url: image_url(data, compat)? },
+        ContentBlock::Video(data) if openrouter => {
+            let url = if let Some(url) = &data.url {
+                Cow::from(url)
+            } else if let Some(base64) = &data.base64 {
+                let mime = data.mime_type.as_deref().unwrap_or("video/mp4");
+                format!("data:{mime};base64,{base64}").into()
+            } else {
+                return invalid("Video block must have either 'url' or 'base64' data.");
+            };
+            Part::VideoUrl { video_url: ImageUrl { url, detail: None } }
+        }
+        ContentBlock::File(data) if openrouter => {
+            let file_data = if let Some(url) = &data.url {
+                Cow::from(url)
+            } else if let Some(base64) = &data.base64 {
+                let mime = data.mime_type.as_deref().unwrap_or("application/octet-stream");
+                format!("data:{mime};base64,{base64}").into()
+            } else if data.file_id.is_some() {
+                return invalid("OpenRouter does not support file IDs.");
+            } else {
+                return invalid("File block must have either 'url' or 'base64' data.");
+            };
+            Part::File {
+                file: WireFile {
+                    file_data: Some(file_data),
+                    file_id: None,
+                    filename: data.filename(),
+                },
+            }
+        }
+        ContentBlock::File(data) => {
+            let file = if let Some(base64) = &data.base64 {
+                let Some(mime) = &data.mime_type else {
+                    return invalid("mime_type is required for base64 file data.");
+                };
+                WireFile {
+                    file_data: Some(format!("data:{mime};base64,{base64}").into()),
+                    file_id: None,
+                    // OpenAI may require a filename; LangChain sets this placeholder.
+                    filename: Some(data.filename().unwrap_or("LC_AUTOGENERATED")),
+                }
+            } else if let Some(file_id) = &data.file_id {
+                WireFile { file_data: None, file_id: Some(file_id), filename: None }
+            } else if data.url.is_some() {
+                return invalid("OpenAI Chat Completions does not support file URLs.");
+            } else {
+                return invalid("Keys base64, url, or file_id required for file blocks.");
+            };
+            Part::File { file }
+        }
+        ContentBlock::Audio(data) => {
+            let (Some(base64), Some(mime)) = (&data.base64, &data.mime_type) else {
+                return invalid("Key base64 (with mime_type) is required for audio blocks.");
+            };
+            let format = mime.rsplit('/').next().unwrap_or(mime);
+            Part::InputAudio { input_audio: InputAudio { data: base64, format } }
+        }
+        other @ (ContentBlock::Video(_) | ContentBlock::PlainText(_)) => {
+            return invalid(&format!("Block of type {} is not supported.", other.type_name()));
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// LangChain's `convert_to_openai_image_block`.
+fn image_url<'a>(data: &'a DataContent, compat: &Compatibility) -> Result<ImageUrl<'a>> {
+    let url = if let Some(url) = &data.url {
+        Cow::from(url)
+    } else if let Some(base64) = &data.base64 {
+        let Some(mime) = &data.mime_type else {
+            return Err(Error::InvalidInput(format!(
+                "{}: mime_type key is required for base64 data.",
+                compat.provider
+            )));
+        };
+        format!("data:{mime};base64,{base64}").into()
+    } else {
+        return Err(Error::InvalidInput(format!(
+            "{}: Unsupported source type. Only 'url' and 'base64' are supported.",
+            compat.provider
+        )));
+    };
+    let detail = data.extras.get("detail").filter(|d| is_truthy(d));
+    Ok(ImageUrl { url, detail })
+}
+
+/// Python truthiness of a JSON value.
+fn is_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0),
     }
 }
 
