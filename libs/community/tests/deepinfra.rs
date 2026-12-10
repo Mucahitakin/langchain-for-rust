@@ -65,3 +65,40 @@ async fn embeds() {
             .unwrap();
     check_embeddings(&embeddings, &server, "BAAI/bge-m3").await;
 }
+
+#[tokio::test]
+async fn structured_output_is_base_chat_models() {
+    use langchain_core::language_models::StructuredOutputMethod as M;
+    let server = serve("/chat/completions", Some(KEY), structured_reply()).await;
+    let model: std::sync::Arc<dyn ChatModel> = std::sync::Arc::new(model(&server));
+    // Every method is function calling with `tool_choice="any"`.
+    for method in [None, Some(M::JsonMode), Some(M::JsonSchema)] {
+        let (parsed, body) = structured_call(model.clone(), &server, method, None).await.unwrap();
+        assert_eq!(parsed, json!({"a": 1}));
+        // `ChatDeepInfra` sends `BaseChatModel`'s `tool_choice="any"` raw.
+        assert_eq!(body["tool_choice"], "any");
+        assert!(body.get("response_format").is_none());
+        assert!(body.get("parallel_tool_calls").is_none());
+    }
+}
+
+#[tokio::test]
+async fn tool_choice_strings_go_out_as_they_are() {
+    use langchain_core::language_models::ToolChoice;
+    let server = serve("/chat/completions", Some(KEY), text_reply("ok")).await;
+    let model = model(&server);
+    let tool = tools::ToolDefinition {
+        name: "t".into(),
+        description: "d".into(),
+        parameters: json!({"type": "object"}),
+    };
+    for choice in [ToolChoice::Required, ToolChoice::Any] {
+        let request = ChatRequest::new(vec![Message::human("h")])
+            .with_tools(vec![tool.clone()])
+            .with_tool_choice(choice);
+        model.generate(&request).await.unwrap();
+    }
+    // `ChatDeepInfra.bind_tools` passes `tool_choice` on unchanged.
+    assert_eq!(sent(&server, 0).await["tool_choice"], "required");
+    assert_eq!(sent(&server, 1).await["tool_choice"], "any");
+}

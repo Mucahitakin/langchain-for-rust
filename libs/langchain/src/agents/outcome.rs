@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{AgentState, ApprovalRequest};
+use super::{AgentState, HitlRequest, ToolApprovalRequest};
 
 /// Why a run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,11 +16,15 @@ use super::{AgentState, ApprovalRequest};
 pub enum Finish {
     /// The model gave a final answer.
     Completed,
-    /// The reply hit the output token cap. Its tool calls were not run.
+    /// The last reply hit the output token cap and called no tools. Tool
+    /// calls of such a reply run, as in LangChain.
     Truncated,
-    /// The model declined. Its tool calls were not run.
+    /// The model declined in its last reply and called no tools. Tool calls
+    /// of such a reply run, as in LangChain.
     Refused,
-    /// The model was still calling tools after the allowed number of turns.
+    /// The model was still calling tools after
+    /// [`AgentLimits::max_turns`](super::AgentLimits::max_turns) turns, a
+    /// limit only set explicitly.
     TurnLimit,
     /// The token budget was used up.
     TokenLimit,
@@ -50,7 +54,7 @@ impl AgentOutcome {
 
     /// Tokens used since the last user input, including by subagents.
     pub fn usage(&self) -> Usage {
-        self.state.run.usage
+        self.state.run.usage.clone()
     }
 
     /// Text of the last model reply.
@@ -89,10 +93,23 @@ impl AgentOutcome {
         self.state.structured_response_name()
     }
 
-    /// Open requests to approve tool calls, by interrupt identifier.
-    pub fn approvals(&self) -> Vec<(String, ApprovalRequest)> {
+    /// Open requests to review the tool calls of a model reply
+    /// ([`InterruptMode::Batched`](super::InterruptMode::Batched)), by
+    /// interrupt identifier; answer them with
+    /// [`Agent::decide`](super::Agent::decide).
+    pub fn approvals(&self) -> Vec<(String, HitlRequest)> {
+        let parse =
+            |open: &Interrupt| Some((open.id.clone(), HitlRequest::deserialize(&open.value).ok()?));
+        self.interrupts.iter().filter_map(parse).collect()
+    }
+
+    /// Open requests to review single tool calls
+    /// ([`InterruptMode::PerCall`](super::InterruptMode::PerCall)), by
+    /// interrupt identifier; answer them with
+    /// [`Agent::decide_each`](super::Agent::decide_each).
+    pub fn tool_approvals(&self) -> Vec<(String, ToolApprovalRequest)> {
         let parse = |open: &Interrupt| {
-            Some((open.id.clone(), ApprovalRequest::deserialize(&open.value).ok()?))
+            Some((open.id.clone(), ToolApprovalRequest::deserialize(&open.value).ok()?))
         };
         self.interrupts.iter().filter_map(parse).collect()
     }

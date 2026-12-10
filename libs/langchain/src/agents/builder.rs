@@ -6,23 +6,30 @@ use std::sync::Arc;
 
 use langchain_core::tools::{Tool, ToolLimits};
 use langchain_core::utils::OutputSchema;
-use langchain_core::{ChatModel, Error, Result};
+use langchain_core::{ChatModel, Error, Message, Result};
 use langgraph::{CheckpointSaver, CompileOptions, Store, StreamTransformerFactory};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::approval::{ApprovalMode, DecisionKind, InterruptMode};
-use super::middleware::Middleware;
+use super::middleware::{HumanInTheLoop, InterruptOnConfig, Middleware};
 use super::nodes::{self, Parts};
-use super::structured::{ResponseFormat, Structured};
+use super::structured::{ResponseFormat, StructuredSetup};
 use super::typed_state;
 use super::{Agent, AgentTool, PlainTool, StateSchema, ToolApprover};
 
 /// Bounds on a run.
+///
+/// By default only the number of tools running at once is bounded: like
+/// LangChain's `create_agent`, a run goes on until the model stops calling
+/// tools or the graph's step limit (`recursion_limit`, 9 999 for agents)
+/// is reached.
 #[derive(Debug, Clone, Copy)]
 pub struct AgentLimits {
-    /// Most model calls.
+    /// Most model calls; [`usize::MAX`], the default, for no limit. LangChain
+    /// has no such limit; [`ModelCallLimit`](super::middleware::ModelCallLimit)
+    /// is its way to set one.
     pub max_turns: usize,
     /// No further model call starts once this many tokens were used.
     pub max_total_tokens: Option<u64>,
@@ -32,7 +39,7 @@ pub struct AgentLimits {
 
 impl Default for AgentLimits {
     fn default() -> Self {
-        Self { max_turns: 10, max_total_tokens: None, max_parallel_tools: 8 }
+        Self { max_turns: usize::MAX, max_total_tokens: None, max_parallel_tools: 8 }
     }
 }
 
@@ -41,7 +48,7 @@ impl Default for AgentLimits {
 #[must_use]
 pub struct AgentBuilder {
     model: Arc<dyn ChatModel>,
-    system: Option<String>,
+    system: Option<Message>,
     tools: Vec<Arc<dyn AgentTool>>,
     tool_limits: ToolLimits,
     middleware: Vec<Arc<dyn Middleware>>,
@@ -84,9 +91,24 @@ impl AgentBuilder {
         self
     }
 
-    /// Sets the system prompt. It is not part of the saved conversation.
+    /// Sets the system prompt, Python's `system_prompt` as a string: a system
+    /// message with this text, sent before the conversation of every model
+    /// call (even if empty, as in Python). It is not part of the saved
+    /// conversation.
     pub fn system(mut self, text: impl Into<String>) -> Self {
-        self.system = Some(text.into());
+        self.system = Some(Message::system(text));
+        self
+    }
+
+    /// Sets the system message, Python's `system_prompt` as a
+    /// `SystemMessage`, for example one made of content blocks with
+    /// Anthropic's `cache_control` (see [`Message::system_blocks`]). Another
+    /// kind of message becomes a system message with its text.
+    pub fn system_message(mut self, message: Message) -> Self {
+        self.system = Some(match message {
+            system @ Message::System { .. } => system,
+            other => Message::system(other.text()),
+        });
         self
     }
 
@@ -123,7 +145,13 @@ impl AgentBuilder {
         self
     }
 
-    /// Requires approval for every call of these tools.
+    /// Requires approval for every call of these tools, LangChain's
+    /// `HumanInTheLoopMiddleware(interrupt_on={name: True})`. Without an
+    /// [`approver`](Self::approver) the run pauses through an interrupt, as
+    /// with [`approve_by_interrupt`](Self::approve_by_interrupt), which needs
+    /// a checkpointer: the agent then gets a
+    /// [`HumanInTheLoop`] middleware, the outermost, with the default
+    /// description and edit notice. Add one yourself for other settings.
     pub fn approve_tools<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> Self {
         for name in names {
             self.approve_tools.insert(name.to_owned(), DecisionKind::all());
@@ -140,15 +168,24 @@ impl AgentBuilder {
         self
     }
 
-    /// Lets code approve calls that need it. Without this or
-    /// [`approve_by_interrupt`](Self::approve_by_interrupt) they are denied.
+    /// Lets code approve calls that need it instead of a person. Without
+    /// it, calls of the tools named with [`approve_tools`](Self::approve_tools)
+    /// or [`approve_tool_with`](Self::approve_tool_with) pause the run
+    /// through an interrupt, as in LangChain; calls of tools that only ask
+    /// for approval themselves ([`AgentTool::requires_approval`]) are denied
+    /// unless approval is through an interrupt.
     pub fn approver(mut self, approver: Arc<dyn ToolApprover>) -> Self {
         self.approval = ApprovalMode::Ask(approver);
         self
     }
 
-    /// Pauses the run when calls need approval. Requires a checkpointer, here or
-    /// in the agent this one is part of. See [`Agent::decide`].
+    /// Pauses the run when calls need approval, through a [`HumanInTheLoop`]
+    /// middleware added as the outermost one, which asks about the tools
+    /// named with [`approve_tools`](Self::approve_tools) or
+    /// [`approve_tool_with`](Self::approve_tool_with) and the calls of tools
+    /// that ask for approval themselves ([`AgentTool::requires_approval`]).
+    /// Requires a checkpointer, here or in the agent this one is part of. See
+    /// [`Agent::decide`].
     pub fn approve_by_interrupt(mut self) -> Self {
         self.approval = ApprovalMode::Interrupt(InterruptMode::Batched);
         self
@@ -172,7 +209,7 @@ impl AgentBuilder {
     /// [`response_format`](Self::response_format) with
     /// [`ResponseFormat::Provider`].
     pub fn output_schema(self, schema: OutputSchema) -> Self {
-        self.response_format(ResponseFormat::Provider(schema))
+        self.response_format(ResponseFormat::Provider(schema.into()))
     }
 
     /// Asks for a structured final answer; read it with
@@ -290,7 +327,60 @@ impl AgentBuilder {
             let declared = declared.clone().map_err(Error::Config)?;
             state_schema.merge(&declared, "the agent", &mut owners)?;
         }
-        for (index, middleware) in self.middleware.iter().enumerate() {
+        let mut middleware = self.middleware;
+        // Python's `available_tools = middleware_tools + regular_tools`: the
+        // tools of the middleware, in its order, then the agent's own.
+        let mut all = Vec::new();
+        for middleware in &middleware {
+            all.extend(middleware.tools()?);
+        }
+        all.extend(self.tools);
+        let known = |name: &String| all.iter().any(|tool| tool.definition().name == *name);
+        if let Some(name) = self.approve_tools.keys().find(|name| !known(name)) {
+            return Err(Error::Config(format!("there is no tool `{name}` to approve")));
+        }
+        // Like `HumanInTheLoopMiddleware(interrupt_on=...)`: naming tools to
+        // approve without an approver asks a person through an interrupt.
+        let approval = match self.approval {
+            ApprovalMode::Deny if !self.approve_tools.is_empty() => {
+                ApprovalMode::Interrupt(InterruptMode::Batched)
+            }
+            other => other,
+        };
+        let mut approve_tools = self.approve_tools;
+        // A `HumanInTheLoop` the caller added asks instead: a second one would
+        // share its name, which Python refuses.
+        let own_hitl = "HumanInTheLoopMiddleware";
+        let has_hitl = middleware.iter().any(|middleware| middleware.name() == own_hitl);
+        if has_hitl && !approve_tools.is_empty() {
+            return Err(Error::Config(format!(
+                "the agent already has a `{own_hitl}`: name the tools to approve in its \
+                 `interrupt_on` instead of with `approve_tools`"
+            )));
+        }
+        if let ApprovalMode::Interrupt(mode) = &approval
+            && !has_hitl
+        {
+            let mut interrupt_on: Vec<(String, InterruptOnConfig)> =
+                std::mem::take(&mut approve_tools)
+                    .into_iter()
+                    .map(|(name, allowed)| (name, InterruptOnConfig::new(allowed)))
+                    .collect();
+            // Tools that ask for approval themselves are asked about when they do.
+            for tool in &all {
+                let name = tool.definition().name.clone();
+                if interrupt_on.iter().any(|(known, _)| *known == name) {
+                    continue;
+                }
+                let tool = Arc::clone(tool);
+                let config = InterruptOnConfig::all()
+                    .with_when(move |request| tool.requires_approval(&request.call.args));
+                interrupt_on.push((name, config));
+            }
+            let hitl = HumanInTheLoop::new(interrupt_on)?.interrupt_mode(*mode);
+            middleware.insert(0, Arc::new(hitl));
+        }
+        for (index, middleware) in middleware.iter().enumerate() {
             if let Some(declared) = middleware.state_schema()? {
                 state_schema.merge(
                     &declared,
@@ -299,22 +389,24 @@ impl AgentBuilder {
                 )?;
             }
         }
-        let mut all = self.tools;
-        for middleware in &self.middleware {
-            all.extend(middleware.tools()?);
-        }
         let mut tools: BTreeMap<String, Arc<dyn AgentTool>> = BTreeMap::new();
+        // The order of Python's `ToolNode.tools_by_name`.
+        let mut tool_order = Vec::new();
         for tool in all {
             tool.definition().validate()?;
             let name = tool.definition().name.clone();
             if tools.insert(name.clone(), tool).is_some() {
                 return Err(Error::Config(format!("two tools are named `{name}`")));
             }
+            tool_order.push(name);
         }
-        if let Some(name) = self.approve_tools.keys().find(|name| !tools.contains_key(*name)) {
-            return Err(Error::Config(format!("there is no tool `{name}` to approve")));
-        }
-        let layout = nodes::Layout::new(&self.middleware, &self.approval, !tools.is_empty())?;
+        // Python's `create_agent` makes a `ToolNode` when there are tools or
+        // some middleware wraps tool calls.
+        let wraps = middleware.iter().any(|middleware| middleware.hooks().wrap_tool_call);
+        let names: std::collections::BTreeSet<&str> = tools.keys().map(String::as_str).collect();
+        let structured = StructuredSetup::new(self.response_format, &names)?;
+        let layout =
+            nodes::Layout::new(&middleware, !tools.is_empty() || wraps, structured.has_tools())?;
         let names = layout.nodes();
         let steps = self.options.interrupt_before.iter().chain(&self.options.interrupt_after);
         if let Some(step) = steps.into_iter().find(|step| !names.contains(step)) {
@@ -325,26 +417,28 @@ impl AgentBuilder {
         }
         // Python's `_dedupe_transformers`: by identity, in order.
         let mut options = self.options;
-        let declared = self.middleware.iter().flat_map(|middleware| middleware.transformers());
+        let declared = middleware.iter().flat_map(|middleware| middleware.transformers());
         for factory in declared.chain(self.transformers) {
             if !options.transformers.iter().any(|known| Arc::ptr_eq(known, &factory)) {
                 options.transformers.push(factory);
             }
         }
-        let names = tools.keys().map(String::as_str).collect();
-        let structured = Structured::resolve(self.response_format, &*self.model, &names)?;
         let parts = Parts {
             model: self.model,
-            system: self.system.into_iter().collect(),
-            // In a stable order, which keeps provider prompt caches valid.
-            definitions: tools.values().map(|tool| tool.definition().clone()).collect(),
+            system: self.system,
+            // In the order they were given, as Python binds them.
+            definitions: tool_order
+                .iter()
+                .filter_map(|name| tools.get(name))
+                .map(|tool| tool.definition().clone())
+                .collect(),
             tools,
+            tool_order,
             tool_limits: self.tool_limits,
-            middleware: self.middleware,
-            approval: self.approval,
-            approve_tools: self.approve_tools,
+            middleware,
+            approval,
+            approve_tools,
             limits: self.limits,
-            response_tools: structured.tools(),
             structured,
             context_schema: self.context_schema,
             name: self.name.clone(),
@@ -354,6 +448,7 @@ impl AgentBuilder {
         Ok(Agent {
             graph,
             max_parallel_tools: self.limits.max_parallel_tools,
+            visibility: Arc::new(super::agent::Visibility::new(&state_schema)),
             state_schema: Arc::new(state_schema),
             name: self.name,
         })

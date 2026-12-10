@@ -62,9 +62,9 @@ fn join(turn: &mut AiMessage, next: AiMessage) {
     turn.id = next.id.or(turn.id.take());
     turn.model = next.model.or(turn.model.take());
     turn.stop_reason = next.stop_reason;
-    turn.usage = match (turn.usage, next.usage) {
+    turn.usage = match (turn.usage.take(), next.usage) {
         (Some(mut usage), Some(more)) => {
-            usage.accumulate(more);
+            usage.accumulate(&more);
             Some(usage)
         }
         (usage, more) => usage.or(more),

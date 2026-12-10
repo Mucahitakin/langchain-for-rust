@@ -70,7 +70,7 @@ pub(crate) fn transform(
 pub(crate) fn mode_of(kind: &EventKind) -> Option<StreamMode> {
     Some(match kind {
         EventKind::State(_) => StreamMode::Values,
-        EventKind::Update(_) => StreamMode::Updates,
+        EventKind::Update(_) | EventKind::CachedUpdate(_) => StreamMode::Updates,
         EventKind::Message(_) => StreamMode::Messages,
         EventKind::Custom(_) => StreamMode::Custom,
         EventKind::Started | EventKind::Failed(_) | EventKind::Ended => StreamMode::Tasks,

@@ -193,6 +193,7 @@ mod tests {
             content_blocks: Vec::new(),
             is_error: false,
             artifact: None,
+            ..ToolMessage::default()
         })
     }
 

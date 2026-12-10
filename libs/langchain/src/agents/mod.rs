@@ -18,9 +18,10 @@ mod structured;
 mod tool;
 mod typed_state;
 
-pub use agent::{AGENT_STEP_LIMIT, Agent, create_agent, create_agent_from};
+pub use agent::{AGENT_STEP_LIMIT, Agent, ConfiguredAgent, create_agent, create_agent_from};
 pub use approval::{
-    Approval, ApprovalCall, ApprovalRequest, Decision, DecisionKind, InterruptMode, ToolApprover,
+    Action, ActionRequest, Approval, Decision, DecisionKind, HitlRequest, HitlResponse,
+    InterruptMode, ReviewConfig, ToolApprovalRequest, ToolApprover,
 };
 pub use builder::{AgentBuilder, AgentLimits};
 pub use multi_agent::{
@@ -29,6 +30,9 @@ pub use multi_agent::{
 pub use outcome::{AgentOutcome, Finish};
 pub use router::{Classification, RouteResult, Router, router_classifications, router_results};
 pub use state::{AgentState, AgentUpdate, Counters};
-pub use structured::{ResponseFormat, ResponseSchema, StructuredOutputError, ToolStrategy};
+pub use structured::{
+    FALLBACK_MODELS_WITH_STRUCTURED_OUTPUT, ProviderStrategy, ResponseFormat, ResponseSchema,
+    StructuredOutputError, ToolStrategy, supports_provider_strategy,
+};
 pub use tool::{AgentTool, FnAgentTool, PlainTool, ToolOutput, ToolRuntime};
-pub use typed_state::{RESERVED_STATE_KEYS, StateSchema};
+pub use typed_state::{Omit, RESERVED_STATE_KEYS, StateSchema};

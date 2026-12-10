@@ -126,7 +126,7 @@ impl PiiRedaction {
     fn redact_blocks(&self, content: &mut [ContentBlock], markers: &mut Markers) -> Result<()> {
         for block in content {
             match block {
-                ContentBlock::Text { text } => {
+                ContentBlock::Text { text, .. } => {
                     if let Cow::Owned(clean) = self.redact(text, markers)? {
                         *text = clean;
                     }
@@ -167,10 +167,11 @@ impl PiiRedaction {
 
     fn redact_message(&self, message: &mut Message, markers: &mut Markers) -> Result<()> {
         match message {
-            Message::System { content, .. } => {
+            Message::System { content, content_blocks, .. } => {
                 if let Cow::Owned(clean) = self.redact(content, markers)? {
                     *content = clean;
                 }
+                self.redact_blocks(content_blocks, markers)?;
             }
             Message::Human { content, .. } => self.redact_blocks(content, markers)?,
             Message::Ai(reply) => self.redact_blocks(&mut reply.content, markers)?,
@@ -182,6 +183,7 @@ impl PiiRedaction {
                     })
                 })?;
             }
+            Message::Remove(_) => {}
         }
         Ok(())
     }
@@ -225,7 +227,7 @@ impl Markers {
         }
         for block in &mut reply.content {
             match block {
-                ContentBlock::Text { text } => self.restore(text),
+                ContentBlock::Text { text, .. } => self.restore(text),
                 ContentBlock::ToolCall(call) => self.restore_value(&mut call.args),
                 ContentBlock::InvalidToolCall { args, .. } => self.restore(args),
                 _ => {}
@@ -249,10 +251,8 @@ impl Middleware for PiiRedaction {
             return next.run(request).await;
         }
         let mut markers = Markers::default();
-        for part in &mut request.system {
-            if let Cow::Owned(clean) = self.redact(part, &mut markers)? {
-                *part = clean;
-            }
+        if let Some(system) = &mut request.system_message {
+            self.redact_message(system, &mut markers)?;
         }
         for message in &mut request.chat.messages {
             self.redact_message(message, &mut markers)?;

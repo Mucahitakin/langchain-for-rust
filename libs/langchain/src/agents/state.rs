@@ -1,9 +1,9 @@
 //! What an agent remembers.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
-use langchain_core::{AiMessage, ContentBlock, Message, Result, ToolMessage, Usage};
-use langgraph::State;
+use langchain_core::{AiMessage, Message, Result, Usage};
+use langgraph::{State, add_messages_into, remove_all_messages};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -23,9 +23,14 @@ pub struct Counters {
 }
 
 impl Counters {
+    /// Whether nothing was counted.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
     pub(super) fn add(&mut self, other: &Self) {
         self.model_calls += other.model_calls;
-        self.usage.accumulate(other.usage);
+        self.usage.accumulate(&other.usage);
         for (tool, count) in &other.tool_calls {
             *self.tool_calls.entry(tool.clone()).or_default() += count;
         }
@@ -37,8 +42,11 @@ impl Counters {
 pub struct AgentState {
     /// The conversation, without the agent's own system prompt.
     pub messages: Vec<Message>,
-    /// Data kept by tools and middleware.
-    #[serde(default)]
+    /// Data kept by tools and middleware. Python's `UntrackedValue` fields
+    /// ([`RUN_COUNT_KEY`](super::middleware::RUN_COUNT_KEY)) are kept from
+    /// step to step but never saved, so they are empty again whenever a run
+    /// loads a checkpoint, as after an interrupt.
+    #[serde(default, serialize_with = "serialize_tracked")]
     pub data: BTreeMap<String, Value>,
     /// Work since the last user input.
     #[serde(default)]
@@ -85,58 +93,26 @@ impl AgentState {
     {
         typed_state::read(&self.data)
     }
-
-    /// Providers reject a call without a result. Calls can be left open when a
-    /// user writes something else instead of approving them.
-    fn close_open_calls(&mut self) {
-        let Some(index) = self.messages.iter().rposition(|m| matches!(m, Message::Ai(_))) else {
-            return;
-        };
-        let (Message::Ai(reply), rest) = (&self.messages[index], &self.messages[index + 1..])
-        else {
-            return;
-        };
-        let results: Vec<&str> = rest
-            .iter()
-            .map_while(|message| match message {
-                Message::Tool(result) => Some(result.tool_call_id.as_str()),
-                _ => None,
-            })
-            .collect();
-        // Results have to follow the calls directly.
-        let end = index + 1 + results.len();
-        let answered: HashSet<&str> = results.into_iter().collect();
-        let closed: Vec<Message> = reply
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                ContentBlock::ToolCall(call) => Some((&call.id, &call.name)),
-                ContentBlock::InvalidToolCall { id, name, .. } => Some((id, name)),
-                _ => None,
-            })
-            .filter(|(id, _)| !answered.contains(id.as_str()))
-            .map(|(id, name)| {
-                Message::Tool(ToolMessage {
-                    tool_call_id: id.clone(),
-                    name: name.clone(),
-                    content: "cancelled: this call was not run".into(),
-                    content_blocks: Vec::new(),
-                    is_error: true,
-                    artifact: None,
-                })
-            })
-            .collect();
-        self.messages.splice(end..end, closed);
-    }
 }
 
 /// A change to [`AgentState`].
+///
+/// [`messages`](Self::messages) are merged into the conversation with
+/// LangGraph's `add_messages` ([`langgraph::add_messages`]), as Python's
+/// `AgentState.messages` is: a message whose id is already in the
+/// conversation replaces it, a [`Message::Remove`] removes the message with
+/// its id (an error if there is none), one with the id
+/// [`REMOVE_ALL_MESSAGES`](langgraph::REMOVE_ALL_MESSAGES) removes every
+/// earlier message, and other messages are appended. Every message gets an
+/// id when it is added.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentUpdate {
-    /// Replaces the conversation, before `messages` are added.
+    /// Replaces the conversation, before `messages` are added; the same as
+    /// starting `messages` with
+    /// [`remove_all_messages`](langgraph::remove_all_messages)`()`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace_messages: Option<Vec<Message>>,
-    /// Added to the conversation.
+    /// Added to the conversation with `add_messages` semantics (see above).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<Message>,
     /// Merged into the data. An object is merged into an existing object field
@@ -152,6 +128,11 @@ pub struct AgentUpdate {
     /// Added to the counters.
     #[serde(default)]
     pub work: Counters,
+    /// Added to the [thread](AgentState::thread) counters only: work done
+    /// before a [`begin`](Self::begin) that [`merge`](Self::merge) combined
+    /// into this update, which does not count for the new run.
+    #[serde(default, skip_serializing_if = "Counters::is_empty")]
+    pub thread_work: Counters,
     /// Marks the run as ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish: Option<Finish>,
@@ -192,21 +173,49 @@ impl AgentUpdate {
             .try_fold(self, |update, (key, value)| update.set(key, value))
     }
 
-    /// Combines two updates into one with the same effect.
+    /// Combines two updates into one with the same effect as applying this
+    /// one and then `next`.
     pub fn merge(&mut self, next: Self) {
+        if next.begin {
+            // What `begin` resets: the run's counters and finish, and the
+            // data that belongs to a run. Work before it still counts for
+            // the thread.
+            let work = std::mem::take(&mut self.work);
+            self.thread_work.add(&work);
+            self.finish = None;
+            for key in RUN_KEYS {
+                self.data.remove(key);
+                self.replace_data.remove(key);
+            }
+            self.begin = true;
+        }
         if next.replace_messages.is_some() {
             self.replace_messages = next.replace_messages;
             self.messages.clear();
         }
         self.messages.extend(next.messages);
         for (key, value) in next.data {
+            if !value.is_object() {
+                // Applied, it is set whatever was there.
+                self.replace_data.remove(&key);
+                self.data.insert(key, value);
+                continue;
+            }
             if let Some(replaced) = self.replace_data.get_mut(&key) {
                 merge_into(replaced, value);
                 continue;
             }
-            match (self.data.get_mut(&key), value) {
-                (Some(Value::Object(old)), Value::Object(new)) => old.extend(new),
-                (_, value) => {
+            match self.data.get_mut(&key) {
+                Some(Value::Object(old)) => old.extend(value_fields(value)),
+                Some(old) => {
+                    // An object merged into what this update sets: the
+                    // result replaces the entry.
+                    let mut merged = std::mem::take(old);
+                    merge_into(&mut merged, value);
+                    self.data.remove(&key);
+                    self.replace_data.insert(key, merged);
+                }
+                None => {
                     self.data.insert(key, value);
                 }
             }
@@ -216,7 +225,45 @@ impl AgentUpdate {
             self.replace_data.insert(key, value);
         }
         self.work.add(&next.work);
+        self.thread_work.add(&next.thread_work);
         self.finish = next.finish.or(self.finish);
+    }
+}
+
+/// Data that belongs to one run, cleared when new input starts one: a
+/// structured answer, its retries, a tool's request to end, and Python's
+/// `UntrackedValue` count of `ToolCallLimitMiddleware`.
+const RUN_KEYS: [&str; 5] = [
+    super::structured::RESPONSE_KEY,
+    super::structured::RETRIES_KEY,
+    super::nodes::JUMP_KEY,
+    super::nodes::TOOL_END_KEY,
+    super::middleware::RUN_COUNT_KEY,
+];
+
+/// Fields of [`AgentState::data`] that are never saved, Python's
+/// `UntrackedValue`s.
+const UNTRACKED_KEYS: [&str; 1] = [super::middleware::RUN_COUNT_KEY];
+
+/// Serializes the data without its [`UNTRACKED_KEYS`].
+fn serialize_tracked<S: serde::Serializer>(
+    data: &BTreeMap<String, Value>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let tracked = data.iter().filter(|(key, _)| !UNTRACKED_KEYS.contains(&key.as_str()));
+    let mut map = serializer.serialize_map(None)?;
+    for (key, value) in tracked {
+        map.serialize_entry(key, value)?;
+    }
+    map.end()
+}
+
+/// The fields of an object value.
+fn value_fields(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(fields) => fields,
+        _ => Map::new(),
     }
 }
 
@@ -227,21 +274,20 @@ impl State for AgentState {
         if update.begin {
             self.run = Counters::default();
             self.finish = None;
-            self.close_open_calls();
-            // A structured answer, its retries, and a tool's request to end
-            // belong to the run that gave them.
-            for key in [
-                super::structured::RESPONSE_KEY,
-                super::structured::RETRIES_KEY,
-                super::nodes::JUMP_KEY,
-            ] {
+            // As in Python, calls left without a result (such as when a user
+            // writes something else instead of deciding on them) stay so.
+            for key in RUN_KEYS {
                 self.data.remove(key);
             }
         }
         if let Some(messages) = update.replace_messages {
-            self.messages = messages;
+            // Python: `[RemoveMessage(id=REMOVE_ALL_MESSAGES), *messages]`.
+            let mut all = Vec::with_capacity(messages.len() + 1);
+            all.push(remove_all_messages());
+            all.extend(messages);
+            add_messages_into(&mut self.messages, all)?;
         }
-        self.messages.extend(update.messages);
+        add_messages_into(&mut self.messages, update.messages)?;
         for (key, value) in update.data {
             if !value.is_object() {
                 self.data.insert(key, value);
@@ -258,6 +304,7 @@ impl State for AgentState {
         }
         self.run.add(&update.work);
         self.thread.add(&update.work);
+        self.thread.add(&update.thread_work);
         self.finish = update.finish.or(self.finish);
         Ok(())
     }
@@ -281,5 +328,91 @@ fn merge_into(entry: &mut Value, value: Value) {
                 old.insert(field, value);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn state() -> AgentState {
+        let mut state =
+            AgentState { messages: vec![Message::human("hi")], ..AgentState::default() };
+        state.data.insert("obj".into(), json!({"a": 1, "b": 2}));
+        state.data.insert("plain".into(), json!(5));
+        state.data.insert(super::super::structured::RESPONSE_KEY.into(), json!({"value": 1}));
+        state
+    }
+
+    fn work(calls: u64) -> Counters {
+        Counters { model_calls: calls, ..Counters::default() }
+    }
+
+    /// Applying `first` then `second` equals applying their merge.
+    fn check(first: AgentUpdate, second: AgentUpdate) {
+        let mut sequential = state();
+        sequential.apply(first.clone()).unwrap();
+        sequential.apply(second.clone()).unwrap();
+        let mut merged = first;
+        merged.merge(second);
+        let mut combined = state();
+        combined.apply(merged).unwrap();
+        // Messages get fresh identifiers when added; compare the rest.
+        let texts =
+            |state: &AgentState| state.messages.iter().map(Message::text).collect::<Vec<_>>();
+        assert_eq!(texts(&sequential), texts(&combined));
+        assert_eq!(sequential.data, combined.data);
+        assert_eq!(sequential.run, combined.run);
+        assert_eq!(sequential.thread, combined.thread);
+        assert_eq!(sequential.finish, combined.finish);
+    }
+
+    #[test]
+    fn merge_equals_sequential_application() {
+        let data = |key: &str, value: Value| AgentUpdate::default().with_data(key, value);
+        // An object merged onto a plain value set before.
+        check(data("obj", json!(7)), data("obj", json!({"c": 3, "d": null})));
+        // A plain value onto an object; nulls inside objects remove fields.
+        check(data("obj", json!({"a": null})), data("obj", json!({"a": 9})));
+        check(data("plain", json!({"x": 1})), data("plain", json!(null)));
+        // A replaced entry followed by a plain `null`, which is kept.
+        let replaced = AgentUpdate::default().set("obj", Value::Null).unwrap();
+        check(replaced.clone(), data("obj", json!(null)));
+        check(replaced, data("obj", json!({"z": 1, "y": null})));
+        // New input in the middle resets the run.
+        let before = AgentUpdate {
+            work: work(2),
+            finish: Some(Finish::Completed),
+            messages: vec![Message::ai("done")],
+            ..data(super::super::structured::RESPONSE_KEY, json!({"value": 2}))
+        };
+        let begin = AgentUpdate {
+            begin: true,
+            work: work(1),
+            messages: vec![Message::human("again")],
+            ..AgentUpdate::default()
+        };
+        check(before, begin.clone());
+        check(begin, AgentUpdate { work: work(3), ..AgentUpdate::default() });
+    }
+
+    #[test]
+    fn new_input_leaves_open_calls_as_python_does() {
+        let call = langchain_core::ToolCall { id: "1".into(), name: "t".into(), args: json!({}) };
+        let reply = AiMessage {
+            content: vec![langchain_core::ContentBlock::ToolCall(call)],
+            ..AiMessage::default()
+        };
+        let mut state = AgentState { messages: vec![Message::Ai(reply)], ..AgentState::default() };
+        let update = AgentUpdate {
+            begin: true,
+            messages: vec![Message::human("something else")],
+            ..AgentUpdate::default()
+        };
+        state.apply(update).unwrap();
+        assert_eq!(state.messages.len(), 2);
+        assert!(matches!(state.messages[1], Message::Human { .. }));
     }
 }

@@ -24,6 +24,7 @@
 //!   `data:` URL. File ids are an error.
 
 mod chat_models;
+mod profiles;
 
 pub use chat_models::{ChatOpenRouter, ProviderPreferences};
 pub use langchain_openai::{HttpConfig, reasoning_text};
@@ -46,6 +47,22 @@ const COMPAT: Compatibility = Compatibility {
     media_types: MEDIA_TYPES,
     // Its LangChain integration does not copy prompt cache breakpoints.
     prompt_cache_breakpoints: false,
+    // `ChatOpenRouter.with_structured_output`: function calling by default,
+    // JSON mode as an alias of JSON schema, whose schema is
+    // `convert_to_json_schema`'s with `strict` only when asked.
+    structured_output: langchain_core::language_models::StructuredOutputStyle {
+        default_method: langchain_core::language_models::StructuredOutputMethod::FunctionCalling,
+        parallel_tool_calls: None,
+        json_mode: Some(langchain_core::language_models::StructuredOutputMethod::JsonSchema),
+        openai_response_format: false,
+        strict_rejected_with_json_mode: false,
+        openai_refusals: false,
+        ..langchain_core::language_models::StructuredOutputStyle::OPENAI
+    },
+    schema_strict: None,
+    // Its LangChain integration converts v1 content itself and sends no
+    // refusal parts.
+    refusal_parts: false,
     ..Compatibility::openai()
 };
 

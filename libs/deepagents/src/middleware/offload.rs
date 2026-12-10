@@ -12,9 +12,10 @@ use langgraph::Context;
 
 use super::FILE_TOOLS;
 use crate::VirtualPath;
-use crate::backends::{Backend, Run};
+use crate::backends::{Backend, Run, artifacts_path};
 
-/// Moves long tool results and replaced messages into files the agent can read.
+/// Moves long tool results and replaced messages into files the agent can read,
+/// below the backend's [artifacts root](Backend::artifacts_root).
 #[derive(Clone)]
 pub struct Offload {
     backend: Arc<dyn Backend>,
@@ -38,7 +39,7 @@ impl Offload {
 #[async_trait]
 impl Middleware for Offload {
     fn hooks(&self) -> langchain::agents::middleware::Hooks {
-        langchain::agents::middleware::Hooks::NONE
+        langchain::agents::middleware::Hooks::NONE.with_wrap_tool_call()
     }
 
     async fn wrap_tool_call(&self, request: ToolRequest, next: NextTool<'_>) -> Result<ToolOutput> {
@@ -50,7 +51,8 @@ impl Middleware for Offload {
             return Ok(output);
         }
         // Named by the graph and not by the model.
-        let path = VirtualPath::parse(&format!("/large_tool_results/{}", context.task_id()))?;
+        let name = format!("large_tool_results/{}", context.task_id());
+        let path = VirtualPath::parse(&artifacts_path(&*self.backend, &name))?;
         let head: Vec<&str> = output.content.lines().take(10).collect();
         let head = head.join("\n");
         let head = head[..head.floor_char_boundary(2000)].to_owned();
@@ -84,7 +86,8 @@ impl Archive for Offload {
         state: &AgentState,
         context: &Context,
     ) -> Result<(AgentUpdate, String)> {
-        let path = VirtualPath::parse(&format!("/conversation_history/{}.md", context.task_id()))?;
+        let name = format!("conversation_history/{}.md", context.task_id());
+        let path = VirtualPath::parse(&artifacts_path(&*self.backend, &name))?;
         let run = Run { state, context };
         let update = self.backend.write(&path, transcript(messages), true, run).await?;
         Ok((update, format!("The original messages are in {path}.")))

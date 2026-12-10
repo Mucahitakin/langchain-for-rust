@@ -25,7 +25,7 @@ fn call(id: &str, name: &str, args: Value) -> ContentBlock {
 }
 
 fn reply(content: Vec<ContentBlock>, stop: StopReason) -> Result<AiMessage> {
-    let usage = Some(Usage { input_tokens: 10, output_tokens: 5, cached_input_tokens: 0 });
+    let usage = Some(Usage { input_tokens: 10, output_tokens: 5, ..Usage::default() });
     Ok(AiMessage { content, stop_reason: Some(stop), usage, ..Default::default() })
 }
 
@@ -81,9 +81,22 @@ async fn answers_every_call_in_order() {
     assert_eq!((outcome.finish, outcome.text().as_str()), (Finish::Completed, "5"));
     assert_eq!(outcome.usage().total(), 30);
     let results = results(&outcome);
-    assert_eq!(results[0], ("1", "5", false));
-    assert_eq!(results.iter().map(|r| r.0).collect::<Vec<_>>(), ["1", "2", "3", "4"]);
-    assert!(results[1..].iter().all(|r| r.2));
+    // As in Python, the invalid call gets its result right after the reply,
+    // before the next model call (`_patch_invalid_tool_calls`).
+    assert_eq!(results.iter().map(|r| r.0).collect::<Vec<_>>(), ["3", "1", "2", "4"]);
+    assert_eq!(
+        results[0].1,
+        "Tool call add with id 3 could not be executed - arguments were malformed or truncated."
+    );
+    assert_eq!(results[1], ("1", "5", false));
+    assert!(
+        results[2].1.starts_with("Error invoking tool 'add' with kwargs {'a': 'x'} with error:\n "),
+        "{}",
+        results[2].1
+    );
+    assert!(results[2].1.ends_with("\n Please fix the error and try again."), "{}", results[2].1);
+    assert_eq!(results[3].1, "Error: rm_rf is not a valid tool, try one of [add, wipe].");
+    assert!(results.iter().filter(|r| r.0 != "1").all(|r| r.2));
     assert_eq!(model.requests()[1].messages.len(), 7);
 }
 
@@ -123,16 +136,33 @@ async fn sensitive_tools_run_only_when_approved() {
 }
 
 #[tokio::test]
-async fn never_runs_calls_from_unfinished_replies() {
+async fn runs_calls_from_truncated_and_refused_replies_like_python() {
     for (stop, finish) in
         [(StopReason::MaxTokens, Finish::Truncated), (StopReason::Refusal, Finish::Refused)]
     {
-        let (_, _, agent) =
-            setup(vec![reply(vec![call("1", "add", json!({"a": 1, "b": 1}))], stop)]);
+        let (_, _, agent) = setup(vec![
+            reply(vec![call("1", "add", json!({"a": 1, "b": 1}))], stop.clone()),
+            reply(vec![ContentBlock::text("cut")], stop),
+        ]);
         let outcome = agent.build().unwrap().run("go").await.unwrap();
+        // The calls ran; the last reply, without calls, ended the run.
+        assert_eq!(results(&outcome), [("1", "2", false)]);
         assert_eq!(outcome.finish, finish);
-        assert!(results(&outcome).is_empty());
     }
+}
+
+#[tokio::test]
+async fn has_no_turn_limit_by_default() {
+    assert_eq!(AgentLimits::default().max_turns, usize::MAX);
+    let mut script: Vec<Result<AiMessage>> = (0..15)
+        .map(|i| {
+            reply(vec![call(&i.to_string(), "add", json!({"a": 1, "b": 1}))], StopReason::ToolUse)
+        })
+        .collect();
+    script.push(reply(vec![ContentBlock::text("done")], StopReason::EndTurn));
+    let (model, _, agent) = setup(script);
+    let outcome = agent.build().unwrap().run("go").await.unwrap();
+    assert_eq!((outcome.finish, model.requests().len()), (Finish::Completed, 16));
 }
 
 #[tokio::test]
@@ -191,29 +221,58 @@ async fn people_can_approve_edit_and_reject() {
     let outcome = agent.invoke(vec![Message::human("go")], &thread).await.unwrap();
     assert_eq!(outcome.finish, Finish::Interrupted);
     let [(id, request)] = &outcome.approvals()[..] else { panic!("expected one request") };
-    assert_eq!(request.approve.len(), 3);
+    assert_eq!(request.action_requests.len(), 3);
 
-    // One decision for three calls must not approve anything.
-    let outcome = agent.decide([(id.clone(), vec![Decision::Approve])], &thread).await.unwrap();
-    assert_eq!((outcome.finish, wipes.load(Ordering::SeqCst)), (Finish::Interrupted, 0));
-    assert!(outcome.interrupts[0].problem.is_some());
-
+    let edited_action = Action { name: "wipe".into(), args: json!({"a": 9, "b": 9}) };
     let decisions = vec![
         Decision::Approve,
-        Decision::Edit { args: json!({"a": 9, "b": 9}) },
-        Decision::Reject { message: "no".into() },
+        Decision::Edit { edited_action },
+        Decision::Reject { message: Some("no".into()) },
     ];
     let outcome = agent.decide([(id.clone(), decisions)], &thread).await.unwrap();
     assert_eq!((outcome.finish, model.requests().len()), (Finish::Completed, 2));
-    let results = results(&outcome);
+    // As in Python, the rejection is answered right after the reply, before
+    // the tools run.
+    let mut results = results(&outcome);
+    assert_eq!(results[0].0, "4");
+    results.sort_by_key(|result| result.0);
     assert_eq!(results[..2], [("1", "gone", false), ("2", "2", false)]);
-    assert!(results[2].1.contains(r#"{"a":9,"b":9}"#) && results[2].1.ends_with("gone"));
-    assert_eq!(results[3], ("4", "denied: no", true));
+    assert!(results[2].1.contains(r#"Executed instead: wipe with arguments {"a": 9, "b": 9}."#));
+    assert!(results[2].1.ends_with(
+        "
+
+Tool response:
+gone"
+    ));
+    let rejected = "User rejected the tool call for `wipe` with reason: no";
+    assert_eq!(results[3], ("4", rejected, true));
     assert_eq!(wipes.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
-async fn writing_something_else_cancels_open_calls() {
+async fn a_wrong_number_of_decisions_stays_the_answer_as_in_python() {
+    let (_, wipes, agent) = setup(wiping());
+    let agent =
+        agent.approve_by_interrupt().checkpointer(Arc::new(InMemorySaver::new())).build().unwrap();
+    let thread = RunConfig::thread("t").unwrap();
+    let outcome = agent.invoke(vec![Message::human("go")], &thread).await.unwrap();
+    let [(id, _)] = &outcome.approvals()[..] else { panic!("expected one request") };
+    // One decision for three calls fails with Python's `ValueError` text
+    // after `interrupt()` returned, and approves nothing.
+    let expected = "Number of human decisions (1) does not match number of hanging tool calls (3).";
+    let error = agent.decide([(id.clone(), vec![Decision::Approve])], &thread).await.unwrap_err();
+    assert!(error.to_string().contains(expected), "{error}");
+    assert_eq!(wipes.load(Ordering::SeqCst), 0);
+    // As in Python, the answer was saved: resuming again gets it back and
+    // fails the same way.
+    let decisions = vec![Decision::Approve, Decision::Approve, Decision::Approve];
+    let error = agent.decide([(id.clone(), decisions)], &thread).await.unwrap_err();
+    assert!(error.to_string().contains(expected), "{error}");
+    assert_eq!(wipes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn writing_something_else_leaves_open_calls_as_python_does() {
     let (model, wipes, agent) = setup(wiping());
     let agent =
         agent.approve_by_interrupt().checkpointer(Arc::new(InMemorySaver::new())).build().unwrap();
@@ -221,9 +280,10 @@ async fn writing_something_else_cancels_open_calls() {
     let _ = agent.invoke(vec![Message::human("go")], &thread).await.unwrap();
     let outcome = agent.invoke(vec![Message::human("stop")], &thread).await.unwrap();
     assert_eq!((outcome.finish, wipes.load(Ordering::SeqCst)), (Finish::Completed, 0));
+    // No made-up results: the calls stay without one.
     let sent = &model.requests()[1].messages;
-    assert!(sent[3..7].iter().all(|m| matches!(m, Message::Tool(t) if t.is_error)));
-    assert_eq!(sent[7].text(), "stop");
+    assert!(sent.iter().all(|m| !matches!(m, Message::Tool(_))), "{sent:?}");
+    assert_eq!(sent.last().unwrap().text(), "stop");
 }
 
 #[tokio::test]
@@ -253,18 +313,36 @@ async fn reviewers_are_limited_to_the_allowed_decisions() {
     let thread = RunConfig::thread("t").unwrap();
     let outcome = agent.invoke(vec![Message::human("go")], &thread).await.unwrap();
     let [(id, request)] = &outcome.approvals()[..] else { panic!("expected one request") };
-    assert_eq!(request.approve[0].allowed_decisions, only);
+    assert_eq!(request.review_configs[0].allowed_decisions, only);
 
-    let edit = Decision::Edit { args: json!({"a": 9, "b": 9}) };
-    let decisions = vec![Decision::Approve, edit, Decision::Approve];
-    let outcome = agent.decide([(id.clone(), decisions)], &thread).await.unwrap();
-    assert_eq!((outcome.finish, wipes.load(Ordering::SeqCst)), (Finish::Interrupted, 0));
-    assert!(outcome.interrupts[0].problem.as_deref().unwrap().contains("Edit"));
-
-    let reject = Decision::Reject { message: "no".into() };
-    let decisions = vec![Decision::Approve, reject.clone(), reject];
+    // An allowed answer completes the run.
+    let reject = Decision::Reject { message: Some("no".into()) };
+    let decisions = vec![Decision::Approve, reject.clone(), reject.clone()];
     let outcome = agent.decide([(id.clone(), decisions)], &thread).await.unwrap();
     assert_eq!((outcome.finish, wipes.load(Ordering::SeqCst)), (Finish::Completed, 1));
+
+    // A decision of a kind not allowed fails with Python's text, and, as in
+    // Python, the saved answer fails every later resume too.
+    let (_, wipes, agent) = setup(wiping());
+    let agent = agent
+        .approve_tool_with("wipe", &only)
+        .approve_by_interrupt()
+        .checkpointer(Arc::new(InMemorySaver::new()))
+        .build()
+        .unwrap();
+    let outcome = agent.invoke(vec![Message::human("go")], &thread).await.unwrap();
+    let [(id, _)] = &outcome.approvals()[..] else { panic!("expected one request") };
+    let edited_action = Action { name: "wipe".into(), args: json!({"a": 9, "b": 9}) };
+    let decisions = vec![Decision::Approve, Decision::Edit { edited_action }, Decision::Approve];
+    let expected = "Decision type 'edit' is not allowed for tool 'wipe'. Expected one of \
+                    ['approve', 'reject'] based on the tool's configuration.";
+    let error = agent.decide([(id.clone(), decisions)], &thread).await.unwrap_err();
+    assert_eq!(wipes.load(Ordering::SeqCst), 0);
+    assert!(error.to_string().contains(expected), "{error}");
+    let decisions = vec![Decision::Approve, reject.clone(), reject];
+    let error = agent.decide([(id.clone(), decisions)], &thread).await.unwrap_err();
+    assert!(error.to_string().contains(expected), "{error}");
+    assert_eq!(wipes.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

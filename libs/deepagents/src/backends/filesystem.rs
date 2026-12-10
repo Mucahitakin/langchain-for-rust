@@ -187,6 +187,13 @@ impl Backend for FilesystemBackend {
         self.run(dir, children).await
     }
 
+    /// Links are refused, so a path has no other name; one with a link
+    /// cannot be resolved.
+    fn real_path(&self, path: &VirtualPath) -> Result<VirtualPath> {
+        check_parts(&self.root, path)?;
+        Ok(path.clone())
+    }
+
     async fn files(&self, dir: &VirtualPath, limit: usize, _: Run<'_>) -> Result<Vec<VirtualPath>> {
         self.run(dir, move |root, dir| {
             let path = dir.relative();

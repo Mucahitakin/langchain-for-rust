@@ -8,6 +8,10 @@ use crate::{Error, Result};
 
 type ErrorFilter = Arc<dyn Fn(&Error) -> bool + Send + Sync>;
 
+/// tenacity's `MAX_WAIT` (`sys.maxsize / 2`), the default `max` of
+/// `wait_exponential_jitter`, in seconds.
+const TENACITY_MAX_WAIT: f64 = 4_611_686_018_427_387_903.5;
+
 /// Tries a runnable, then each fallback in order, on errors the filter
 /// accepts (all by default). Python's `RunnableWithFallbacks`.
 ///
@@ -85,11 +89,19 @@ impl<I: Clone + Send + Sync, O: Send> Runnable for RunnableWithFallbacks<I, O> {
 /// `stop_after_attempt` attempts (3), waiting with exponential backoff and
 /// jitter in between. Python's `RunnableRetry` (`runnable.with_retry()`).
 ///
-/// The wait before attempt `n + 1` is `initial * exp_base^(n - 1)` plus a
-/// random `0..jitter` seconds, capped at `max`: tenacity's
-/// `wait_exponential_jitter` with Python's defaults (1, 60, 2, 1). For the
-/// workspace's own policy, which retries only retryable errors, see
-/// [`RunnableExt::with_retry`](super::RunnableExt::with_retry).
+/// The wait after failed attempt `n` (from 1) is `initial * exp_base^(n - 1)`
+/// plus a random `0..jitter` seconds, capped at `max`: tenacity's
+/// `wait_exponential_jitter` with its defaults (initial 1, max
+/// `sys.maxsize / 2`, exp_base 2, jitter 1). A delay the provider asks for
+/// (`Retry-After`) is ignored, as tenacity ignores it. Built by
+/// [`RunnableExt::with_retry`](super::RunnableExt::with_retry); for the
+/// HTTP clients' policy, which retries only retryable errors and honours
+/// `Retry-After`, see
+/// [`RunnableExt::with_retry_policy`](super::RunnableExt::with_retry_policy).
+///
+/// [`batch`](super::RunnableExt::batch) retries each input on its own,
+/// where Python reruns the failed inputs of a batch together; the attempts
+/// each input gets are the same.
 #[derive(Clone)]
 pub struct RunnableRetry<R> {
     inner: R,
@@ -120,7 +132,7 @@ impl<R: Runnable> RunnableRetry<R> {
             stop_after_attempt: 3,
             wait_exponential_jitter: true,
             initial: 1.0,
-            max: 60.0,
+            max: TENACITY_MAX_WAIT,
             exp_base: 2.0,
             jitter: 1.0,
         }
@@ -137,10 +149,11 @@ impl<R: Runnable> RunnableRetry<R> {
         self
     }
 
-    /// Total attempts, at least 1. Python's `stop_after_attempt`.
+    /// Total attempts, Python's `stop_after_attempt` (3); `0` never stops,
+    /// as Python sets no stop condition for it.
     #[must_use]
     pub fn with_stop_after_attempt(mut self, attempts: u32) -> Self {
-        self.stop_after_attempt = attempts.max(1);
+        self.stop_after_attempt = attempts;
         self
     }
 
@@ -190,12 +203,32 @@ where
         loop {
             match self.inner.invoke(input.clone()).await {
                 Ok(output) => return Ok(output),
-                Err(error) if attempt < self.stop_after_attempt && (self.retry_if)(&error) => {
+                Err(error)
+                    if (self.stop_after_attempt == 0 || attempt < self.stop_after_attempt)
+                        && (self.retry_if)(&error) =>
+                {
                     tokio::time::sleep(self.wait(attempt)).await;
-                    attempt += 1;
+                    attempt = attempt.saturating_add(1);
                 }
                 Err(error) => return Err(error),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runnables::runnable_fn;
+
+    #[test]
+    fn waits_like_tenacity_without_a_60_second_cap() {
+        let retry = || RunnableRetry::new(runnable_fn(|x: i32| async move { Ok(x) }));
+        // After the 8th failure: 2^7 = 128 s plus up to 1 s of jitter.
+        let wait = retry().wait(8).as_secs_f64();
+        assert!((128.0..=129.0).contains(&wait), "{wait}");
+        let capped = retry().with_exponential_jitter_params(1.0, 10.0, 2.0, 1.0);
+        assert_eq!(capped.wait(8), Duration::from_secs(10));
+        assert_eq!(retry().with_wait_exponential_jitter(false).wait(1), Duration::ZERO);
     }
 }

@@ -1,81 +1,66 @@
-//! Deciding what the model hears about failed tools.
+//! Telling the model about tool errors, LangChain's `ToolErrorMiddleware`.
 
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use langchain_core::{Error, Result, ToolCall};
+use langchain_core::{Error, Result};
 
 use super::{Middleware, NextTool, ToolRequest};
 use crate::agents::ToolOutput;
 
-/// A failed tool call, as [`ToolError`] sees it.
-#[derive(Debug)]
-pub enum ToolFailure<'a> {
-    /// The call failed with an error that would end the run.
-    Error(&'a Error),
-    /// The tool failed and its message would be shown to the model. Errors
-    /// other than [`Error::Tool`] and [`Error::InvalidInput`] have already been
-    /// replaced by a generic message.
-    Output(&'a ToolOutput),
-}
+type Handler = dyn Fn(&Error, &ToolRequest) -> Option<ToolOutput> + Send + Sync;
 
-impl ToolFailure<'_> {
-    /// Text of the failure. It may hold internal details; prefer not to show
-    /// it to the model unchanged.
-    pub fn message(&self) -> String {
-        match self {
-            Self::Error(error) => error.to_string(),
-            Self::Output(output) => output.content.clone(),
-        }
-    }
-}
-
-/// What to do with a failure.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolErrorAction {
-    /// Leave it as it is: an error still ends the run, and a failed output
-    /// still goes to the model.
-    Keep,
-    /// Tell the model this instead, as a failed tool result.
-    Message(String),
-    /// End the run with an error ([`Error::Tool`] with the output's text, for a
-    /// failed output).
-    Raise,
-}
-
-type Handler = dyn Fn(&ToolFailure<'_>, &ToolCall) -> ToolErrorAction + Send + Sync;
-
-/// Maps tool failures with a handler: to a message for the model, or to an
-/// error that ends the run.
+/// Returns selected tool errors to the model as failed tool results,
+/// LangChain's `ToolErrorMiddleware`.
 ///
-/// Interrupts and handoffs are never failures and always pass through. The
-/// middleware does not retry; add [`ToolRetry`](super::ToolRetry) after it for
-/// that.
+/// The handler is called with each error a tool call fails with and the
+/// request. Returning an answer (text, made with `.into()`, or blocks, see
+/// [`ToolOutput::blocks`]) turns the error into a failed result for the model;
+/// returning `None` lets the error through, which ends the run. Handling is
+/// opt-in, so internal errors never reach the model unless you choose so;
+/// prefer naming the kind of error over showing its text, which may hold
+/// internal details.
+///
+/// Interrupts and handoffs always pass through and never reach the handler.
+/// Arguments that do not match a tool's schema are answered before the tool
+/// runs and never reach it either. The middleware does not retry; for that,
+/// add [`ToolRetry`](super::ToolRetry) after it (inner) with
+/// [`OnFailure::Error`](super::OnFailure::Error), so that its errors get here.
 #[derive(Clone)]
 pub struct ToolError {
     handler: Arc<Handler>,
+    /// `None`: every tool.
+    tools: Option<Vec<String>>,
 }
 
 impl fmt::Debug for ToolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ToolError").finish_non_exhaustive()
+        f.debug_struct("ToolError").field("tools", &self.tools).finish_non_exhaustive()
     }
 }
 
 impl ToolError {
-    /// Creates the middleware from a handler.
+    /// Creates the middleware from a handler, Python's `on_error`.
     pub fn new(
-        handler: impl Fn(&ToolFailure<'_>, &ToolCall) -> ToolErrorAction + Send + Sync + 'static,
+        handler: impl Fn(&Error, &ToolRequest) -> Option<ToolOutput> + Send + Sync + 'static,
     ) -> Self {
-        Self { handler: Arc::new(handler) }
+        Self { handler: Arc::new(handler), tools: None }
     }
 
-    /// Shows the model the same message for every failure, which keeps error
-    /// details away from it, and turns run-ending errors into messages too.
+    /// Shows the model the same message for every error, which keeps error
+    /// details away from it.
     pub fn message(text: impl Into<String>) -> Self {
         let text = text.into();
-        Self::new(move |_, _| ToolErrorAction::Message(text.clone()))
+        Self::new(move |_, _| Some(ToolOutput::from(text.clone())))
+    }
+
+    /// Handles errors of these tools only, Python's `tools`; by default those
+    /// of every tool.
+    #[must_use]
+    pub fn tools<'a>(mut self, tools: impl IntoIterator<Item = &'a str>) -> Self {
+        self.tools = Some(tools.into_iter().map(str::to_owned).collect());
+        self
     }
 }
 
@@ -86,25 +71,26 @@ impl Middleware for ToolError {
     }
 
     fn hooks(&self) -> crate::agents::middleware::Hooks {
-        crate::agents::middleware::Hooks::NONE
+        crate::agents::middleware::Hooks::NONE.with_wrap_tool_call()
     }
 
     async fn wrap_tool_call(&self, request: ToolRequest, next: NextTool<'_>) -> Result<ToolOutput> {
-        let call = request.call.clone();
+        if self.tools.as_ref().is_some_and(|tools| !tools.contains(&request.call.name)) {
+            return next.run(request).await;
+        }
+        let seen = request.clone();
         match next.run(request).await {
-            Ok(output) if !output.is_error => Ok(output),
-            Ok(output) => match (self.handler)(&ToolFailure::Output(&output), &call) {
-                ToolErrorAction::Keep => Ok(output),
-                ToolErrorAction::Message(content) => {
-                    Ok(ToolOutput { content, content_blocks: Vec::new(), ..output })
-                }
-                ToolErrorAction::Raise => Err(Error::Tool(output.content)),
-            },
             Err(error @ (Error::Interrupted | Error::Handoff)) => Err(error),
-            Err(error) => match (self.handler)(&ToolFailure::Error(&error), &call) {
-                ToolErrorAction::Message(content) => Ok(ToolOutput::error(content)),
-                ToolErrorAction::Keep | ToolErrorAction::Raise => Err(error),
+            Err(error) => match (self.handler)(&error, &seen) {
+                Some(answer) => Ok(ToolOutput {
+                    is_error: true,
+                    update: Default::default(),
+                    goto: None,
+                    ..answer
+                }),
+                None => Err(error),
             },
+            ok => ok,
         }
     }
 }

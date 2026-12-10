@@ -48,7 +48,7 @@ impl Runnable for ModelRunnable {
     type Output = AiMessage;
 
     async fn invoke(&self, input: Vec<Message>) -> Result<AiMessage> {
-        self.model.generate(&bound_request(&self.bound, input)).await
+        super::invoke_chat_model(&*self.model, &bound_request(&self.bound, input)).await
     }
 }
 
@@ -87,7 +87,7 @@ impl Runnable for ModelText {
     type Output = String;
 
     async fn invoke(&self, input: Vec<Message>) -> Result<String> {
-        Ok(self.model.generate(&bound_request(&self.bound, input)).await?.text())
+        Ok(super::invoke_chat_model(&*self.model, &bound_request(&self.bound, input)).await?.text())
     }
 }
 
@@ -120,7 +120,7 @@ impl<T: DeserializeOwned + Send> Runnable for StructuredModel<T> {
 
     async fn invoke(&self, input: Vec<Message>) -> Result<T> {
         let request = ChatRequest::new(input).with_output_schema(self.schema.clone());
-        let reply = self.model.generate(&request).await?;
+        let reply = super::invoke_chat_model(&*self.model, &request).await?;
         match reply.stop_reason {
             Some(StopReason::Refusal) => {
                 return Err(Error::Parse("the model declined to answer".into()));

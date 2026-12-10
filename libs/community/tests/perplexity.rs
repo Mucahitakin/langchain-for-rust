@@ -148,6 +148,32 @@ async fn sends_json_schema() {
 }
 
 #[tokio::test]
+async fn structured_output_sends_python_payload() {
+    use langchain_core::language_models::{
+        StructuredOutputOptions, StructuredSchema, with_structured_output,
+    };
+    use langchain_core::runnables::Runnable;
+    let server = serve("/chat/completions", Some(KEY), text_reply("{\"a\": 1}")).await;
+    let schema = json!({"title": "A", "type": "object", "properties": {"a": {"type": "integer"}}});
+    let structured = with_structured_output::<serde_json::Value>(
+        std::sync::Arc::new(model(&server)),
+        StructuredSchema::from_value(schema).unwrap(),
+        // Every method is JSON schema; `strict` is dropped.
+        StructuredOutputOptions::default().strict(true),
+    )
+    .unwrap();
+    let parsed = structured.invoke(vec![Message::human("Hi")]).await.unwrap();
+    assert_eq!(parsed, Some(json!({"a": 1})));
+    let body = sent(&server, 0).await;
+    assert_eq!(
+        body["response_format"],
+        json!({"type": "json_schema", "json_schema": {"schema": {
+            "title": "A", "type": "object", "properties": {"a": {"type": "integer"}}
+        }}})
+    );
+}
+
+#[tokio::test]
 async fn refuses_tools_before_sending() {
     let server = serve("/chat/completions", Some(KEY), text_reply("x")).await;
     let model = model(&server);
@@ -161,4 +187,17 @@ async fn refuses_tools_before_sending() {
 async fn errors_hide_the_key() {
     let server = serve("/chat/completions", None, unauthorized()).await;
     check_error_hides_key(&model(&server), "perplexity").await;
+}
+
+#[tokio::test]
+async fn running_stream_usage_totals_are_summed_once() {
+    let mut first = delta(json!({"role": "assistant", "content": "a"}), None);
+    first["usage"] = json!({"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4});
+    let mut last = delta(json!({"content": "b"}), Some("stop"));
+    last["usage"] = json!({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5});
+    let server = serve("/chat/completions", Some(KEY), sse(&[first, last])).await;
+    let stream = model(&server).stream(&ask("Hi")).await.unwrap();
+    let reply = language_models::collect_stream(stream).await.unwrap();
+    let usage = reply.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens, usage.total_tokens), (3, 2, 5));
 }

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use langchain_core::language_models::{ChatRequest, ToolChoice};
+use langchain_core::language_models::{ChatRequest, ToolChoice, set_additional_properties_false};
 use langchain_core::messages::DataContent;
 use langchain_core::tools::ToolDefinition;
 use langchain_core::{ContentBlock, Error, Message, Result};
@@ -52,10 +52,23 @@ pub(super) struct WireRequest<'a> {
     stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<Value>,
-    /// Model-level fields for this server, none of them [`RESERVED_FIELDS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel_tool_calls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_logprobs: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
+    /// Model-level fields for this server, none of them [`RESERVED_FIELDS`]
+    /// nor a field the request sets itself.
     #[serde(flatten)]
-    extra: &'a Map<String, Value>,
+    extra: Cow<'a, Map<String, Value>>,
 }
+
+/// Body fields a request may set, which then replace the model-level ones.
+const REQUEST_FIELDS: &[&str] =
+    &["parallel_tool_calls", "logprobs", "top_logprobs", "reasoning_effort"];
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -68,13 +81,38 @@ enum AnyTool<'a> {
 #[derive(Serialize)]
 struct WireTool<'a> {
     r#type: &'static str,
-    function: &'a ToolDefinition,
+    function: WireFunction<'a>,
     /// Leaves the tool out of the prompt until the model finds it with tool search.
     #[serde(skip_serializing_if = "Option::is_none")]
     defer_loading: Option<bool>,
     /// Tool extras the server takes, at the top level of the tool object.
     #[serde(flatten)]
     extras: Map<String, Value>,
+}
+
+/// A function as `convert_to_openai_tool(tool, strict=strict)` writes it.
+#[derive(Serialize)]
+struct WireFunction<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: Cow<'a, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict: Option<bool>,
+}
+
+impl<'a> WireFunction<'a> {
+    /// With `strict: true`, every object of the parameters is closed, as
+    /// LangChain's `_recursive_set_additional_properties_false` does.
+    fn new(tool: &'a ToolDefinition, strict: Option<bool>) -> Self {
+        let parameters = if strict == Some(true) {
+            let mut parameters = tool.parameters.clone();
+            set_additional_properties_false(&mut parameters);
+            Cow::Owned(parameters)
+        } else {
+            Cow::Borrowed(&tool.parameters)
+        };
+        Self { name: &tool.name, description: &tool.description, parameters, strict }
+    }
 }
 
 /// Provider options this crate understands; see the crate documentation.
@@ -156,6 +194,7 @@ impl<'a> From<Part<'a>> for WirePart<'a> {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Part<'a> {
     Text { text: &'a str },
+    Refusal { refusal: &'a str },
     ImageUrl { image_url: ImageUrl<'a> },
     InputAudio { input_audio: InputAudio<'a> },
     File { file: WireFile<'a> },
@@ -221,7 +260,7 @@ impl<'a> WireRequest<'a> {
                 let deferred = extra.deferred.contains(&function.name.as_str());
                 AnyTool::Function(WireTool {
                     r#type: "function",
-                    function,
+                    function: WireFunction::new(function, request.strict),
                     defer_loading: (deferred && !extras.contains_key("defer_loading"))
                         .then_some(true),
                     extras,
@@ -236,11 +275,27 @@ impl<'a> WireRequest<'a> {
         };
         let mut messages = Vec::with_capacity(request.messages.len() + 1);
         let response_format = match &request.output_schema {
+            None if request.json_mode => Some(json!({"type": "json_object"})),
             None => None,
-            Some(s) if compat.json_schema => Some(json!({
-                "type": "json_schema",
-                "json_schema": {"name": s.name, "strict": true, "schema": s.schema},
-            })),
+            Some(s) if compat.json_object_schema => {
+                Some(json!({"type": "json_object", "schema": s.schema.clone()}))
+            }
+            Some(s) if compat.json_schema => {
+                let mut json_schema = Map::new();
+                if !request.output_schema_unnamed {
+                    json_schema.insert("name".into(), Value::String(s.name.clone()));
+                }
+                if let Some(description) = &request.output_schema_description {
+                    json_schema.insert("description".into(), Value::String(description.clone()));
+                } else if compat.null_schema_description && request.output_schema_strict.is_none() {
+                    json_schema.insert("description".into(), Value::Null);
+                }
+                if let Some(strict) = request.output_schema_strict.or(compat.schema_strict) {
+                    json_schema.insert("strict".into(), Value::Bool(strict));
+                }
+                json_schema.insert("schema".into(), s.schema.clone());
+                Some(json!({"type": "json_schema", "json_schema": json_schema}))
+            }
             Some(s) => {
                 // JSON mode only: the schema goes into the prompt instead.
                 let text = format!(
@@ -275,9 +330,40 @@ impl<'a> WireRequest<'a> {
             stream: stream.then_some(true),
             stream_options: (stream && compat.stream_usage_option)
                 .then(|| json!({"include_usage": true})),
-            extra: body_fields,
+            parallel_tool_calls: request.parallel_tool_calls,
+            logprobs: request.logprobs,
+            top_logprobs: request.top_logprobs,
+            reasoning_effort: request.reasoning_effort.as_deref(),
+            extra: body_fields_for(request, body_fields),
         })
     }
+}
+
+/// The model-level body fields, without those the request sets itself.
+fn body_fields_for<'a>(
+    request: &ChatRequest,
+    body_fields: &'a Map<String, Value>,
+) -> Cow<'a, Map<String, Value>> {
+    let set = [
+        request.parallel_tool_calls.is_some(),
+        request.logprobs.is_some(),
+        request.top_logprobs.is_some(),
+        request.reasoning_effort.is_some(),
+    ];
+    let overridden: Vec<&str> = REQUEST_FIELDS
+        .iter()
+        .zip(set)
+        .filter(|&(field, set)| set && body_fields.contains_key(*field))
+        .map(|(field, _)| *field)
+        .collect();
+    if overridden.is_empty() {
+        return Cow::Borrowed(body_fields);
+    }
+    let mut fields = body_fields.clone();
+    for field in overridden {
+        fields.remove(field);
+    }
+    Cow::Owned(fields)
 }
 
 fn tool_choice(choice: &ToolChoice, compat: &Compatibility) -> Option<Value> {
@@ -285,6 +371,7 @@ fn tool_choice(choice: &ToolChoice, compat: &Compatibility) -> Option<Value> {
         ToolChoice::Auto => Some("auto".into()),
         ToolChoice::None => Some("none".into()),
         ToolChoice::Required => Some(compat.required_choice.into()),
+        ToolChoice::Any => Some(compat.any_choice.into()),
         ToolChoice::Tool(name) => Some(json!({"type": "function", "function": {"name": name}})),
         _ => None,
     }
@@ -313,7 +400,7 @@ fn wire_message_body<'a>(message: &'a Message, compat: &Compatibility) -> Result
     Ok(match message {
         Message::System { content, .. } => plain("system", content.into()),
         Message::Human { content, .. } => match content.as_slice() {
-            [ContentBlock::Text { text }] => plain("user", text.into()),
+            [ContentBlock::Text { text, .. }] => plain("user", text.into()),
             blocks => WireMessage {
                 content: Some(Content::Parts(parts(blocks, compat)?)),
                 ..plain("user", "".into())
@@ -324,10 +411,33 @@ fn wire_message_body<'a>(message: &'a Message, compat: &Compatibility) -> Result
                 reply.content.iter().filter_map(|b| tool_call(b, compat)).collect();
             let text = reply.text();
             let has_content = !text.is_empty() || tool_calls.is_empty();
+            let refused = compat.refusal_parts
+                && reply
+                    .content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Refusal(r) if !r.refusal.is_empty()));
+            let content = if refused {
+                // `_convert_from_v1_to_chat_completions`: text and refusals as
+                // parts, in order.
+                let parts = reply
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text, .. } => Some(Part::Text { text }.into()),
+                        ContentBlock::Refusal(r) if !r.refusal.is_empty() => {
+                            Some(Part::Refusal { refusal: &r.refusal }.into())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Some(Content::Parts(parts))
+            } else {
+                has_content.then(|| Content::Text(text.into()))
+            };
             WireMessage {
-                content: has_content.then(|| Content::Text(text.into())),
+                content,
                 tool_calls,
-                reasoning: echoed_reasoning(&reply.content, compat),
+                reasoning: echoed_reasoning(reply, compat),
                 ..plain("assistant", "".into())
             }
         }
@@ -356,6 +466,11 @@ fn wire_message_body<'a>(message: &'a Message, compat: &Compatibility) -> Result
                 name: compat.tool_message_names.then_some(result.name.as_str()),
                 ..plain("tool", "".into())
             }
+        }
+        Message::Remove(_) => {
+            return Err(Error::InvalidInput(
+                "a RemoveMessage cannot be sent to a chat model".into(),
+            ));
         }
     })
 }
@@ -415,8 +530,18 @@ impl serde_json::ser::Formatter for PythonFormatter {
 }
 
 /// The reasoning of an earlier reply, if this server wants it back.
-fn echoed_reasoning(blocks: &[ContentBlock], compat: &Compatibility) -> Option<Map<String, Value>> {
+/// The reasoning of a reply from this provider (by its
+/// `response_metadata["model_provider"]`, when set) to send back.
+fn echoed_reasoning(
+    reply: &langchain_core::AiMessage,
+    compat: &Compatibility,
+) -> Option<Map<String, Value>> {
     let field = compat.reasoning_field.filter(|_| compat.echo_reasoning)?;
+    let provider = reply.response_metadata.get("model_provider").and_then(Value::as_str);
+    if provider.is_some_and(|p| p != compat.provider) {
+        return None;
+    }
+    let blocks = &reply.content;
     let mut text = String::new();
     let mut found = false;
     for reasoning in blocks.iter().filter_map(|b| reasoning_text(b, compat.provider)) {
@@ -449,7 +574,7 @@ fn part<'a>(block: &'a ContentBlock, compat: &Compatibility) -> Result<Option<Pa
         |message: &str| Err(Error::InvalidInput(format!("{}: {message}", compat.provider)));
     let openrouter = compat.media == MediaFormat::OpenRouter;
     Ok(Some(match block {
-        ContentBlock::Text { text } => Part::Text { text },
+        ContentBlock::Text { text, .. } => Part::Text { text },
         ContentBlock::Image(data) => Part::ImageUrl { image_url: image_url(data, compat)? },
         ContentBlock::Video(data) if openrouter => {
             let url = if let Some(url) = &data.url {
@@ -511,6 +636,8 @@ fn part<'a>(block: &'a ContentBlock, compat: &Compatibility) -> Result<Option<Pa
         other @ (ContentBlock::Video(_) | ContentBlock::PlainText(_)) => {
             return invalid(&format!("Block of type {} is not supported.", other.type_name()));
         }
+        // Refusals are model output; only assistant messages send them back.
+        ContentBlock::Refusal(_) => return Ok(None),
         _ => return Ok(None),
     }))
 }

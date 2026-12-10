@@ -2,16 +2,19 @@
 
 use std::borrow::Cow;
 
-use langchain_core::language_models::{ChatRequest, ToolChoice};
-use langchain_core::messages::{DataContent, PlainTextContent};
+use langchain_core::language_models::{
+    ChatRequest, ModelProfile, ToolChoice, set_additional_properties_false,
+};
+use langchain_core::messages::{DataContent, PlainTextContent, ServerToolCall, ServerToolStatus};
+use langchain_core::tools::ToolDefinition;
+use langchain_core::utils::python::{repr_str, repr_str_list, truthy};
 use langchain_core::{ContentBlock, Error, Message, Result};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use super::response::citation_from_v1;
+use super::transform::transform_schema;
 use crate::{CACHE_CONTROL, DEFER_LOADING, PROVIDER, SERVER_TOOLS};
-
-const DEFAULT_MAX_TOKENS: u32 = 16_000;
-const DEFAULT_MAX_TOKENS_STREAM: u32 = 64_000;
 
 /// How much the model thinks and writes. Not every model has every level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -30,11 +33,102 @@ pub enum Effort {
     Max,
 }
 
+/// How the model thinks before answering, LangChain's `ChatAnthropic`
+/// `thinking=` dict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Thinking {
+    /// `{"type": "enabled", "budget_tokens": n}`: thinks with at most this
+    /// many tokens. Not accepted by Opus 5, Fable 5, Mythos 5.2 and Sonnet 5.5
+    /// models, which think adaptively.
+    Enabled {
+        /// Tokens the model may spend thinking.
+        budget_tokens: u32,
+    },
+    /// `{"type": "adaptive"}`: the model decides how much to think, guided by
+    /// the [effort](Effort); with a `display`, how its thinking is shown.
+    Adaptive {
+        /// How thinking is returned; the API's default is `omitted`.
+        display: Option<ThinkingDisplay>,
+    },
+    /// `{"type": "disabled"}`. Not accepted by Fable 5, Mythos 5.2 and
+    /// Sonnet 5.5 models, nor by Opus 5 models at `xhigh` or `max` effort.
+    Disabled,
+}
+
+/// How adaptive thinking is returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum ThinkingDisplay {
+    /// A summary of the reasoning.
+    Summarized,
+    /// No reasoning text.
+    Omitted,
+    /// Progress updates; needs the `thinking-display-updates-2026-08-18`
+    /// beta, which [`ChatAnthropic::with_thinking`](super::ChatAnthropic::with_thinking)
+    /// turns on.
+    Updates,
+}
+
+impl Thinking {
+    /// The `thinking` request field.
+    fn to_value(self) -> Value {
+        match self {
+            Self::Enabled { budget_tokens } => {
+                json!({"type": "enabled", "budget_tokens": budget_tokens})
+            }
+            Self::Adaptive { display: None } => json!({"type": "adaptive"}),
+            Self::Adaptive { display: Some(display) } => {
+                json!({"type": "adaptive", "display": display})
+            }
+            Self::Disabled => json!({"type": "disabled"}),
+        }
+    }
+}
+
+/// What a request needs from the model's profile.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ProfileTraits {
+    /// The profile's `mid_conversation_system_messages`.
+    pub mid_conversation_system_messages: bool,
+    /// Whether the profile lists `xhigh` among the reasoning-effort levels,
+    /// which marks the models that take adaptive, summarized thinking.
+    pub adaptive_thinking: bool,
+}
+
+impl ProfileTraits {
+    pub fn of(profile: Option<&ModelProfile>) -> Self {
+        Self {
+            mid_conversation_system_messages: profile
+                .and_then(|p| p.mid_conversation_system_messages)
+                .unwrap_or(false),
+            adaptive_thinking: profile
+                .and_then(|p| p.reasoning_effort_levels.as_ref())
+                .is_some_and(|levels| levels.iter().any(|level| level == "xhigh")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct Options {
     pub effort: Option<Effort>,
+    pub thinking: Option<Thinking>,
+    pub temperature: Option<f32>,
+    pub top_k: Option<u32>,
+    pub top_p: Option<f32>,
     pub prompt_caching: bool,
     pub refusal_fallback: bool,
+    /// `max_tokens` when the request sets none.
+    pub max_tokens: u32,
+}
+
+impl Options {
+    /// Whether thinking was turned on (`enabled` or `adaptive`), LangChain's
+    /// `self.thinking.get("type") in ("enabled", "adaptive")`.
+    pub fn thinking_on(&self) -> bool {
+        matches!(self.thinking, Some(Thinking::Enabled { .. } | Thinking::Adaptive { .. }))
+    }
 }
 
 #[derive(Serialize)]
@@ -44,12 +138,20 @@ pub(super) struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     system: Option<System<'a>>,
     messages: Vec<WireMessage<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<AnyTool<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    output_config: Option<OutputConfig<'a>>,
+    thinking: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<OutputConfig>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     stop_sequences: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -61,32 +163,26 @@ pub(super) struct WireRequest<'a> {
 }
 
 #[derive(Serialize)]
-struct OutputConfig<'a> {
+struct OutputConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     effort: Option<Effort>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    format: Option<Format<'a>>,
+    format: Option<Format>,
 }
 
 #[derive(Serialize)]
-struct Format<'a> {
+struct Format {
     r#type: &'static str,
-    schema: &'a Value,
+    schema: Value,
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
 enum System<'a> {
     Text(Cow<'a, str>),
-    /// One text block with a cache breakpoint.
-    Blocks([SystemBlock<'a>; 1]),
-}
-
-#[derive(Serialize)]
-struct SystemBlock<'a> {
-    r#type: &'static str,
-    text: Cow<'a, str>,
-    cache_control: &'a Value,
+    /// Text blocks, for a cache breakpoint or system messages with list
+    /// content.
+    Blocks(Vec<Value>),
 }
 
 #[derive(Serialize)]
@@ -101,7 +197,11 @@ enum AnyTool<'a> {
 struct WireTool<'a> {
     name: &'a str,
     description: &'a str,
-    input_schema: &'a Value,
+    input_schema: Cow<'a, Value>,
+    /// `strict` of `bind_tools(strict=...)`; with `true` the schema is
+    /// closed, as `convert_to_openai_tool(tool, strict=True)` closes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict: Option<bool>,
     /// Streams arguments as they are written. They may then be malformed, which
     /// the accumulator turns into an invalid call instead of running it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,6 +285,8 @@ enum Block<'a> {
     Known(KnownBlock<'a>),
     /// Sent back exactly as received.
     Raw(&'a Value),
+    /// Rebuilt from a standard block, such as thinking from reasoning.
+    Owned(Value),
 }
 
 #[derive(Serialize)]
@@ -192,6 +294,10 @@ enum Block<'a> {
 enum KnownBlock<'a> {
     Text {
         text: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        citations: Option<Vec<Value>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<&'a Value>,
     },
     Image {
         source: Source<'a>,
@@ -238,28 +344,44 @@ impl<'a> WireRequest<'a> {
         model: &'a str,
         request: &'a ChatRequest,
         options: &Options,
+        traits: ProfileTraits,
         stream: bool,
     ) -> Result<Self> {
-        if request.temperature.is_some() {
-            return Err(Error::InvalidInput(
-                "the Anthropic API does not accept temperature; use with_effort".into(),
-            ));
-        }
+        check_thinking(model, options)?;
+        // The request's temperature wins over the model's, as call-time
+        // keyword arguments do over fields in LangChain.
+        let temperature = request.temperature.or(options.temperature);
+        let sampling = sampling(model, temperature, options.top_k, options.top_p)?;
         let extra = ProviderOptions::of(request)?;
-        let (system, rest) = split_system(&request.messages);
+        let (system, messages) =
+            format_messages(&request.messages, traits.mid_conversation_system_messages)?;
+        // Empty text cannot carry a breakpoint (the API rejects empty text
+        // blocks), so it stays as it is.
         let system = match (system, extra.cache_control) {
-            (Some(text), Some(cache_control)) => {
-                Some(System::Blocks([SystemBlock { r#type: "text", text, cache_control }]))
+            (Some(System::Text(text)), Some(cache_control)) if !text.is_empty() => {
+                Some(System::Blocks(vec![
+                    json!({"type": "text", "text": text, "cache_control": cache_control}),
+                ]))
             }
-            (system, _) => system.map(System::Text),
+            (Some(System::Blocks(mut blocks)), Some(cache_control)) => {
+                let last_text = blocks.iter_mut().rev().find(|block| {
+                    block.get("type").and_then(Value::as_str) == Some("text")
+                        && block.get("text").and_then(Value::as_str).is_some_and(|t| !t.is_empty())
+                });
+                if let Some(Value::Object(last)) = last_text {
+                    last.entry("cache_control").or_insert_with(|| cache_control.clone());
+                }
+                Some(System::Blocks(blocks))
+            }
+            (system, _) => system,
         };
+        let (client_tools, server_tools) = drop_root_composition_tools(request, options, &extra)?;
         // Deferred tools are not in the prompt, so the breakpoint goes on the
         // last tool that is.
         let last_tool =
-            request.tools.iter().rposition(|t| !extra.deferred.contains(&t.name.as_str()));
-        let mut tools: Vec<AnyTool<'a>> = request
-            .tools
-            .iter()
+            client_tools.iter().rposition(|t| !extra.deferred.contains(&t.name.as_str()));
+        let mut tools: Vec<AnyTool<'a>> = client_tools
+            .into_iter()
             .enumerate()
             .map(|(i, tool)| {
                 let tool_extras = request.extras_of(&tool.name);
@@ -278,7 +400,14 @@ impl<'a> WireRequest<'a> {
                 AnyTool::Client(WireTool {
                     name: &tool.name,
                     description: &tool.description,
-                    input_schema: &tool.parameters,
+                    input_schema: if request.strict == Some(true) {
+                        let mut schema = tool.parameters.clone();
+                        set_additional_properties_false(&mut schema);
+                        Cow::Owned(schema)
+                    } else {
+                        Cow::Borrowed(&tool.parameters)
+                    },
+                    strict: request.strict,
                     eager_input_streaming: stream
                         .then_some(true)
                         .filter(|_| unset("eager_input_streaming")),
@@ -294,24 +423,30 @@ impl<'a> WireRequest<'a> {
                 })
             })
             .collect();
-        tools.extend(extra.server_tools.iter().map(AnyTool::Server));
+        tools.extend(server_tools.into_iter().map(AnyTool::Server));
         let cache_control = extra
             .cache_control
             .cloned()
             .or_else(|| options.prompt_caching.then(|| json!({"type": "ephemeral"})));
+        // LangChain's `_convert_to_anthropic_output_config_format`.
         let format = request
             .output_schema
             .as_ref()
-            .map(|s| Format { r#type: "json_schema", schema: &s.schema });
+            .map(|s| transform_schema(&s.schema))
+            .transpose()?
+            .map(|schema| Format { r#type: "json_schema", schema });
         let has_output_config = options.effort.is_some() || format.is_some();
-        let default_max = if stream { DEFAULT_MAX_TOKENS_STREAM } else { DEFAULT_MAX_TOKENS };
         Ok(Self {
             model,
-            max_tokens: request.max_tokens.unwrap_or(default_max),
+            max_tokens: request.max_tokens.unwrap_or(options.max_tokens),
             system,
-            messages: wire_messages(rest)?,
+            messages,
+            temperature: sampling.0,
+            top_k: sampling.1,
+            top_p: sampling.2,
             tools,
-            tool_choice: request.tool_choice.as_ref().and_then(tool_choice),
+            tool_choice: wire_tool_choice(request, options),
+            thinking: thinking(options, traits),
             output_config: has_output_config
                 .then_some(OutputConfig { effort: options.effort, format }),
             stop_sequences: &request.stop,
@@ -322,43 +457,414 @@ impl<'a> WireRequest<'a> {
     }
 }
 
+/// LangChain's `_TOP_LEVEL_SCHEMA_COMPOSITION_KEYS`.
+const ROOT_COMPOSITION_KEYS: [&str; 2] = ["oneOf", "anyOf"];
+
+/// Whether a tool's `input_schema` has a root combinator the API rejects.
+fn has_root_composition(input_schema: Option<&Value>) -> bool {
+    input_schema
+        .and_then(Value::as_object)
+        .is_some_and(|schema| ROOT_COMPOSITION_KEYS.iter().any(|key| schema.contains_key(*key)))
+}
+
+/// The client tools and server tools of the request without those whose root
+/// `input_schema` is a `oneOf`/`anyOf`, LangChain's
+/// `_drop_unsupported_root_composition_tools` with the checks
+/// `ChatAnthropic.bind_tools` makes after it: dropping every tool, or a tool
+/// that `tool_choice` forces (or any tool with `tool_choice="any"`), is an
+/// error, unless thinking discards the forced choice anyway.
+fn drop_root_composition_tools<'a>(
+    request: &'a ChatRequest,
+    options: &Options,
+    extra: &ProviderOptions<'a>,
+) -> Result<(Vec<&'a ToolDefinition>, Vec<&'a Value>)> {
+    let mut dropped: Vec<String> = Vec::new();
+    let client: Vec<&ToolDefinition> = request
+        .tools
+        .iter()
+        .filter(|tool| {
+            let definition =
+                request.extras_of(&tool.name).and_then(|e| e.get(PROVIDER_TOOL_DEFINITION));
+            let (schema, name) = match definition {
+                Some(definition) => {
+                    (definition.get("input_schema"), definition.get("name").and_then(Value::as_str))
+                }
+                None => (Some(&tool.parameters), Some(tool.name.as_str())),
+            };
+            let drop = has_root_composition(schema);
+            if drop && let Some(name) = name {
+                dropped.push(name.to_owned());
+            }
+            !drop
+        })
+        .collect();
+    let server: Vec<&Value> = extra
+        .server_tools
+        .iter()
+        .filter(|tool| {
+            let drop = has_root_composition(tool.get("input_schema"));
+            if drop && let Some(name) = tool.get("name").and_then(Value::as_str) {
+                dropped.push(name.to_owned());
+            }
+            !drop
+        })
+        .collect();
+    let total = request.tools.len() + extra.server_tools.len();
+    if total == client.len() + server.len() {
+        return Ok((client, server));
+    }
+    dropped.sort();
+    dropped.dedup();
+    let keys = ROOT_COMPOSITION_KEYS.join("/");
+    let names = repr_str_list(&dropped);
+    if client.is_empty() && server.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            concat!(
+                "All {} bound tool(s) use a top-level {} in their input_schema, which the ",
+                "Anthropic API rejects: {}. No tool is left for the model to call. If you ",
+                "control the schema, move the combinator under `properties`; for structured ",
+                "output, `with_structured_output(..., method='json_schema')` accepts these ",
+                "schemas directly. Otherwise these tools cannot be used with Anthropic -- bind ",
+                "a subset that excludes them, or raise it with the tool's author."
+            ),
+            total, keys, names
+        )));
+    }
+    if dropped.is_empty() || options.thinking_on() {
+        // Thinking discards forced choices before the request is sent.
+        return Ok((client, server));
+    }
+    match &request.tool_choice {
+        Some(ToolChoice::Tool(name)) if dropped.contains(name) => {
+            Err(Error::InvalidInput(format!(
+                concat!(
+                    "tool_choice forces {}, but that tool was dropped because its input_schema ",
+                    "uses a top-level {}, which the Anthropic API rejects. Stop forcing it, or ",
+                    "-- if you control the schema -- move the combinator under `properties`. ",
+                    "For structured output, `with_structured_output(..., ",
+                    "method='json_schema')` accepts these schemas directly."
+                ),
+                repr_str(name),
+                keys
+            )))
+        }
+        Some(ToolChoice::Required | ToolChoice::Any) => Err(Error::InvalidInput(format!(
+            concat!(
+                "tool_choice='any' forces the model to call a tool, but {} were dropped ",
+                "because their input_schema uses a top-level {}, which the Anthropic API ",
+                "rejects, so the model can no longer call them. Use tool_choice='auto' to ",
+                "proceed with the remaining tools, or -- if you control the schema -- move ",
+                "the combinator under `properties`."
+            ),
+            names, keys
+        ))),
+        _ => Ok((client, server)),
+    }
+}
+
+/// The `thinking` field: the configured one, else LangChain's default
+/// `{"type": "adaptive", "display": "summarized"}` when an effort is set and
+/// the profile lists `xhigh` (older models reject adaptive thinking).
+fn thinking(options: &Options, traits: ProfileTraits) -> Option<Value> {
+    match options.thinking {
+        Some(thinking) => Some(thinking.to_value()),
+        None if options.effort.is_some() && traits.adaptive_thinking => {
+            Some(json!({"type": "adaptive", "display": "summarized"}))
+        }
+        None => None,
+    }
+}
+
+/// The `thinking` checks of LangChain's `_assert_valid_model_configuration`.
+fn check_thinking(model: &str, options: &Options) -> Result<()> {
+    let fable = model.starts_with("claude-fable-5") || model.starts_with("claude-mythos-5-2");
+    let sonnet_55 = model.starts_with("claude-sonnet-5-5");
+    let opus_5 = model.starts_with("claude-opus-5");
+    match options.thinking {
+        Some(Thinking::Disabled) if fable || sonnet_55 => Err(Error::InvalidInput(format!(
+            "`thinking={{\"type\": \"disabled\"}}` is not supported for {model}; omit \
+             `thinking` to use adaptive thinking."
+        ))),
+        Some(Thinking::Enabled { .. }) if opus_5 || fable || sonnet_55 => {
+            Err(Error::InvalidInput(format!(
+                "`thinking={{\"type\": \"enabled\", \"budget_tokens\": ...}}` is not supported \
+                 for {model}; use adaptive thinking and `output_config.effort` instead."
+            )))
+        }
+        Some(Thinking::Disabled)
+            if opus_5 && matches!(options.effort, Some(Effort::XHigh | Effort::Max)) =>
+        {
+            let effort = if options.effort == Some(Effort::Max) { "max" } else { "xhigh" };
+            Err(Error::InvalidInput(format!(
+                "`thinking={{\"type\": \"disabled\"}}` is not supported for {model} with \
+                 `output_config.effort='{effort}'`; use adaptive thinking, omit `thinking`, or \
+                 set effort to `high` or below."
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Sampling settings as LangChain's `_get_request_payload` sends them: models
+/// that only take the defaults reject other values, and Fable and Mythos 5.2
+/// models get none at all.
+fn sampling(
+    model: &str,
+    temperature: Option<f32>,
+    top_k: Option<u32>,
+    top_p: Option<f32>,
+) -> Result<(Option<f32>, Option<u32>, Option<f32>)> {
+    let fable = model.starts_with("claude-fable-5") || model.starts_with("claude-mythos-5-2");
+    if fable || model.starts_with("claude-sonnet-5-5") {
+        if top_k.is_some() {
+            return Err(Error::InvalidInput(format!("`top_k` is not supported for {model}.")));
+        }
+        if top_p.is_some_and(|p| p != 1.0) {
+            return Err(Error::InvalidInput(format!(
+                "`top_p` is not supported for {model} at non-default values."
+            )));
+        }
+        if temperature.is_some_and(|t| t != 1.0) {
+            return Err(Error::InvalidInput(format!(
+                "`temperature` is not supported for {model} at non-default values."
+            )));
+        }
+    }
+    if fable {
+        return Ok((None, None, None));
+    }
+    Ok((temperature, top_k, top_p))
+}
+
+/// `tool_choice` as `ChatAnthropic.bind_tools` sets it: a forced choice is
+/// dropped when thinking is on (the API rejects it), and
+/// `parallel_tool_calls` becomes `disable_parallel_tool_use`, on an `auto`
+/// choice when there is none.
+fn wire_tool_choice(request: &ChatRequest, options: &Options) -> Option<Value> {
+    let mut choice = request.tool_choice.as_ref().and_then(tool_choice);
+    let forced = choice
+        .as_ref()
+        .and_then(|c| c.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|t| t == "any" || t == "tool");
+    if forced && options.thinking_on() {
+        choice = None;
+    }
+    if let Some(parallel) = request.parallel_tool_calls {
+        let mut value = choice.unwrap_or_else(|| json!({"type": "auto"}));
+        if let Some(object) = value.as_object_mut() {
+            object.insert("disable_parallel_tool_use".into(), Value::Bool(!parallel));
+        }
+        choice = Some(value);
+    }
+    choice
+}
+
 fn tool_choice(choice: &ToolChoice) -> Option<Value> {
     match choice {
         ToolChoice::Auto => Some(json!({"type": "auto"})),
         ToolChoice::None => Some(json!({"type": "none"})),
-        ToolChoice::Required => Some(json!({"type": "any"})),
+        // `"any"` is `{"type": "any"}` in `ChatAnthropic.bind_tools`;
+        // `Required` keeps meaning the same.
+        ToolChoice::Required | ToolChoice::Any => Some(json!({"type": "any"})),
         ToolChoice::Tool(name) => Some(json!({"type": "tool", "name": name})),
         _ => None,
     }
 }
 
-/// Leading system messages go into the dedicated field; later ones stay in place.
-fn split_system(messages: &[Message]) -> (Option<Cow<'_, str>>, &[Message]) {
-    let mut texts = Vec::new();
-    while let Some(Message::System { content, .. }) = messages.get(texts.len()) {
-        texts.push(content.as_str());
+/// Blocks a mid-conversation system message may carry besides text.
+const TOOL_CHANGE_BLOCK_TYPES: [&str; 2] = ["tool_addition", "tool_removal"];
+
+/// A run of consecutive system messages, which LangChain's `_merge_messages`
+/// turns into one.
+type SystemRun<'a> = Vec<&'a Message>;
+
+/// The content of a run of system messages, LangChain's `_merge_messages`
+/// followed by `_format_system_content`: one message with plain text stays
+/// text; otherwise the messages become a block list (plain text as a text
+/// block), narrowed to what Anthropic accepts. Tool-change blocks are kept
+/// only when `preserve_tool_changes`.
+fn system_content<'a>(run: &[&'a Message], preserve_tool_changes: bool) -> System<'a> {
+    if let [Message::System { content, content_blocks, .. }] = run
+        && content_blocks.is_empty()
+    {
+        return System::Text(Cow::Borrowed(content));
     }
-    let system = match texts.as_slice() {
-        [] => None,
-        [only] => Some(Cow::from(*only)),
-        many => Some(many.join("\n\n").into()),
-    };
-    (system, &messages[texts.len()..])
+    let mut blocks = Vec::new();
+    for message in run {
+        if let Message::System { content, content_blocks, .. } = message {
+            if content_blocks.is_empty() {
+                blocks.push(json!({"type": "text", "text": content}));
+            } else {
+                blocks.extend(
+                    content_blocks.iter().filter_map(|b| system_block(b, preserve_tool_changes)),
+                );
+            }
+        }
+    }
+    System::Blocks(blocks)
 }
 
-fn wire_messages(messages: &[Message]) -> Result<Vec<WireMessage<'_>>> {
+/// A block of a system message's list content, LangChain's
+/// `_format_system_content`: text with its `cache_control` and citations, and
+/// `tool_addition` / `tool_removal` blocks when `preserve_tool_changes`.
+/// Anything else is left out, as Anthropic rejects it.
+fn system_block(block: &ContentBlock, preserve_tool_changes: bool) -> Option<Value> {
+    match block {
+        ContentBlock::Text { text, annotations, extras, .. } => {
+            let mut out = Map::new();
+            out.insert("type".into(), "text".into());
+            out.insert("text".into(), text.clone().into());
+            if let Some(cache_control) = extras.get(CACHE_CONTROL) {
+                out.insert(CACHE_CONTROL.into(), cache_control.clone());
+            }
+            if !annotations.is_empty() {
+                let citations: Vec<Value> =
+                    annotations.iter().filter_map(citation_from_v1).collect();
+                out.insert("citations".into(), citations.into());
+            }
+            Some(Value::Object(out))
+        }
+        ContentBlock::NonStandard { value, .. } => {
+            let kind = value.get("type").and_then(Value::as_str)?;
+            if kind == "text" {
+                let narrowed: Map<String, Value> = value
+                    .as_object()?
+                    .iter()
+                    .filter(|(k, _)| {
+                        ["type", "text", "cache_control", "citations"].contains(&k.as_str())
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                Some(Value::Object(narrowed))
+            } else if preserve_tool_changes && TOOL_CHANGE_BLOCK_TYPES.contains(&kind) {
+                Some(value.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// System turns sent where they are, LangChain's
+/// `_format_in_place_system_messages`; one whose content is narrowed away
+/// entirely (or is empty) is left out, as Anthropic rejects it.
+fn in_place_system_turns<'a>(pending: &[SystemRun<'a>]) -> Vec<WireMessage<'a>> {
+    pending
+        .iter()
+        .filter_map(|run| {
+            let content: Vec<Block<'a>> = match system_content(run, true) {
+                System::Text(text) if text.is_empty() => return None,
+                System::Text(Cow::Borrowed(text)) => vec![text_block(text)],
+                System::Text(Cow::Owned(text)) => {
+                    vec![Block::Owned(json!({"type": "text", "text": text}))]
+                }
+                System::Blocks(blocks) => blocks.into_iter().map(Block::Owned).collect(),
+            };
+            (!content.is_empty()).then_some(WireMessage { role: "system", content })
+        })
+        .collect()
+}
+
+/// Whether a system message may follow this turn in place, LangChain's
+/// `_previous_turn_allows_system`: after a user turn, or an assistant turn
+/// ending with a server tool result.
+fn previous_turn_allows_system(previous: Option<&WireMessage<'_>>) -> bool {
+    let Some(previous) = previous else { return false };
+    let block_type = |block: &Block<'_>| {
+        let value: &Value = match block {
+            Block::Raw(value) => value,
+            Block::Owned(value) => value,
+            Block::Known(_) => return None,
+        };
+        value.get("type").and_then(Value::as_str).map(str::to_owned)
+    };
+    previous.role == "user"
+        || (previous.role == "assistant"
+            && previous
+                .content
+                .last()
+                .and_then(block_type)
+                .is_some_and(|kind| kind.ends_with("_tool_result")))
+}
+
+/// Puts a system message that is not sent in place into the top-level
+/// `system` field, which LangChain allows only once.
+fn hoist<'a>(
+    system: &mut Option<System<'a>>,
+    claimed: &mut bool,
+    run: &[&'a Message],
+) -> Result<()> {
+    if *claimed {
+        return Err(Error::InvalidInput(
+            "Received multiple non-consecutive system messages.".into(),
+        ));
+    }
+    *claimed = true;
+    *system = Some(system_content(run, false));
+    Ok(())
+}
+
+/// The top-level `system` field and the messages, LangChain's
+/// `_format_messages`. Consecutive system messages are merged. A leading one
+/// becomes the `system` field. A later one stays in place only when
+/// `mid_conversation_system_messages` (from the model's profile) and it
+/// follows a user turn (or an assistant turn ending with a server tool
+/// result), or another such system message; it is then sent before the next
+/// assistant turn or at the end. Otherwise it is moved into the `system`
+/// field, which fails if that is already taken.
+fn format_messages(
+    messages: &[Message],
+    mid_conversation_system_messages: bool,
+) -> Result<(Option<System<'_>>, Vec<WireMessage<'_>>)> {
+    let mut system: Option<System<'_>> = None;
+    let mut claimed = false;
+    let mut pending: Vec<SystemRun<'_>> = Vec::new();
     let mut out: Vec<WireMessage<'_>> = Vec::with_capacity(messages.len());
     let mut previous_was_tool = false;
-    for message in messages {
+    let mut index = 0;
+    let mut position = 0;
+    while index < messages.len() {
+        let message = &messages[index];
+        if matches!(message, Message::System { .. }) {
+            let run: SystemRun<'_> = messages[index..]
+                .iter()
+                .take_while(|m| matches!(m, Message::System { .. }))
+                .collect();
+            index += run.len();
+            let first = position == 0;
+            position += 1;
+            previous_was_tool = false;
+            if first {
+                system = Some(system_content(&run, true));
+                claimed = true;
+            } else if mid_conversation_system_messages
+                && (!pending.is_empty() || previous_turn_allows_system(out.last()))
+            {
+                pending.push(run);
+            } else {
+                hoist(&mut system, &mut claimed, &run)?;
+            }
+            continue;
+        }
+        index += 1;
+        position += 1;
         let is_tool = matches!(message, Message::Tool(_));
         let (role, content) = match message {
-            Message::System { content, .. } => ("system", vec![text_block(content)]),
-            Message::Human { content, .. } => ("user", blocks(content)?),
-            Message::Ai(reply) => ("assistant", blocks(&reply.content)?),
+            Message::System { .. } => continue,
+            Message::Human { content, .. } => ("user", blocks(content, true, true)?),
+            Message::Ai(reply) => {
+                // Provider data goes back only to the provider that made it.
+                let provider =
+                    reply.response_metadata.get("model_provider").and_then(Value::as_str);
+                let ours = provider.is_none_or(|p| p == PROVIDER);
+                ("assistant", blocks(&reply.content, ours, provider == Some(PROVIDER))?)
+            }
             Message::Tool(result) => {
                 // List content becomes the result's content blocks, as in LangChain.
                 let content = if result.is_multimodal() {
-                    ToolResultContent::Blocks(blocks(&result.content_blocks)?)
+                    ToolResultContent::Blocks(blocks(&result.content_blocks, true, true)?)
                 } else {
                     ToolResultContent::Text(&result.content)
                 };
@@ -371,20 +877,41 @@ fn wire_messages(messages: &[Message]) -> Result<Vec<WireMessage<'_>>> {
                     })],
                 )
             }
+            Message::Remove(_) => {
+                return Err(Error::InvalidInput(
+                    "a RemoveMessage cannot be sent to a chat model".into(),
+                ));
+            }
         };
+        let merges = is_tool && previous_was_tool && !out.is_empty();
+        if (merges || !content.is_empty()) && !pending.is_empty() {
+            if role == "assistant" {
+                out.extend(in_place_system_turns(&pending));
+            } else {
+                for run in &pending {
+                    hoist(&mut system, &mut claimed, run)?;
+                }
+            }
+            pending.clear();
+        }
         // Results of parallel calls must share one message.
         match out.last_mut() {
-            Some(last) if is_tool && previous_was_tool => last.content.extend(content),
+            Some(last) if merges => last.content.extend(content),
             _ if content.is_empty() => {}
             _ => out.push(WireMessage { role, content }),
         }
         previous_was_tool = is_tool;
     }
-    Ok(out)
+    out.extend(in_place_system_turns(&pending));
+    // An empty block list carries no instructions, so the field is dropped.
+    if matches!(&system, Some(System::Blocks(blocks)) if blocks.is_empty()) {
+        system = None;
+    }
+    Ok((system, out))
 }
 
 fn text_block(text: &str) -> Block<'_> {
-    Block::Known(KnownBlock::Text { text })
+    Block::Known(KnownBlock::Text { text, citations: None, cache_control: None })
 }
 
 fn invalid<T>(message: &str) -> Result<T> {
@@ -486,13 +1013,66 @@ fn data_block<'a>(block: &'a ContentBlock) -> Result<Block<'a>> {
     Ok(Block::Known(known))
 }
 
-fn blocks(content: &[ContentBlock]) -> Result<Vec<Block<'_>>> {
+/// The Anthropic blocks of `content`, LangChain's `_format_messages` with
+/// `_convert_from_v1_to_anthropic`. Reasoning with a signature goes back as
+/// thinking, server tool blocks as `server_tool_use` and their results, and
+/// non-standard and provider blocks verbatim, when `ours` (the content came
+/// from this provider); otherwise they are left out.
+///
+/// An invalid tool call with an id and a name goes back as a `tool_use`:
+/// in place with input `{}` when `anthropic` (the reply's `model_provider`
+/// is `anthropic`, `_convert_from_v1_to_anthropic`), otherwise after the
+/// other blocks with its arguments when they are a JSON object, and `{}`
+/// when not (`_format_messages`), unless a tool call has its id.
+fn blocks(content: &[ContentBlock], ours: bool, anthropic: bool) -> Result<Vec<Block<'_>>> {
     let mut out = Vec::with_capacity(content.len());
+    let mut later: Vec<Block<'_>> = Vec::new();
     for block in content {
         let wire = match block {
             // The API rejects empty text.
-            ContentBlock::Text { text } if text.is_empty() => continue,
-            ContentBlock::Text { text } => text_block(text),
+            ContentBlock::Text { text, .. } if text.is_empty() => continue,
+            ContentBlock::Text { text, annotations, extras, .. } => {
+                let citations = (!annotations.is_empty())
+                    .then(|| annotations.iter().filter_map(citation_from_v1).collect());
+                Block::Known(KnownBlock::Text {
+                    text,
+                    citations,
+                    cache_control: extras.get(CACHE_CONTROL),
+                })
+            }
+            ContentBlock::Reasoning(reasoning) if ours => {
+                let Some(signature) = reasoning.extras.get("signature") else { continue };
+                Block::Owned(json!({
+                    "type": "thinking",
+                    "thinking": reasoning.reasoning,
+                    "signature": signature,
+                }))
+            }
+            ContentBlock::ServerToolCall(call) if ours => {
+                Block::Owned(Value::Object(server_tool_use(call)))
+            }
+            ContentBlock::ServerToolResult(result) if ours => {
+                let Some(kind) = result.extras.get("block_type").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mut wire = Map::new();
+                if let Some(output) = &result.output {
+                    wire.insert("content".into(), output.clone());
+                }
+                if kind == "mcp_tool_result" {
+                    let failed = result.status == ServerToolStatus::Error;
+                    wire.insert("is_error".into(), Value::Bool(failed));
+                }
+                wire.insert("tool_use_id".into(), result.tool_call_id.clone().into());
+                wire.insert("type".into(), kind.into());
+                if let Some(caller) = result.extras.get("caller") {
+                    wire.insert("caller".into(), caller.clone());
+                }
+                Block::Owned(Value::Object(wire))
+            }
+            ContentBlock::NonStandard { value, .. } if ours && value.is_object() => {
+                Block::Raw(value)
+            }
             // Images as images, files and plain text as documents, as in
             // LangChain; audio and video are an error there too.
             ContentBlock::Image(_)
@@ -505,15 +1085,75 @@ fn blocks(content: &[ContentBlock]) -> Result<Vec<Block<'_>>> {
                 name: &call.name,
                 input: Cow::Borrowed(&call.args),
             }),
-            // The input must be an object, so the broken text is wrapped in one.
-            ContentBlock::InvalidToolCall { id, name, args, .. } => {
-                let input = Cow::Owned(json!({"INVALID_JSON": args}));
-                Block::Known(KnownBlock::ToolUse { id, name, input })
+            ContentBlock::InvalidToolCall { id, name, .. } if id.is_empty() || name.is_empty() => {
+                continue;
             }
-            ContentBlock::Provider { provider, data } if provider == PROVIDER => Block::Raw(data),
+            ContentBlock::InvalidToolCall { id, name, .. } if anthropic => {
+                Block::Known(KnownBlock::ToolUse { id, name, input: Cow::Owned(json!({})) })
+            }
+            ContentBlock::InvalidToolCall { id, name, args, .. } => {
+                let called = |block: &ContentBlock| matches!(block, ContentBlock::ToolCall(call) if call.id == *id);
+                if !content.iter().any(called) {
+                    let args = if args.is_empty() { "{}" } else { args.as_str() };
+                    let input = match serde_json::from_str::<Value>(args) {
+                        Ok(input @ Value::Object(_)) => input,
+                        _ => json!({}),
+                    };
+                    later.push(Block::Known(KnownBlock::ToolUse {
+                        id,
+                        name,
+                        input: Cow::Owned(input),
+                    }));
+                }
+                continue;
+            }
+            ContentBlock::Provider { provider, data } if ours && provider == PROVIDER => {
+                Block::Raw(data)
+            }
+            // The Messages API has no refusal input block.
+            ContentBlock::Refusal(_) => continue,
             _ => continue,
         };
         out.push(wire);
     }
+    out.extend(later);
     Ok(out)
+}
+
+/// A server tool call as `_convert_from_v1_to_anthropic` sends it back:
+/// `code_interpreter` as `code_execution`, `remote_mcp` as an
+/// `mcp_tool_use` named after `extras["tool_name"]` (with its
+/// `server_name`), a `partial_json` in the extras instead of the input, and
+/// the `caller`.
+fn server_tool_use(call: &ServerToolCall) -> Map<String, Value> {
+    let mut wire = Map::new();
+    wire.insert("id".into(), call.id.clone().into());
+    let partial_json = call.extras.get("partial_json").filter(|p| truthy(p));
+    match partial_json {
+        Some(partial_json) => {
+            wire.insert("input".into(), json!({}));
+            wire.insert("partial_json".into(), partial_json.clone());
+        }
+        None => {
+            wire.insert("input".into(), call.args.clone());
+        }
+    }
+    let remote_mcp = call.name == "remote_mcp";
+    if call.name == "code_interpreter" {
+        wire.insert("name".into(), "code_execution".into());
+    } else if remote_mcp {
+        for (key, wire_key) in [("tool_name", "name"), ("server_name", "server_name")] {
+            if let Some(value) = call.extras.get(key) {
+                wire.insert(wire_key.into(), value.clone());
+            }
+        }
+    } else {
+        wire.insert("name".into(), call.name.clone().into());
+    }
+    if let Some(caller) = call.extras.get("caller") {
+        wire.insert("caller".into(), caller.clone());
+    }
+    let kind = if remote_mcp { "mcp_tool_use" } else { "server_tool_use" };
+    wire.insert("type".into(), kind.into());
+    wire
 }

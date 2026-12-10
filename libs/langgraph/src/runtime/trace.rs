@@ -199,6 +199,11 @@ impl Trace {
         self
     }
 
+    /// The identifier of this run, as its events carry it.
+    pub fn run_id(&self) -> &str {
+        self.path.last().map_or("", String::as_str)
+    }
+
     /// The same run, for a graph whose own events are not shown.
     pub fn quiet(&self) -> Self {
         Self { quiet: true, ..self.clone() }

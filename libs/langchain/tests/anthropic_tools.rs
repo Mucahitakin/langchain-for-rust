@@ -503,11 +503,11 @@ impl ToolApprover for AllowAll {
 }
 
 #[tokio::test]
-async fn bash_needs_approval_and_keeps_its_session() {
+async fn bash_needs_approval_when_asked_and_keeps_its_session() {
     let dir = temp_dir("bash");
     let model = script(vec![call("denied", "bash", json!({"command": "echo made > made.txt"}))]);
     let agent = create_agent(model)
-        .middleware(ClaudeBash::new(Shell::new().working_dir(&dir)))
+        .middleware(ClaudeBash::new(Shell::new().working_dir(&dir).with_approval()))
         .build()
         .unwrap();
     let r = results(&agent.run("go").await.unwrap());
@@ -588,7 +588,9 @@ async fn chat_anthropic_sends_the_native_tool_types() {
             {"type": "text_editor_20250728", "name": "str_replace_based_edit_tool"}
         ])
     );
-    assert!(body["system"].as_str().unwrap().contains("MEMORY PROTOCOL"));
+    // As in Python, the prompt is added as a block of the system message.
+    let system = body["system"].as_array().unwrap();
+    assert!(system.iter().any(|block| block["text"].as_str().unwrap().contains("MEMORY PROTOCOL")));
     let result = &body["messages"][2]["content"][0];
     assert_eq!(result["type"], "tool_result");
     assert_eq!(result["content"], "File created successfully at: /memories/a.md");

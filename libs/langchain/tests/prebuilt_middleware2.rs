@@ -92,15 +92,26 @@ fn options<'a>(request: &'a ChatRequest, provider: &str) -> &'a serde_json::Valu
 #[tokio::test]
 async fn refusal_becomes_an_error_and_fallback_can_catch_it() {
     let refusing = || {
-        Ok(AiMessage {
+        // Anthropic's refusal stop reason, with its `stop_details`.
+        let mut reply = AiMessage {
             stop_reason: Some(StopReason::Refusal),
             ..AiMessage::new("I can't help with that")
-        })
+        };
+        reply.response_metadata.insert("stop_reason".into(), json!("refusal"));
+        reply.response_metadata.insert(
+            "stop_details".into(),
+            json!({"category": "cyber", "explanation": "not allowed"}),
+        );
+        Ok(reply)
     };
     let model = fake(vec![refusing()]);
     let agent = Agent::builder(model).middleware(ModelRefusal::new()).build().unwrap();
     let error = agent.run("hi").await.unwrap_err();
     assert!(ModelRefusal::is_refusal(&error), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "Model refused to produce the requested output (category='cyber'): not allowed"
+    );
 
     let primary = fake(vec![refusing()]);
     let backup = fake(vec![says("fine")]);
@@ -114,22 +125,70 @@ async fn refusal_becomes_an_error_and_fallback_can_catch_it() {
     assert_eq!(outcome.finish, Finish::Completed);
 }
 
+#[tokio::test]
+async fn a_refused_provider_answer_is_a_refusal_error() {
+    // Python catches the `StructuredOutputValidationError` and raises the
+    // refusal of its `ai_message` instead.
+    let mut reply = AiMessage::new("");
+    reply.additional_kwargs.insert("refusal".into(), json!("I can't help with that."));
+    let model = fake(vec![Ok(reply)]);
+    let format = ResponseFormat::from(ProviderStrategy::new(langchain_core::utils::OutputSchema {
+        name: "answer".into(),
+        schema: json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+    }));
+    let agent = Agent::builder(model.clone())
+        .response_format(format.clone())
+        .middleware(ModelRefusal::new())
+        .build()
+        .unwrap();
+    let error = agent.run("hi").await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Model refused to produce the requested output: I can't help with that."
+    );
+
+    let mut reply = AiMessage::new("");
+    reply.additional_kwargs.insert("refusal".into(), json!("no"));
+    let agent = Agent::builder(fake(vec![Ok(reply)])).response_format(format).build().unwrap();
+    let error = agent.run("hi").await.unwrap_err();
+    assert!(!ModelRefusal::is_refusal(&error));
+    assert!(
+        error.to_string().contains(
+            "Failed to parse structured output for tool 'response_format': Native structured \
+             output expected valid JSON for response_format"
+        ),
+        "{error}"
+    );
+}
+
 // ---------------------------------------------------------------- tool error
 
 #[tokio::test]
 async fn tool_errors_are_mapped_by_the_handler() {
     let model = fake(vec![call("broken", json!({"text": "x"})), says("done")]);
-    let handler = ToolError::new(|failure, call| match failure {
-        ToolFailure::Output(_) => ToolErrorAction::Message(format!("{} failed", call.name)),
-        ToolFailure::Error(_) => ToolErrorAction::Keep,
+    let handler = ToolError::new(|error, request| match error {
+        Error::Tool(_) => Some(format!("{} failed", request.call.name).into()),
+        _ => None,
     });
     let agent = Agent::builder(model).tool(failing_tool()).middleware(handler).build().unwrap();
     let outcome = agent.run("go").await.unwrap();
     assert_eq!(tool_texts(outcome.messages()), ["broken failed"]);
+    assert!(matches!(&outcome.messages()[2], Message::Tool(result) if result.is_error));
 
+    // Without content from the handler the error ends the run, as without
+    // the middleware.
     let model = fake(vec![call("broken", json!({"text": "x"}))]);
-    let raise = ToolError::new(|_, _| ToolErrorAction::Raise);
-    let agent = Agent::builder(model).tool(failing_tool()).middleware(raise).build().unwrap();
+    let keep = ToolError::new(|_, _| None);
+    let agent = Agent::builder(model).tool(failing_tool()).middleware(keep).build().unwrap();
+    assert!(matches!(agent.run("go").await, Err(Error::Tool(_))));
+    let model = fake(vec![call("broken", json!({"text": "x"}))]);
+    let agent = Agent::builder(model).tool(failing_tool()).build().unwrap();
+    assert!(matches!(agent.run("go").await, Err(Error::Tool(_))));
+
+    // Only the tools named are handled.
+    let model = fake(vec![call("broken", json!({"text": "x"}))]);
+    let other = ToolError::message("hidden").tools(["other"]);
+    let agent = Agent::builder(model).tool(failing_tool()).middleware(other).build().unwrap();
     assert!(matches!(agent.run("go").await, Err(Error::Tool(_))));
 
     // Successful calls are not touched.
@@ -335,7 +394,7 @@ async fn paused_turns_are_continued_and_joined() {
     assert_eq!(outcome.text(), "hello world");
     let reply = outcome.state.last_reply().unwrap();
     assert_eq!(reply.id.as_deref(), Some("last"));
-    assert_eq!(reply.usage.unwrap().input_tokens, 15);
+    assert_eq!(reply.usage.as_ref().unwrap().input_tokens, 15);
     let requests = inner.requests();
     assert_eq!(requests.len(), 2);
     // The paused reply goes back unchanged, with no new user message.

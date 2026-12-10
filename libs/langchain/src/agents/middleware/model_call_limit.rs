@@ -29,6 +29,11 @@ impl Middleware for ModelCallLimit {
         crate::agents::middleware::Hooks::NONE.with_before_model().with_after_model()
     }
 
+    fn can_jump_to(&self, _: super::HookKind) -> Vec<Jump> {
+        // Python's `@hook_config(can_jump_to=["end"])`.
+        vec![Jump::End]
+    }
+
     async fn before_model(&self, state: &AgentState, _: &Context) -> Result<Hook> {
         let over = |limit: Option<u64>, used: u64| limit.is_some_and(|max| used >= max);
         if !over(self.per_run, state.run.model_calls)

@@ -9,7 +9,7 @@ use langchain_core::tools::ToolDefinition;
 use langchain_core::utils::OutputSchema;
 use langchain_core::*;
 use langchain_google_genai::{
-    ChatGoogleGenerativeAi, GoogleGenerativeAiEmbeddings, HttpConfig, TaskType,
+    ChatGoogleGenerativeAi, GoogleGenerativeAiEmbeddings, HttpConfig, TaskType, ThinkingLevel,
 };
 use serde_json::{Value, json};
 use wiremock::matchers::{body_partial_json, header, method, path, query_param};
@@ -61,6 +61,7 @@ fn result(id: &str, content: &str, is_error: bool) -> Message {
         content_blocks: Vec::new(),
         is_error,
         artifact: None,
+        ..ToolMessage::default()
     })
 }
 
@@ -103,6 +104,9 @@ async fn sends_a_tool_conversation_and_replays_signatures() {
                 ContentBlock::image_url("https://x.test/a.JPG?s=1"),
             ],
             name: None,
+            additional_kwargs: Default::default(),
+            id: None,
+            response_metadata: Default::default(),
         },
         Message::Ai(earlier),
         result("lc_0_ab", "fine", false),
@@ -151,14 +155,21 @@ async fn sends_a_tool_conversation_and_replays_signatures() {
     assert_eq!(reply.text(), "ok");
     assert_eq!(reply.stop_reason, Some(StopReason::ToolUse));
     assert_eq!((reply.id.as_deref(), reply.model.as_deref()), (Some("r1"), Some("m-001")));
-    let usage = Usage { input_tokens: 10, output_tokens: 5, cached_input_tokens: 4 };
+    // LangChain: thoughts count as output and as reasoning tokens.
+    let usage = Usage { input_tokens: 10, output_tokens: 5, ..Usage::default() }
+        .with_cache_read(4)
+        .with_reasoning(2);
     assert_eq!(reply.usage, Some(usage));
+    assert_eq!(reply.response_metadata["model_provider"], "google_genai");
+    assert_eq!(reply.response_metadata["model_name"], "m-001");
     let calls: Vec<_> = reply.tool_calls().collect();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].id.starts_with("lc_0_"), "{}", calls[0].id);
     assert_eq!(calls[0].args, json!({"x": 1}));
-    assert!(matches!(&reply.content[2], ContentBlock::InvalidToolCall { id, .. } if id == "given"));
-    let ContentBlock::Provider { provider, data } = &reply.content[3] else { panic!() };
+    // The thought is a reasoning block first, as in LangChain v1.
+    assert_eq!(reply.content[0], ContentBlock::reasoning("thinking..."));
+    assert!(matches!(&reply.content[3], ContentBlock::InvalidToolCall { id, .. } if id == "given"));
+    let ContentBlock::Provider { provider, data } = &reply.content[4] else { panic!() };
     assert_eq!(provider, "google_genai");
     assert_eq!(data["parts"].as_array().unwrap().len(), 3, "the thought is dropped");
     assert_eq!(data["parts"][1]["thoughtSignature"], "sig==");
@@ -202,9 +213,12 @@ async fn maps_tool_choice_and_structured_output() {
     assert_eq!(config["responseMimeType"], "application/json");
     assert_eq!(config["responseJsonSchema"]["properties"]["value"]["type"], "integer");
 
-    for (choice, mode) in
-        [(ToolChoice::Auto, "AUTO"), (ToolChoice::None, "NONE"), (ToolChoice::Required, "ANY")]
-    {
+    for (choice, mode) in [
+        (ToolChoice::Auto, "AUTO"),
+        (ToolChoice::None, "NONE"),
+        (ToolChoice::Required, "ANY"),
+        (ToolChoice::Any, "ANY"),
+    ] {
         let request = ChatRequest::new(vec![Message::human("h")]).with_tool_choice(choice);
         model.generate(&request).await.unwrap();
         let body = sent(&server).await;
@@ -306,6 +320,10 @@ async fn streams_text_and_function_calls() {
     let reply = collect_stream(model.stream(&request).await.unwrap()).await.unwrap();
 
     assert_eq!(reply.text(), "Merhaba!");
+    // Thoughts are reasoning blocks, as in LangChain v1.
+    assert_eq!(reply.content[0], ContentBlock::reasoning("plan"));
+    assert_eq!(reply.response_metadata["finish_reason"], "STOP");
+    assert_eq!(reply.response_metadata["model_provider"], "google_genai");
     assert_eq!(reply.tool_calls().next().unwrap().id, "c1");
     assert_eq!(reply.stop_reason, Some(StopReason::ToolUse));
     assert_eq!(reply.usage.unwrap().total(), 3);
@@ -496,4 +514,229 @@ async fn data_blocks_without_a_usable_source_fail_before_sending() {
         assert!(error.contains("must contain 'url', 'base64'"), "{error}");
     }
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replies_carry_safety_ratings_thoughts_and_totals() {
+    let body = ResponseTemplate::new(200).set_body_json(json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [
+                {"text": "Let me think.", "thought": true}, {"text": "Yes."}]},
+            "finishReason": "STOP",
+            "safetyRatings": [{"category": "HARM_CATEGORY_HARASSMENT", "probability": "NEGLIGIBLE"}]
+        }],
+        "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2,
+                          "thoughtsTokenCount": 3, "totalTokenCount": 9},
+        "modelVersion": "gemini-x"
+    }));
+    let (_server, model) = serve(GENERATE, body).await;
+    let reply = model.generate(&ChatRequest::new(vec![Message::human("h")])).await.unwrap();
+    assert_eq!(reply.content[0], ContentBlock::reasoning("Let me think."));
+    assert_eq!(reply.text(), "Yes.");
+    assert_eq!(
+        reply.response_metadata["safety_ratings"],
+        json!([{"category": "HARM_CATEGORY_HARASSMENT", "probability": "NEGLIGIBLE"}])
+    );
+    assert_eq!(reply.response_metadata["finish_reason"], "STOP");
+    let usage = reply.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens, usage.total_tokens), (4, 5, 9));
+    assert_eq!(usage.output_token_details.reasoning, Some(3));
+    assert_eq!(usage.input_token_details.cache_read, Some(0));
+}
+
+fn with_levels(model: ChatGoogleGenerativeAi, levels: Value) -> ChatGoogleGenerativeAi {
+    let profile = json!({"reasoning_effort_levels": levels});
+    model.with_profile(language_models::ModelProfile::from_value(profile).unwrap())
+}
+
+#[tokio::test]
+async fn xhigh_falls_back_to_high_unless_the_profile_lists_it() {
+    let (server, model) = serve(GENERATE, reply(json!([{"text": "ok"}]), "STOP")).await;
+    let request = ChatRequest::new(vec![Message::human("h")]);
+    let config = |body: Value| body["generationConfig"]["thinkingConfig"].clone();
+
+    let xhigh = model.clone().with_reasoning_effort(ThinkingLevel::XHigh);
+    xhigh.generate(&request).await.unwrap();
+    assert_eq!(config(sent(&server).await), json!({"thinkingLevel": "HIGH"}));
+
+    let listed = with_levels(xhigh, json!(["low", "high", "xhigh"]));
+    listed.generate(&request).await.unwrap();
+    assert_eq!(config(sent(&server).await), json!({"thinkingLevel": "XHIGH"}));
+
+    // The level wins over a budget; thoughts are asked for as set.
+    let both = model
+        .clone()
+        .with_thinking_budget(512)
+        .with_reasoning_effort(ThinkingLevel::Low)
+        .with_include_thoughts(true);
+    both.generate(&request).await.unwrap();
+    assert_eq!(
+        config(sent(&server).await),
+        json!({"thinkingLevel": "LOW", "includeThoughts": true})
+    );
+
+    model.clone().with_thinking_budget(0).generate(&request).await.unwrap();
+    assert_eq!(config(sent(&server).await), json!({"thinkingBudget": 0}));
+
+    model.generate(&request).await.unwrap();
+    assert!(sent(&server).await.get("generationConfig").is_none());
+}
+
+#[tokio::test]
+async fn gemini_2_5_flash_drops_a_zero_budget() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/models/gemini-2.5-flash:generateContent"))
+        .respond_with(reply(json!([{"text": "ok"}]), "STOP"))
+        .mount(&server)
+        .await;
+    let config = HttpConfig::new(server.uri());
+    let model = ChatGoogleGenerativeAi::with_config("gemini-2.5-flash", &KEY.into(), config)
+        .unwrap()
+        .with_thinking_budget(0);
+    model.generate(&ChatRequest::new(vec![Message::human("h")])).await.unwrap();
+    assert!(sent(&server).await.get("generationConfig").is_none());
+}
+
+#[test]
+fn tool_choice_support_reads_the_profile() {
+    let model =
+        ChatGoogleGenerativeAi::with_config("m", &KEY.into(), HttpConfig::new("http://localhost"))
+            .unwrap();
+    // Unknown model: assumed supported.
+    assert!(model.supports_tool_choice());
+    let profile = |value: Value| language_models::ModelProfile::from_value(value).unwrap();
+    assert!(
+        !model.clone().with_profile(profile(json!({"tool_choice": false}))).supports_tool_choice()
+    );
+    assert!(model.with_profile(profile(json!({"max_input_tokens": 1}))).supports_tool_choice());
+}
+
+async fn serve_model(
+    model: &str,
+    response: ResponseTemplate,
+) -> (MockServer, ChatGoogleGenerativeAi) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/models/{model}:generateContent")))
+        .respond_with(response)
+        .mount(&server)
+        .await;
+    let config = HttpConfig::new(server.uri());
+    (server, ChatGoogleGenerativeAi::with_config(model, &KEY.into(), config).unwrap())
+}
+
+#[tokio::test]
+async fn a_zero_budget_is_dropped_for_the_normalized_gemini_2_5_flash() {
+    let (server, model) =
+        serve_model("EU.gemini-2.5-flash", reply(json!([{"text": "ok"}]), "STOP")).await;
+    model
+        .with_thinking_budget(0)
+        .generate(&ChatRequest::new(vec![Message::human("h")]))
+        .await
+        .unwrap();
+    assert!(sent(&server).await.get("generationConfig").is_none());
+}
+
+#[tokio::test]
+async fn fixed_sampling_models_drop_sampling_and_refuse_prefills() {
+    for name in ["gemini-3.6-flash-001", "eu.gemini-4-neon", "gemini-2.5-pro"] {
+        let (server, model) = serve_model(name, reply(json!([{"text": "ok"}]), "STOP")).await;
+        let request = ChatRequest::new(vec![Message::human("h")]).with_temperature(0.3);
+        model.generate(&request).await.unwrap();
+        assert!(sent(&server).await.get("generationConfig").is_none(), "{name}");
+        let request = request.with_max_tokens(9);
+        model.generate(&request).await.unwrap();
+        assert_eq!(sent(&server).await["generationConfig"], json!({"maxOutputTokens": 9}));
+
+        let prefill = ChatRequest::new(vec![Message::human("h"), Message::ai("Sure, ")]);
+        let error = model.generate(&prefill).await.unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "Model '{name}' does not support model prefilling. The final request turn must \
+                 be a user message or a function response."
+            )),
+            "{error}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+    // Other models keep both.
+    let (server, model) =
+        serve_model("gemini-3.5-flash", reply(json!([{"text": "ok"}]), "STOP")).await;
+    let prefill =
+        ChatRequest::new(vec![Message::human("h"), Message::ai("Sure, ")]).with_temperature(0.3);
+    model.generate(&prefill).await.unwrap();
+    let body = sent(&server).await;
+    assert!(body["generationConfig"]["temperature"].is_number());
+    assert_eq!(body["contents"][1]["role"], "model");
+}
+
+#[tokio::test]
+async fn usage_counts_tool_use_prompts_and_drops_an_untrusted_cache_count() {
+    let (_server, model) = serve(
+        GENERATE,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]},
+                            "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 10, "toolUsePromptTokenCount": 5,
+                              "candidatesTokenCount": 3, "cachedContentTokenCount": 40,
+                              "totalTokenCount": 18}
+        })),
+    )
+    .await;
+    let usage = model.generate(&ChatRequest::new(vec![Message::human("h")])).await.unwrap();
+    let usage = usage.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens, usage.total_tokens), (15, 3, 18));
+    assert_eq!(usage.input_token_details.cache_read, Some(0));
+}
+
+#[tokio::test]
+async fn streamed_thoughts_and_text_form_the_blocks_of_a_complete_reply() {
+    let parts = json!([
+        {"text": "a", "thought": true}, {"text": "b"},
+        {"text": "c", "thought": true}, {"text": "d"}
+    ]);
+    let (_server, model) = serve(GENERATE, reply(parts.clone(), "STOP")).await;
+    let request = ChatRequest::new(vec![Message::human("h")]);
+    let complete = model.generate(&request).await.unwrap();
+
+    let events: Vec<Value> = parts
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, part)| fragment(json!([part]), (i == 3).then_some("STOP")))
+        .collect();
+    let (_server, model) = serve(STREAM, sse(&events)).await;
+    let streamed = collect_stream(model.stream(&request).await.unwrap()).await.unwrap();
+    let kinds = |m: &AiMessage| -> Vec<&'static str> {
+        m.content.iter().map(ContentBlock::type_name).collect()
+    };
+    assert_eq!(kinds(&complete), ["reasoning", "text", "reasoning", "text", "provider"]);
+    assert_eq!(kinds(&streamed), kinds(&complete));
+    assert_eq!(streamed.content[..4], complete.content[..4]);
+}
+
+#[tokio::test]
+async fn stream_usage_is_sent_as_increments_of_the_cumulative_counts() {
+    let mut first = fragment(json!([{"text": "a"}]), None);
+    first["usageMetadata"] =
+        json!({"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12});
+    let mut last = fragment(json!([{"text": "b"}]), Some("STOP"));
+    // Gemini 2.0 lowers the prompt count in the last fragment. LangChain
+    // sends a negative input increment then; counts here are unsigned, so
+    // the increment floors at zero.
+    last["usageMetadata"] =
+        json!({"promptTokenCount": 8, "candidatesTokenCount": 5, "totalTokenCount": 13});
+    let (_server, model) = serve(STREAM, sse(&[first, last])).await;
+    let request = ChatRequest::new(vec![Message::human("h")]);
+    let chunks: Vec<_> = model.stream(&request).await.unwrap().collect().await;
+    let usages: Vec<_> = chunks.iter().filter_map(|c| c.as_ref().unwrap().usage.clone()).collect();
+    assert_eq!(usages.len(), 2);
+    assert_eq!((usages[0].input_tokens, usages[0].output_tokens), (10, 2));
+    assert_eq!(usages[1].output_tokens, 3);
+    assert_eq!(usages[1].total_tokens, 1);
+    let reply = collect_stream(model.stream(&request).await.unwrap()).await.unwrap();
+    let usage = reply.usage.unwrap();
+    assert_eq!((usage.output_tokens, usage.total_tokens), (5, 13));
 }

@@ -221,6 +221,7 @@ impl ToolCommand {
             content_blocks: self.content_blocks.clone(),
             is_error: self.is_error,
             artifact: self.artifact.clone(),
+            ..ToolMessage::default()
         }
     }
 

@@ -65,7 +65,7 @@ pub(crate) async fn run<S: State>(
                 }
                 Outcome::Finished(command) => commands.push((command, true)),
                 Outcome::Recovered(command) => commands.push((command, false)),
-                Outcome::Interrupted(interrupts, _) => open.extend(interrupts),
+                Outcome::Interrupted(interrupts) => open.extend(interrupts),
             }
         }
         if !open.is_empty() {

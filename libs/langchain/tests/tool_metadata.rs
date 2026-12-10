@@ -81,6 +81,10 @@ struct OnceMore(AtomicBool);
 
 #[async_trait::async_trait]
 impl Middleware for OnceMore {
+    fn can_jump_to(&self, _: HookKind) -> Vec<Jump> {
+        vec![Jump::Model]
+    }
+
     async fn after_agent(&self, _: &AgentState, _: &Context) -> Result<Hook> {
         if self.0.swap(true, Ordering::SeqCst) {
             return Ok(Hook::default());

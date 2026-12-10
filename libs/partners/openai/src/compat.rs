@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 
+use langchain_core::language_models::StructuredOutputStyle;
+
 /// How a Chat Completions compatible server differs from OpenAI.
 ///
 /// Start from [`Compatibility::openai`] and change only what the server needs:
@@ -21,11 +23,9 @@ use std::borrow::Cow;
 ///
 /// When [`reasoning_field`](Self::reasoning_field) is set, the reasoning text
 /// the server returns in that field becomes the first block of the reply: a
-/// [`ContentBlock::Provider`](langchain_core::ContentBlock::Provider) named
-/// after [`provider`](Self::provider), whose data is
-/// `{"type": "reasoning", "reasoning": "<text>"}` (see [`reasoning_block`]).
-/// While streaming, the reasoning is collected and arrives as one complete
-/// block when the reply finishes, so text and tool calls stream as usual.
+/// standard [`ContentBlock::Reasoning`](langchain_core::ContentBlock::Reasoning)
+/// (see [`reasoning_block`]), as LangChain v1 shows it. While streaming, it
+/// arrives as reasoning deltas of block 0.
 ///
 /// # Response fields
 ///
@@ -62,6 +62,11 @@ pub struct Compatibility {
     /// Value of `tool_choice` when a tool must be called
     /// ([`ToolChoice::Required`](langchain_core::language_models::ToolChoice::Required)).
     pub required_choice: &'static str,
+    /// Value of `tool_choice` for Python's `"any"`
+    /// ([`ToolChoice::Any`](langchain_core::language_models::ToolChoice::Any)):
+    /// `"required"` for `BaseChatOpenAI`, which maps it so, and `"any"`
+    /// where the integration passes the string on.
+    pub any_choice: &'static str,
     /// Whether the server is known to enforce a `json_schema` response format;
     /// reported by
     /// [`ChatModel::supports_native_structured_output`](langchain_core::ChatModel::supports_native_structured_output).
@@ -71,6 +76,11 @@ pub struct Compatibility {
     /// `{"type": "json_object"}` and starts with a system message that gives
     /// the schema (JSON modes usually require the prompt to mention JSON).
     pub json_schema: bool,
+    /// Sends an output schema as `{"type": "json_object", "schema": <schema>}`,
+    /// as LangChain's `ChatFireworks` and `ChatHuggingFace` do with
+    /// `method="json_schema"`. Takes precedence over
+    /// [`json_schema`](Self::json_schema).
+    pub json_object_schema: bool,
     /// Field of the reply message (and of stream deltas) that carries
     /// reasoning text, such as `reasoning_content` or `reasoning`.
     pub reasoning_field: Option<&'static str>,
@@ -104,6 +114,39 @@ pub struct Compatibility {
     /// its content part, as `ChatOpenAI` (but not `ChatGroq`,
     /// `ChatMistralAI` or `ChatOpenRouter`) does.
     pub prompt_cache_breakpoints: bool,
+    /// How `with_structured_output` works with this server, as its LangChain
+    /// integration does it, reported by
+    /// [`ChatModel::structured_output_style`](langchain_core::ChatModel::structured_output_style):
+    /// `ChatOpenAI`'s
+    /// [`OPENAI`](langchain_core::language_models::StructuredOutputStyle::OPENAI)
+    /// by default; integrations built on `BaseChatOpenAI` without their own
+    /// override use
+    /// [`BASE_OPENAI`](langchain_core::language_models::StructuredOutputStyle::BASE_OPENAI).
+    pub structured_output: StructuredOutputStyle,
+    /// `strict` of a `json_schema` response format when the request leaves
+    /// it unset ([`ChatRequest::output_schema_strict`](langchain_core::ChatRequest::output_schema_strict)
+    /// is `None`): `true` for OpenAI, whose SDK makes a schema derived from
+    /// a type strict, and `None` to leave it out, as `ChatGroq` and
+    /// `ChatOpenRouter` do.
+    pub schema_strict: Option<bool>,
+    /// Sends a [`ContentBlock::Refusal`](langchain_core::ContentBlock::Refusal)
+    /// with text in an assistant message as a `{"type": "refusal"}` content
+    /// part, as `BaseChatOpenAI`'s `_convert_from_v1_to_chat_completions`
+    /// does (the message's content becomes parts then). Refusals without
+    /// text, and all refusals when `false`, are left out.
+    pub refusal_parts: bool,
+    /// The server reports the running usage total with every stream chunk,
+    /// and chunks carry the difference from the previous report, as
+    /// `ChatPerplexity` computes it with `subtract_usage`. `ChatOpenAI`
+    /// takes each chunk's usage as it is.
+    pub cumulative_stream_usage: bool,
+    /// Sends a `json_schema` response format whose request leaves both
+    /// [`output_schema_strict`](langchain_core::ChatRequest::output_schema_strict)
+    /// and the description unset with `"description": null`, as
+    /// `ChatWatsonx` sends a Pydantic class without a docstring
+    /// (`schema.__doc__`; see
+    /// [`StructuredOutputStyle::typed_plain_schema`](langchain_core::language_models::StructuredOutputStyle::typed_plain_schema)).
+    pub null_schema_description: bool,
 }
 
 /// How a server takes image, audio, video and file blocks in Chat Completions
@@ -155,8 +198,10 @@ impl Compatibility {
             message_names: true,
             tool_call_ids: None,
             required_choice: "required",
+            any_choice: "required",
             native_structured_output: true,
             json_schema: true,
+            json_object_schema: false,
             reasoning_field: None,
             echo_reasoning: false,
             response_fields: &[],
@@ -166,6 +211,11 @@ impl Compatibility {
             media_types: OPENAI_MEDIA_TYPES,
             tool_content_as_json: false,
             prompt_cache_breakpoints: true,
+            structured_output: StructuredOutputStyle::OPENAI,
+            schema_strict: Some(true),
+            refusal_parts: true,
+            cumulative_stream_usage: false,
+            null_schema_description: false,
         }
     }
 
@@ -180,24 +230,28 @@ impl Default for Compatibility {
     }
 }
 
-/// Type tag of reasoning blocks in their provider data.
+/// Type tag of reasoning blocks saved by earlier versions in their provider
+/// data.
 pub const REASONING: &str = "reasoning";
 
-/// The block that holds reasoning text from `provider`; see
-/// [`Compatibility`].
+/// The block that holds reasoning text from `provider`: a standard
+/// [`ContentBlock::Reasoning`](langchain_core::ContentBlock::Reasoning), as
+/// LangChain v1 translates the `reasoning_content` of DeepSeek, Groq and
+/// other servers; see [`Compatibility`]. The reply's
+/// `response_metadata["model_provider"]` names the provider.
 pub fn reasoning_block(provider: &str, text: impl Into<String>) -> langchain_core::ContentBlock {
-    langchain_core::ContentBlock::Provider {
-        provider: provider.to_owned(),
-        data: serde_json::json!({"type": REASONING, "reasoning": text.into()}),
-    }
+    let _ = provider;
+    langchain_core::ContentBlock::reasoning(text)
 }
 
-/// Reasoning text of a block made by [`reasoning_block`] for `provider`.
+/// Reasoning text of a reasoning block. A provider block saved by earlier
+/// versions counts only when it is from `provider`.
 pub fn reasoning_text<'a>(
     block: &'a langchain_core::ContentBlock,
     provider: &str,
 ) -> Option<&'a str> {
     match block {
+        langchain_core::ContentBlock::Reasoning(reasoning) => Some(&reasoning.reasoning),
         langchain_core::ContentBlock::Provider { provider: p, data }
             if p == provider && data.get("type").and_then(|t| t.as_str()) == Some(REASONING) =>
         {
@@ -255,4 +309,31 @@ pub(crate) fn kept_fields(
                 .map(|value| ((*name).to_owned(), value))
         })
         .collect()
+}
+
+/// LangChain's `_CHAT_FINISH_REASONS`.
+const CHAT_FINISH_REASONS: [(&str, &str); 4] = [
+    ("stop", "stop"),
+    ("length", "length"),
+    ("tool_calls", "tool_call"),
+    ("content_filter", "content_filter"),
+];
+
+/// `normalized_finish_reason` of a Chat Completions `finish_reason`,
+/// LangChain's `_chat_finish_reason_fields`: `None` without a finish
+/// reason; `refusal` when the reply refused (OpenAI refuses with a normal
+/// `stop`); `tool_call` for a `stop` with tool calls (a forced
+/// `tool_choice` ends with `stop`); `other` for reasons it does not know.
+pub(crate) fn chat_finish_reason_fields(
+    finish_reason: Option<&str>,
+    has_tool_calls: bool,
+    refusal: bool,
+) -> Option<&'static str> {
+    let reason = finish_reason.filter(|r| !r.is_empty())?;
+    let normalized = if refusal {
+        "refusal"
+    } else {
+        CHAT_FINISH_REASONS.iter().find(|(k, _)| *k == reason).map_or("other", |(_, v)| v)
+    };
+    Some(if normalized == "stop" && has_tool_calls { "tool_call" } else { normalized })
 }

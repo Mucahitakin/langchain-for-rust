@@ -54,6 +54,8 @@ async fn waits_for_the_prediction() {
     assert_eq!(reply.text(), "Hello");
     assert_eq!(reply.stop_reason, Some(StopReason::EndTurn));
     assert_eq!(reply.usage.unwrap().total(), 10);
+    // Usage callbacks read the model from `model_name`.
+    assert_eq!(reply.response_metadata["model_name"], "meta/llama-3-8b");
     let body = sent(&server, 0).await;
     assert_eq!(
         body,
@@ -162,6 +164,7 @@ async fn streams_server_sent_events() {
     assert_eq!(reply.text(), "Hello");
     assert_eq!(reply.id.as_deref(), Some("pred123"));
     assert_eq!(reply.stop_reason, Some(StopReason::EndTurn));
+    assert_eq!(reply.response_metadata["model_name"], "meta/llama-3-8b");
     let requests = server.received_requests().await.unwrap();
     let create: Value = requests[0].body_json().unwrap();
     assert_eq!(create["stream"], true);

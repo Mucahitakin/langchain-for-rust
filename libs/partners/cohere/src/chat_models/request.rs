@@ -59,7 +59,9 @@ pub(super) struct WireRequest<'a> {
 #[derive(Serialize)]
 struct ResponseFormat<'a> {
     r#type: &'static str,
-    json_schema: &'a Value,
+    /// Absent in JSON mode, which only asks for some JSON object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    json_schema: Option<&'a Value>,
 }
 
 #[derive(Serialize)]
@@ -174,10 +176,15 @@ impl<'a> WireRequest<'a> {
             messages: wire_messages(&request.messages),
             tools,
             tool_choice,
-            response_format: request
-                .output_schema
-                .as_ref()
-                .map(|s| ResponseFormat { r#type: "json_object", json_schema: &s.schema }),
+            response_format: match &request.output_schema {
+                Some(s) => {
+                    Some(ResponseFormat { r#type: "json_object", json_schema: Some(&s.schema) })
+                }
+                None if request.json_mode => {
+                    Some(ResponseFormat { r#type: "json_object", json_schema: None })
+                }
+                None => None,
+            },
             temperature: request.temperature,
             max_tokens: request.max_tokens,
             stop_sequences: &request.stop,
@@ -216,7 +223,9 @@ fn tools<'a>(
             })?;
             (vec![wire(tool)], Some("REQUIRED"))
         }
-        Some(ToolChoice::Required) => (definitions.iter().map(wire).collect(), Some("REQUIRED")),
+        Some(ToolChoice::Required | ToolChoice::Any) => {
+            (definitions.iter().map(wire).collect(), Some("REQUIRED"))
+        }
         Some(ToolChoice::None) => (definitions.iter().map(wire).collect(), Some("NONE")),
         _ => (definitions.iter().map(wire).collect(), None),
     })
@@ -236,6 +245,7 @@ fn wire_messages(messages: &[Message]) -> Vec<WireMessage<'_>> {
                 tool_call_id: &result.tool_call_id,
                 content: &result.content,
             }),
+            Message::Remove(_) => None,
         })
         .collect()
 }
@@ -253,7 +263,7 @@ fn user_parts(content: &[ContentBlock]) -> Vec<Part<'_>> {
     content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => text_part(text),
+            ContentBlock::Text { text, .. } => text_part(text),
             // An image URL, or base64 data as a `data:` URL.
             ContentBlock::Image(image) => {
                 let url = match &image.url {
@@ -276,7 +286,7 @@ fn assistant(content: &[ContentBlock]) -> Option<WireMessage<'_>> {
     let mut tool_calls = Vec::new();
     for block in content {
         match block {
-            ContentBlock::Text { text } => parts.extend(text_part(text)),
+            ContentBlock::Text { text, .. } => parts.extend(text_part(text)),
             ContentBlock::ToolCall(call) => tool_calls.push(WireToolCall {
                 id: &call.id,
                 r#type: "function",
@@ -296,6 +306,8 @@ fn assistant(content: &[ContentBlock]) -> Option<WireMessage<'_>> {
                 Some("citations") | None => {}
                 Some(_) => parts.push(Part::Raw(data)),
             },
+            // A refusal is model output with no Cohere input form; it is left out.
+            ContentBlock::Refusal(_) => {}
             _ => {}
         }
     }

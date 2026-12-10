@@ -83,11 +83,16 @@ impl PromptTemplate {
             .iter()
             .map(|segment| match segment {
                 Segment::Literal(text) => Ok(text.as_str()),
-                Segment::Variable(name) => args
-                    .text
-                    .get(name)
-                    .map(String::as_str)
-                    .ok_or_else(|| Error::Template(format!("missing variable `{name}`"))),
+                Segment::Variable(name) => {
+                    args.text.get(name).map(String::as_str).ok_or_else(|| {
+                        // Python's `_validate_input` raises this with
+                        // `INVALID_PROMPT_INPUT`.
+                        Error::Template(crate::error::create_message(
+                            &format!("missing variable `{name}`"),
+                            crate::ErrorCode::InvalidPromptInput,
+                        ))
+                    })
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(parts.concat())

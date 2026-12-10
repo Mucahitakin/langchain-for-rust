@@ -55,9 +55,11 @@ mod compat;
 mod embeddings;
 mod llms;
 mod moderation;
+mod profiles;
 
 pub use azure::{
     AZURE_PROVIDER, AzureApi, AzureChatOpenAi, AzureCredential, AzureOpenAiEmbeddings,
+    azure_endpoint_from_env,
 };
 pub use chat_models::ChatOpenAi;
 pub use compat::{
@@ -68,6 +70,7 @@ pub use embeddings::OpenAiEmbeddings;
 pub use langchain_http::HttpConfig;
 pub use llms::OpenAi;
 pub use moderation::{ModerationClient, ModerationResult};
+pub use profiles::{ProfileLookup, openai_profile};
 
 /// Provider option with the names of tools to defer.
 pub const DEFER_LOADING: &str = "defer_loading";

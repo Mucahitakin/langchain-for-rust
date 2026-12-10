@@ -33,12 +33,16 @@ pub use chat_history::{ChatMessageHistory, InMemoryChatMessageHistory, WithMessa
 pub use document_loaders::BaseLoader;
 pub use documents::{Document, DocumentCompressor, Reranker};
 pub use embeddings::Embeddings;
-pub use error::{Error, Result};
+pub use error::{Error, ErrorCode, ModelErrorKind, Result, create_message};
 pub use indexing::{
     Cleanup, InMemoryRecordManager, IndexOptions, IndexResult, RecordManager, index,
 };
-pub use language_models::{ChatModel, ChatRequest, ChunkStream};
-pub use messages::{AiMessage, ContentBlock, Message, StopReason, ToolCall, ToolMessage, Usage};
+pub use language_models::{
+    ChatModel, ChatRequest, ChunkStream, ModelProfile, ModelProfileRegistry,
+};
+pub use messages::{
+    AiMessage, ContentBlock, Message, RemoveMessage, StopReason, ToolCall, ToolMessage, Usage,
+};
 pub use rate_limiters::{InMemoryRateLimiter, RateLimited, RateLimiter};
 pub use retrievers::{ContextualCompressionRetriever, EnsembleRetriever, Retriever};
 pub use runnables::{Runnable, RunnableExt};

@@ -77,6 +77,7 @@ fn request_value(request: &ChatRequest) -> Value {
         ToolChoice::Auto => json!("auto"),
         ToolChoice::None => json!("none"),
         ToolChoice::Required => json!("required"),
+        ToolChoice::Any => json!("any"),
         ToolChoice::Tool(name) => json!({ "tool": name }),
     });
     let output_schema = request
@@ -292,6 +293,25 @@ impl<M: ChatModel> ChatModel for Cached<M> {
 
     fn model_name(&self) -> &str {
         self.inner.model_name()
+    }
+
+    fn profile(&self) -> Option<crate::language_models::ModelProfile> {
+        self.inner.profile()
+    }
+
+    fn supports_native_structured_output(&self) -> bool {
+        self.inner.supports_native_structured_output()
+    }
+
+    fn structured_output_style(
+        &self,
+        request: &crate::language_models::ChatRequest,
+    ) -> crate::language_models::StructuredOutputStyle {
+        self.inner.structured_output_style(request)
+    }
+
+    fn supports_media(&self, media_type: &str) -> bool {
+        self.inner.supports_media(media_type)
     }
 
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {

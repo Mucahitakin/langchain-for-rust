@@ -60,6 +60,18 @@ impl ToolRuntime {
         self.context.store()
     }
 
+    /// The configuration the tool runs with, LangChain's `runtime.config`:
+    /// the run's tags and metadata, and LangGraph's entries.
+    pub fn config(&self) -> langgraph::NodeConfig {
+        self.context.config()
+    }
+
+    /// Facts about this run, LangChain's `runtime.execution_info`: the
+    /// thread, run, checkpoint, task, and attempt.
+    pub fn execution_info(&self) -> langgraph::ExecutionInfo {
+        self.context.execution_info()
+    }
+
     /// Sends a custom event to whoever streams the run with
     /// [`StreamMode::Custom`](langgraph::StreamMode::Custom); LangChain's
     /// `runtime.stream_writer`.
@@ -101,10 +113,12 @@ pub struct ToolOutput {
     /// The blocks of a multimodal answer, LangChain's list content; empty for
     /// plain text. When not empty, they are the answer.
     pub content_blocks: Vec<ContentBlock>,
-    /// Whether the call failed.
+    /// Whether the call failed, LangChain's `status="error"`. Such an answer
+    /// goes to the model; a tool that cannot do its work returns an error
+    /// instead, which ends the run as in Python unless a middleware such as
+    /// [`ToolError`](super::middleware::ToolError) or
+    /// [`ToolRetry`](super::middleware::ToolRetry) handles it.
     pub is_error: bool,
-    /// Whether trying again could help.
-    pub retryable: bool,
     /// Data kept in the [`ToolMessage`](langchain_core::ToolMessage) but not
     /// shown to the model, LangChain's `artifact` (a tool with
     /// `response_format="content_and_artifact"` returns `(content, artifact)`).
@@ -116,9 +130,42 @@ pub struct ToolOutput {
     /// calls of the step, with the tool's answer as the last message;
     /// [`Jump::Model`] is the usual next step.
     pub goto: Option<Jump>,
+    /// Kept in the [`ToolMessage`](langchain_core::ToolMessage)'s
+    /// `additional_kwargs`, such as the notification metadata
+    /// (`lc_source`, `lc_data`) of results middleware made up.
+    pub additional_kwargs: Map<String, Value>,
+}
+
+/// How an argument error of a tool starts: arguments that do not match the
+/// tool's schema, LangChain's `ToolInvocationError`.
+pub(crate) const SCHEMA_MISMATCH: &str = "arguments do not match the schema";
+
+/// The text the model is shown for arguments that do not match a tool's
+/// schema, Python's `TOOL_INVOCATION_ERROR_TEMPLATE` with the arguments in
+/// Python's notation.
+pub(crate) fn invocation_error(name: &str, args: &Value, error: &str) -> String {
+    let detail = error
+        .strip_prefix(SCHEMA_MISMATCH)
+        .map_or(error, |rest| rest.trim_start_matches(':').trim_start());
+    format!(
+        "Error invoking tool '{name}' with kwargs {} with error:\n {detail}\n Please fix the \
+         error and try again.",
+        langchain_core::utils::python::repr_value(args)
+    )
 }
 
 impl ToolOutput {
+    /// Answers the model with the text of an [`Error::Tool`] as a failed
+    /// result instead of failing, for tools that, like their Python
+    /// counterparts, return error text to the model (such as the file tools
+    /// of Deep Agents). Other errors stay errors.
+    pub fn answer_tool_errors(result: Result<Self>) -> Result<Self> {
+        match result {
+            Err(Error::Tool(text)) => Ok(Self::error(text)),
+            other => other,
+        }
+    }
+
     /// A failure the model can react to.
     pub fn error(content: impl Into<String>) -> Self {
         Self { content: content.into(), is_error: true, ..Self::default() }
@@ -182,10 +229,10 @@ impl ToolOutput {
             content: command.content,
             content_blocks: command.content_blocks,
             is_error: command.is_error,
-            retryable: false,
             artifact: command.artifact,
             update,
             goto,
+            additional_kwargs: Map::new(),
         })
     }
 }

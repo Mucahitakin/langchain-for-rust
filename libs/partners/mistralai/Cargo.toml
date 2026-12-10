@@ -11,10 +11,10 @@ publish.workspace = true
 async-trait.workspace = true
 langchain-core.workspace = true
 langchain-openai.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
-serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock.workspace = true
 

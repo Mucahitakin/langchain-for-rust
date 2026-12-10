@@ -32,6 +32,10 @@ pub const SCHEDULED: &str = "__scheduled__";
 pub const INTERRUPT: &str = "__interrupt__";
 /// Write channel of the answers to a task's interrupts. Python `RESUME`.
 pub const RESUME: &str = "__resume__";
+/// The task of writes that belong to no task: the input of a step, such as
+/// the answer of a `Command(resume=...)` not addressed to an interrupt.
+/// Python `NULL_TASK_ID`.
+pub const NULL_TASK_ID: &str = "00000000-0000-0000-0000-000000000000";
 /// Channel of the runs with their own argument (`Send`). Python `TASKS`.
 pub const TASKS: &str = "__pregel_tasks";
 /// Written by a task that finished without writing anything. Python
@@ -182,9 +186,9 @@ pub struct Interrupt {
     pub node: String,
     /// What it asked.
     pub value: Value,
-    /// Why the previous answer was refused.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub problem: Option<String>,
+    /// The JSON schema of the expected answer, Python's `response_schema`.
+    #[serde(default)]
+    pub response_schema: Option<Value>,
 }
 
 /// What is known about a task that has started, read from its pending
@@ -385,6 +389,12 @@ impl CheckpointTuple {
     /// The progress of each task that wrote something, by task identifier.
     pub fn progress(&self) -> BTreeMap<String, TaskProgress> {
         super::progress::read_progress(&self.pending_writes)
+    }
+
+    /// The answer given to the step without naming an interrupt, kept for
+    /// tasks that ask after a failure; see [`null_resume`](super::progress::null_resume).
+    pub fn null_resume(&self) -> Option<Value> {
+        super::progress::null_resume(&self.pending_writes)
     }
 }
 

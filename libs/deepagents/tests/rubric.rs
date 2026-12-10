@@ -74,6 +74,14 @@ async fn ask(agent: &langchain::agents::Agent, rubric: Option<&str>) -> AgentOut
     }
 }
 
+/// The rubric state saved for the thread; as in Python, all but `rubric` are
+/// private, so a run's output does not show them.
+async fn saved(agent: &langchain::agents::Agent) -> RubricState {
+    let thread = RunConfig::thread("t").unwrap();
+    let snapshot = agent.graph().get_state(&thread).await.unwrap().unwrap();
+    snapshot.state.extra().unwrap()
+}
+
 fn last_human(messages: &[Message]) -> String {
     let last = messages.iter().rev().find(|m| matches!(m, Message::Human { .. }));
     last.unwrap().text()
@@ -90,7 +98,9 @@ async fn passes_first_time() {
         (outcome.finish, outcome.text().as_str()),
         (Finish::Completed, "waves\non the\nsea")
     );
-    let state: RubricState = outcome.extra().unwrap();
+    // Private, as in Python.
+    assert!(outcome.state.data.keys().all(|key| !key.starts_with("_rubric")));
+    let state = saved(&agent).await;
     assert_eq!(state.status, Some(RubricStatus::Satisfied));
     assert_eq!(state.iterations, 1);
     assert_eq!(state.rubric.as_deref(), Some(RUBRIC));
@@ -122,7 +132,7 @@ async fn fails_then_passes_with_feedback() {
         (outcome.finish, outcome.text().as_str()),
         (Finish::Completed, "waves\non the\nsea")
     );
-    let state: RubricState = outcome.extra().unwrap();
+    let state = saved(&agent).await;
     assert_eq!(state.status, Some(RubricStatus::Satisfied));
     assert_eq!(state.iterations, 2);
     let results: Vec<_> = state.evaluations.iter().map(|e| (e.iteration, e.result)).collect();
@@ -155,7 +165,7 @@ async fn stops_at_max_iterations() {
 
     // The last answer stands; the status tells that the cap was hit.
     assert_eq!((outcome.finish, outcome.text().as_str()), (Finish::Completed, "two"));
-    let state: RubricState = outcome.extra().unwrap();
+    let state = saved(&agent).await;
     assert_eq!(state.status, Some(RubricStatus::MaxIterationsReached));
     assert_eq!(state.iterations, 2);
     assert_eq!(state.evaluations.last().unwrap().result, RubricResult::NeedsRevision);
@@ -171,7 +181,7 @@ async fn without_a_rubric_nothing_is_graded() {
     let (agent, _) = agent(fake(vec![says("hi")]), grader.clone(), 3);
     let outcome = ask(&agent, None).await;
     assert_eq!((outcome.finish, outcome.text().as_str()), (Finish::Completed, "hi"));
-    assert_eq!(outcome.extra::<RubricState>().unwrap(), RubricState::default());
+    assert_eq!(saved(&agent).await, RubricState::default());
     assert!(grader.requests().is_empty());
 }
 
@@ -181,7 +191,7 @@ async fn grader_errors_end_the_grading_run() {
     let (agent, _) = agent(fake(vec![says("hi")]), grader, 3);
     let outcome = ask(&agent, Some(RUBRIC)).await;
     assert_eq!((outcome.finish, outcome.text().as_str()), (Finish::Completed, "hi"));
-    let state: RubricState = outcome.extra().unwrap();
+    let state = saved(&agent).await;
     assert_eq!(state.status, Some(RubricStatus::GraderError));
     assert!(state.evaluations[0].explanation.starts_with("grader error"));
 }
@@ -191,9 +201,11 @@ async fn the_rubric_stays_and_a_finished_run_starts_over() {
     let worker = fake(vec![says("a"), says("b")]);
     let grader = fake(vec![satisfied(), satisfied()]);
     let (agent, _) = agent(worker, grader.clone(), 3);
-    let first: RubricState = ask(&agent, Some(RUBRIC)).await.extra().unwrap();
+    let _ = ask(&agent, Some(RUBRIC)).await;
+    let first = saved(&agent).await;
     // Asked again without a rubric, the saved one is used for a new run.
-    let second: RubricState = ask(&agent, None).await.extra().unwrap();
+    let _ = ask(&agent, None).await;
+    let second = saved(&agent).await;
     assert_eq!(grader.requests().len(), 2);
     assert_eq!(second.rubric.as_deref(), Some(RUBRIC));
     assert_eq!((second.iterations, second.evaluations.len()), (1, 1));
@@ -208,8 +220,8 @@ async fn an_unchecked_criterion_is_not_a_pass() {
     let worker = fake(vec![says("a"), says("b")]);
     let grader = fake(vec![needs_revision("No sea."), partial(), partial()]);
     let (agent, _) = agent(worker.clone(), grader.clone(), 2);
-    let outcome = ask(&agent, Some(RUBRIC)).await;
-    let state: RubricState = outcome.extra().unwrap();
+    let _ = ask(&agent, Some(RUBRIC)).await;
+    let state = saved(&agent).await;
     let last = state.evaluations.last().unwrap();
     assert!(last.unverified);
     assert_eq!(last.result, RubricResult::NeedsRevision);
@@ -262,7 +274,7 @@ async fn a_run_that_hit_a_limit_is_sent_back_until_max_iterations() {
     // each time, until the grader has run `max_iterations` times.
     assert_eq!(outcome.finish, Finish::TurnLimit);
     assert_eq!((worker.requests().len(), grader.requests().len()), (1, 3));
-    let state: RubricState = outcome.extra().unwrap();
+    let state = saved(&agent).await;
     assert_eq!(state.status, Some(RubricStatus::MaxIterationsReached));
     assert_eq!(state.iterations, 3);
     let feedback = outcome.messages().iter().filter(|m| RubricMiddleware::is_feedback(m)).count();
@@ -288,7 +300,7 @@ sea",
     // again without another model call.
     assert_eq!(outcome.finish, Finish::TurnLimit);
     assert_eq!(worker.requests().len(), 1);
-    let state: RubricState = outcome.extra().unwrap();
+    let state = saved(&agent).await;
     assert_eq!((state.status, state.iterations), (Some(RubricStatus::Satisfied), 2));
 }
 

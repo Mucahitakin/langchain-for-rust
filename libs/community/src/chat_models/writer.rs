@@ -20,7 +20,7 @@
 use langchain_core::{Result, SecretString};
 use langchain_openai::{ChatOpenAi, Compatibility, HttpConfig};
 
-use crate::compat::{delegate_chat_model, openai_chat_model};
+use crate::compat::{delegate_chat_model, no_profile, openai_chat_model};
 
 /// Name of the provider, in errors and in the blocks of its replies.
 pub const PROVIDER: &str = "writer";
@@ -38,6 +38,23 @@ const COMPAT: Compatibility = Compatibility {
     // Images only, as before; its LangChain integration sends them as
     // `image_url` parts.
     media_types: langchain_openai::IMAGE_MEDIA_TYPES,
+    // `ChatWriter` is a `BaseChatModel` with its own
+    // `with_structured_output`: the schema's tool named in `tool_choice`,
+    // or (for `json_schema` and `json_mode`) a strict `response_format`;
+    // `strict` is an unsupported argument, and there are no refusal checks.
+    structured_output: langchain_core::language_models::StructuredOutputStyle {
+        parallel_tool_calls: None,
+        json_mode: Some(langchain_core::language_models::StructuredOutputMethod::JsonSchema),
+        strict_tools: false,
+        strict_schema: false,
+        forced_strict: Some(true),
+        strict_rejected_with_json_mode: false,
+        openai_refusals: false,
+        strict_unsupported: true,
+        ..langchain_core::language_models::StructuredOutputStyle::BASE_OPENAI
+    },
+    // Its LangChain integration sends no refusal content parts.
+    refusal_parts: false,
     ..Compatibility::openai()
 };
 
@@ -66,6 +83,8 @@ impl ChatWriter {
         api_key: &SecretString,
         config: HttpConfig,
     ) -> Result<Self> {
-        ChatOpenAi::compatible(model, api_key, config, COMPAT)?.with_path(PATH).map(Self)
+        ChatOpenAi::compatible(model, api_key, config, COMPAT)?
+            .with_path(PATH)
+            .map(|model| Self(model.with_profile_lookup(no_profile)))
     }
 }

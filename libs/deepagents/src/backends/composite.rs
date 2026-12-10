@@ -24,12 +24,22 @@ pub struct CompositeBackend {
     default: Arc<dyn Backend>,
     /// Longest first.
     routes: Vec<(VirtualPath, Arc<dyn Backend>)>,
+    artifacts_root: String,
 }
 
 impl CompositeBackend {
     /// Creates a backend that sends everything to `default`.
     pub fn new(default: Arc<dyn Backend>) -> Self {
-        Self { default, routes: Vec::new() }
+        Self { default, routes: Vec::new(), artifacts_root: "/".into() }
+    }
+
+    /// Puts what middleware move out of the conversation, such as
+    /// `/conversation_history`, `/large_tool_results`, and `/blobs`, below
+    /// this directory instead of `/`, Python's `artifacts_root`; for example
+    /// a routed directory, to keep them in another backend.
+    pub fn with_artifacts_root(mut self, root: &str) -> Result<Self> {
+        self.artifacts_root = VirtualPath::parse(root)?.as_str().to_owned();
+        Ok(self)
     }
 
     /// Sends a directory to another backend, which sees it as its `/`. The
@@ -155,6 +165,16 @@ impl Backend for CompositeBackend {
     ) -> Result<AgentUpdate> {
         let (backend, _, inner) = self.find(path);
         backend.write_bytes(&inner, content, replace, run).await
+    }
+
+    fn artifacts_root(&self) -> &str {
+        &self.artifacts_root
+    }
+
+    /// Resolved by the backend the path is routed to, below its mount.
+    fn real_path(&self, path: &VirtualPath) -> Result<VirtualPath> {
+        let (backend, mount, inner) = self.find(path);
+        mount.join(backend.real_path(&inner)?.relative())
     }
 
     /// A sandbox if the default backend is one; commands run there.

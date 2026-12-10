@@ -20,7 +20,7 @@ fn fake(replies: Vec<Result<AiMessage>>) -> Arc<FakeChatModel> {
 }
 
 fn says(text: &str) -> Result<AiMessage> {
-    let usage = Some(Usage { input_tokens: 10, output_tokens: 5, cached_input_tokens: 0 });
+    let usage = Some(Usage { input_tokens: 10, output_tokens: 5, ..Usage::default() });
     Ok(AiMessage { usage, ..AiMessage::new(text) })
 }
 

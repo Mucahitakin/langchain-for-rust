@@ -49,7 +49,16 @@ pub(crate) fn from_response(
                     None => kind.to_owned(),
                 });
             }
-            error.get("message")?.as_str().map(str::to_owned)
+            let message = error.get("message")?.as_str()?;
+            // OpenAI's error code, which LangChain finds in `str(error)` (the
+            // whole body) to raise `ContextOverflowError`.
+            let code = error.get("code").and_then(Value::as_str);
+            Some(match code {
+                Some(code @ "context_length_exceeded") if !message.contains(code) => {
+                    format!("{message} ({code})")
+                }
+                _ => message.to_owned(),
+            })
         })
         .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned());
     for secret in secrets.iter().map(SecretString::expose).filter(|s| !s.is_empty()) {

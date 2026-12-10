@@ -49,6 +49,7 @@ pub fn patch_tool_calls(messages: &[Message]) -> Option<Vec<Message>> {
                     content_blocks: Vec::new(),
                     is_error: true,
                     artifact: None,
+                    ..ToolMessage::default()
                 }));
             }
         }

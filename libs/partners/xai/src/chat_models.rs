@@ -1,11 +1,12 @@
 //! Chat completions.
 
 use async_trait::async_trait;
+use langchain_core::language_models::ModelProfile;
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Result, SecretString};
 use langchain_openai::{ChatOpenAi, HttpConfig};
 use serde_json::Value;
 
-use crate::{API_KEY_VARIABLE, BASE_URL, COMPAT};
+use crate::{API_KEY_VARIABLE, BASE_URL, COMPAT, profiles};
 
 /// An xAI chat model, for example `grok-4`.
 #[derive(Clone)]
@@ -28,7 +29,16 @@ impl ChatXai {
         api_key: &SecretString,
         config: HttpConfig,
     ) -> Result<Self> {
-        ChatOpenAi::compatible(model, api_key, config, COMPAT).map(Self)
+        ChatOpenAi::compatible(model, api_key, config, COMPAT)
+            .map(|model| Self(model.with_profile_lookup(profiles::lookup)))
+    }
+
+    /// Replaces the model's [profile](ChatModel::profile), LangChain's
+    /// `profile=` argument. Without it, the profile is LangChain's data for
+    /// the model name.
+    #[must_use]
+    pub fn with_profile(self, profile: ModelProfile) -> Self {
+        Self(self.0.with_profile(profile))
     }
 
     /// Sets `reasoning_effort`, such as `low` or `high`, for models that
@@ -53,8 +63,19 @@ impl ChatModel for ChatXai {
         self.0.model_name()
     }
 
+    fn profile(&self) -> Option<ModelProfile> {
+        self.0.profile()
+    }
+
     fn supports_native_structured_output(&self) -> bool {
         self.0.supports_native_structured_output()
+    }
+
+    fn structured_output_style(
+        &self,
+        request: &ChatRequest,
+    ) -> langchain_core::language_models::StructuredOutputStyle {
+        self.0.structured_output_style(request)
     }
 
     fn supports_media(&self, media_type: &str) -> bool {
@@ -62,10 +83,41 @@ impl ChatModel for ChatXai {
     }
 
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
-        self.0.generate(request).await
+        match self.without_rejected_stop(request) {
+            Some(request) => self.0.generate(&request).await,
+            None => self.0.generate(request).await,
+        }
     }
 
     async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
-        self.0.stream(request).await
+        match self.without_rejected_stop(request) {
+            Some(request) => self.0.stream(&request).await,
+            None => self.0.stream(request).await,
+        }
     }
+}
+
+impl ChatXai {
+    /// The request without `stop` when the model rejects it, as LangChain's
+    /// `ChatXAI` drops it: the model's own profile data (not one set with
+    /// [`with_profile`](Self::with_profile)) decides by `reasoning_output`;
+    /// models without data are judged by name.
+    fn without_rejected_stop(&self, request: &ChatRequest) -> Option<ChatRequest> {
+        if request.stop.is_empty() {
+            return None;
+        }
+        let model = self.0.model_name();
+        let rejects_stop = match profiles::lookup(model) {
+            Some(profile) => profile.reasoning_output.unwrap_or(false),
+            None => model_rejects_stop(model),
+        };
+        rejects_stop.then(|| ChatRequest { stop: Vec::new(), ..request.clone() })
+    }
+}
+
+/// Whether an xAI model without profile data rejects `stop`: every
+/// `grok-3`, `grok-4` and `grok-code-fast` model does, as LangChain's
+/// `_model_rejects_stop` says.
+fn model_rejects_stop(model: &str) -> bool {
+    model.starts_with("grok-3") || model.starts_with("grok-4") || model.contains("grok-code-fast")
 }

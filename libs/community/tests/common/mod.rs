@@ -143,9 +143,7 @@ pub async fn check_tool_call(model: &dyn ChatModel, server: &MockServer) -> Valu
             tool_call_id: call.id,
             name: call.name,
             content: "sunny".into(),
-            content_blocks: Vec::new(),
-            is_error: false,
-            artifact: None,
+            ..ToolMessage::default()
         }),
     ])
     .with_tools(vec![tool()]);
@@ -229,4 +227,81 @@ pub async fn serve_embeddings(route: &str, key: Option<&str>) -> MockServer {
     };
     mock.respond_with(EmbeddingsReply).mount(&server).await;
     server
+}
+
+/// A reply that suits every structured output method for the schema
+/// [`schema_a`]: `{"a": 1}` as text and as a call of the tool `A`.
+pub fn structured_reply() -> ResponseTemplate {
+    completion(
+        json!({"role": "assistant", "content": "{\"a\": 1}", "tool_calls": [{
+            "id": "call_0", "type": "function",
+            "function": {"name": "A", "arguments": "{\"a\": 1}"}}]}),
+        "stop",
+    )
+}
+
+/// A dictionary schema titled `A`.
+pub fn schema_a() -> Value {
+    json!({"title": "A", "type": "object", "properties": {"a": {"type": "integer"}}})
+}
+
+/// Runs `with_structured_output(schema_a, method=..., strict=...)` on
+/// `model`, whose server answers with [`structured_reply`], and returns the
+/// parsed value with the body of the request it sent (the server's last).
+pub async fn structured_call(
+    model: std::sync::Arc<dyn ChatModel>,
+    server: &MockServer,
+    method: Option<langchain_core::language_models::StructuredOutputMethod>,
+    strict: Option<bool>,
+) -> Result<(Value, Value)> {
+    use langchain_core::language_models::{
+        StructuredOutputOptions, StructuredSchema, with_structured_output,
+    };
+    use langchain_core::runnables::Runnable;
+    let options = StructuredOutputOptions { method, strict };
+    let structured = with_structured_output::<Value>(
+        model,
+        StructuredSchema::from_value(schema_a()).unwrap(),
+        options,
+    )?;
+    let parsed = structured.invoke(vec![Message::human("Hi")]).await?;
+    let requests = server.received_requests().await.unwrap();
+    let body = requests.last().unwrap().body_json().unwrap();
+    Ok((parsed.unwrap_or(Value::Null), body))
+}
+
+/// The typed schema `A` of [`structured_call_typed`], Python's Pydantic class.
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct A {
+    /// The answer.
+    pub a: i64,
+}
+
+/// [`structured_call`] with the typed schema [`A`].
+pub async fn structured_call_typed(
+    model: std::sync::Arc<dyn ChatModel>,
+    server: &MockServer,
+    method: Option<langchain_core::language_models::StructuredOutputMethod>,
+    strict: Option<bool>,
+) -> Result<Value> {
+    structured_call_type::<A>(model, server, method, strict).await
+}
+
+/// [`structured_call`] with the typed schema `T`, named `A`.
+pub async fn structured_call_type<T: schemars::JsonSchema>(
+    model: std::sync::Arc<dyn ChatModel>,
+    server: &MockServer,
+    method: Option<langchain_core::language_models::StructuredOutputMethod>,
+    strict: Option<bool>,
+) -> Result<Value> {
+    use langchain_core::language_models::{
+        StructuredOutputOptions, StructuredSchema, with_structured_output,
+    };
+    use langchain_core::runnables::Runnable;
+    let options = StructuredOutputOptions { method, strict };
+    let structured =
+        with_structured_output::<Value>(model, StructuredSchema::of::<T>("A").unwrap(), options)?;
+    structured.invoke(vec![Message::human("Hi")]).await?;
+    let requests = server.received_requests().await.unwrap();
+    Ok(requests.last().unwrap().body_json().unwrap())
 }

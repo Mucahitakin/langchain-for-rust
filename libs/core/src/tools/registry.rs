@@ -14,24 +14,46 @@ use crate::messages::{ContentBlock, ToolCall, ToolMessage, text_of};
 use crate::{Error, Result};
 
 /// Bounds on each tool call.
+///
+/// By default there are none, as in LangChain, where a tool runs as long as
+/// it takes and its whole output goes to the model; see
+/// [`bounded`](Self::bounded) for limits to opt into.
 #[derive(Debug, Clone, Copy)]
 pub struct ToolLimits {
-    /// Longest a call may run. Blocking code that never awaits cannot be interrupted.
+    /// Longest a call may run; [`Duration::MAX`] for no limit. Blocking code
+    /// that never awaits cannot be interrupted.
     pub timeout: Duration,
-    /// Longest output shown to the model, in bytes.
+    /// Longest output shown to the model, in bytes; [`usize::MAX`] for no limit.
     pub max_output_bytes: usize,
 }
 
 impl Default for ToolLimits {
     fn default() -> Self {
-        Self { timeout: Duration::from_secs(60), max_output_bytes: 100_000 }
+        Self::unlimited()
     }
 }
 
 impl ToolLimits {
+    /// No timeout and no truncation, LangChain's behavior and the default.
+    pub const fn unlimited() -> Self {
+        Self { timeout: Duration::MAX, max_output_bytes: usize::MAX }
+    }
+
+    /// A 60 second timeout and output cut at 100 000 bytes, the defaults of
+    /// earlier versions, for agents that want a safety net.
+    pub const fn bounded() -> Self {
+        Self { timeout: Duration::from_secs(60), max_output_bytes: 100_000 }
+    }
+
     /// Runs a tool call, turning a panic or a timeout into an error.
     pub async fn guard<T>(&self, call: impl Future<Output = Result<T>>) -> Result<T> {
-        match tokio::time::timeout(self.timeout, AssertUnwindSafe(call).catch_unwind()).await {
+        let call = AssertUnwindSafe(call).catch_unwind();
+        let finished = if self.timeout == Duration::MAX {
+            Ok(call.await)
+        } else {
+            tokio::time::timeout(self.timeout, call).await
+        };
+        match finished {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Error::Tool("the tool crashed".into())),
             Err(_) => Err(Error::Tool("the tool timed out".into())),
@@ -57,18 +79,20 @@ impl ToolLimits {
         for block in blocks {
             match block {
                 ContentBlock::Text { .. } if cut => {}
-                ContentBlock::Text { mut text } if text.len() > left => {
+                ContentBlock::Text { mut text, annotations, id, index, extras }
+                    if text.len() > left =>
+                {
                     text.truncate(text.floor_char_boundary(left));
                     text.push_str(
                         "
 [output truncated]",
                     );
                     cut = true;
-                    out.push(ContentBlock::Text { text });
+                    out.push(ContentBlock::Text { text, annotations, id, index, extras });
                 }
-                ContentBlock::Text { text } => {
-                    left -= text.len();
-                    out.push(ContentBlock::Text { text });
+                block @ ContentBlock::Text { .. } => {
+                    left -= block.as_text().map_or(0, str::len);
+                    out.push(block);
                 }
                 other => out.push(other),
             }
@@ -220,6 +244,22 @@ mod tests {
             assert_eq!(message.content, format!("{expected}\n[output truncated]"));
         }
         assert!(run("missing", json!({})).await.is_error);
+    }
+
+    #[test]
+    fn has_no_limits_by_default_like_langchain() {
+        let limits = ToolLimits::default();
+        assert_eq!(limits.timeout, Duration::MAX);
+        assert_eq!(limits.max_output_bytes, usize::MAX);
+        let long = "x".repeat(200_000);
+        assert_eq!(limits.truncate(long.clone()), long);
+        assert_eq!(ToolLimits::bounded().max_output_bytes, 100_000);
+    }
+
+    #[tokio::test]
+    async fn runs_without_a_timeout_by_default() {
+        let value = ToolLimits::default().guard(async { Ok::<_, Error>(7) }).await.unwrap();
+        assert_eq!(value, 7);
     }
 
     #[tokio::test]

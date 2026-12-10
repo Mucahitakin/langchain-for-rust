@@ -6,11 +6,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use futures::StreamExt;
 use langchain_core::callbacks::{EventData, EventType};
-use langchain_core::language_models::collect_stream;
+use langchain_core::language_models::{
+    collect_stream, invoke_chat_model, needs_reply_id, stream_message_id, with_run_id,
+};
 use langchain_core::messages::{ToolCall, ToolMessage};
 use langchain_core::tools::{ToolCommand, ToolLimits, ToolRuntime};
+use langchain_core::utils::uuid4;
 use langchain_core::{AiMessage, ChatModel, ChatRequest, Document, Error, Result, Retriever, Tool};
-use langgraph_checkpoint::{CheckpointSaver, Interrupt, Store, Task, ThreadKey};
+use langgraph_checkpoint::{Cache, CheckpointSaver, Interrupt, Store, Task, ThreadKey};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -26,12 +29,23 @@ pub(crate) struct Scope {
     /// Present if there is a saver.
     pub key: Option<ThreadKey>,
     pub namespace: String,
+    /// The checkpoint namespace of this graph as Python shapes it
+    /// (`config["configurable"]["checkpoint_ns"]`): empty for the graph a
+    /// run starts, `node:task_id` of the task that runs a subgraph after
+    /// that of its graph (`outer|node:task_id`), with `|1`, `|2`, ... for the
+    /// second, third, ... subgraph a task runs. A task of the functional API
+    /// belongs to the graph that calls it, as in Python.
+    pub checkpoint_ns: Arc<str>,
     pub nested: bool,
     pub sink: Option<Sink>,
     /// Answers given to this run, for any graph in it.
     pub answers: Arc<BTreeMap<String, Value>>,
     pub step_limit: usize,
+    /// `usize::MAX` unless the config limits it, as in Python.
     pub max_concurrency: usize,
+    /// Where results of nodes with a cache policy are kept: the cache this
+    /// graph was compiled with, or for a task that of the graph calling it.
+    pub cache: Option<Arc<dyn Cache>>,
     pub context: Option<Arc<dyn Any + Send + Sync>>,
     /// Set when a node of this graph hands over to the graph around it.
     pub handoff: Arc<Mutex<Option<Handoff>>>,
@@ -45,6 +59,10 @@ pub(crate) struct Scope {
     /// Metadata of the run, copied into checkpoint metadata like Python's
     /// `config["metadata"]`.
     pub metadata: Arc<Map<String, Value>>,
+    /// Tags of the run.
+    pub tags: Arc<[String]>,
+    /// Python's `config["run_id"]`.
+    pub run_id: Option<Arc<str>>,
 }
 
 /// What a subgraph asks of the node that runs it.
@@ -55,6 +73,16 @@ pub(crate) struct Handoff {
 }
 
 impl Scope {
+    /// The checkpoint namespace of a task of this graph, Python's
+    /// `langgraph_checkpoint_ns` (`task_checkpoint_ns`): `node:task_id`,
+    /// after the namespace of this graph ([`checkpoint_ns`](Self::checkpoint_ns)).
+    pub fn task_checkpoint_ns(&self, node: &str, task_id: &str) -> String {
+        match &*self.checkpoint_ns {
+            "" => format!("{node}:{task_id}"),
+            outer => format!("{outer}|{node}:{task_id}"),
+        }
+    }
+
     pub fn persistence(&self) -> Option<(&dyn CheckpointSaver, &ThreadKey)> {
         Some((self.saver.as_deref()?, self.key.as_ref()?))
     }
@@ -121,6 +149,12 @@ pub struct Context {
     /// The checkpoint the task's step started from.
     pub(crate) checkpoint_id: Arc<str>,
     pub(crate) attempt: u32,
+    /// When the first attempt started, in seconds since the Unix epoch.
+    pub(crate) first_attempt_time: Option<f64>,
+    /// Python's `langgraph_triggers`.
+    pub(crate) triggers: Arc<[String]>,
+    /// Python's `langgraph_path`.
+    pub(crate) path: Arc<Value>,
     pub(crate) remaining_steps: usize,
     pub(crate) cell: Arc<Mutex<TaskCell>>,
     /// The run of this node, if anyone receives run events.
@@ -159,6 +193,64 @@ impl Context {
     /// Identifier of the conversation, if it is saved.
     pub fn thread_id(&self) -> Option<&str> {
         self.scope.key.as_ref().map(|key| key.thread_id.as_str())
+    }
+
+    /// The checkpoint namespace of this task, Python's
+    /// `langgraph_checkpoint_ns`: `node:task_id`, after the namespace of
+    /// the graphs around this one.
+    pub fn checkpoint_ns(&self) -> String {
+        self.scope.task_checkpoint_ns(&self.task.node, &self.task.id)
+    }
+
+    /// What started this task, Python's `langgraph_triggers`: the sorted
+    /// channels of a scheduled node (`branch:to:<node>` and the joins into
+    /// it), or `__pregel_push` for a run sent with an argument.
+    pub fn triggers(&self) -> &[String] {
+        &self.triggers
+    }
+
+    /// Python's `langgraph_path`: `["__pregel_pull", node]` for a scheduled
+    /// node, `["__pregel_push", index of the send, false]` for a sent run.
+    pub fn path(&self) -> &Value {
+        &self.path
+    }
+
+    /// Facts about this run of the node, Python's `runtime.execution_info`.
+    pub fn execution_info(&self) -> super::ExecutionInfo {
+        super::ExecutionInfo {
+            checkpoint_id: self.checkpoint_id.to_string(),
+            checkpoint_ns: self.checkpoint_ns(),
+            task_id: self.task.id.clone(),
+            thread_id: self.thread_id().map(str::to_owned),
+            run_id: self.scope.run_id.as_deref().map(str::to_owned),
+            node_attempt: self.attempt,
+            node_first_attempt_time: self.first_attempt_time,
+        }
+    }
+
+    /// The configuration this node runs with, Python's `RunnableConfig`
+    /// inside a node (`get_config()`).
+    pub fn config(&self) -> super::NodeConfig {
+        let mut metadata = (*self.scope.metadata).clone();
+        let checkpoint_ns = self.checkpoint_ns();
+        metadata.insert("langgraph_step".into(), self.step.into());
+        metadata.insert("langgraph_node".into(), self.task.node.clone().into());
+        metadata.insert("langgraph_triggers".into(), (*self.triggers).into());
+        metadata.insert("langgraph_path".into(), (*self.path).clone());
+        metadata.insert("langgraph_checkpoint_ns".into(), checkpoint_ns.clone().into());
+        let mut configurable = Map::new();
+        if let Some(thread_id) = self.thread_id() {
+            configurable.insert("thread_id".into(), thread_id.into());
+        }
+        configurable.insert("checkpoint_ns".into(), checkpoint_ns.into());
+        configurable.insert("checkpoint_id".into(), Value::Null);
+        super::NodeConfig {
+            tags: self.scope.tags.to_vec(),
+            metadata,
+            run_name: self.task.node.clone(),
+            recursion_limit: self.scope.step_limit,
+            configurable,
+        }
     }
 
     /// Argument given by [`Goto::Send`](super::Goto::Send).
@@ -400,47 +492,75 @@ impl Context {
         })
     }
 
-    /// Asks a question and waits for the answer.
+    /// Asks a question and waits for the answer, Python's `interrupt(value)`.
     ///
     /// The first call ends the node with [`Error::Interrupted`]; pass that error
     /// on with `?`. After the answer arrives the node runs again from its
     /// beginning and this call returns the answer. Answers are matched by the
     /// order of calls, so ask the same questions in the same order every time
     /// and not concurrently.
+    ///
+    /// An answer that does not fit `T` fails the node, as a Python
+    /// `response_schema` that does not validate raises: an invalid answer
+    /// ([`is_invalid_resume`]). It is not kept, so the question stays open
+    /// and can be answered again. Any other failure of the node after it
+    /// took an answer keeps the answer, as in Python: when the node runs
+    /// again, this call returns it again.
     pub fn interrupt<T: DeserializeOwned>(&self, question: impl Serialize) -> Result<T> {
-        self.interrupt_checked(question, Ok)
+        self.ask(question, None, deserialize)
     }
 
-    /// Like [`interrupt`](Self::interrupt), with a check of the answer. If it is
-    /// refused, the question stays open and says why.
-    pub fn interrupt_checked<T: DeserializeOwned, U>(
+    /// Like [`interrupt`](Self::interrupt), with Python's `response_schema`:
+    /// the JSON schema of the answer, shown to clients with the question
+    /// ([`Interrupt::response_schema`]). The answer is checked by reading it
+    /// as `T`; ask for a [`Value`] to take it as it comes, as Python does with
+    /// a schema given as a `dict`.
+    pub fn interrupt_with_schema<T: DeserializeOwned>(
         &self,
         question: impl Serialize,
-        check: impl FnOnce(T) -> Result<U>,
-    ) -> Result<U> {
+        response_schema: Value,
+    ) -> Result<T> {
+        self.ask(question, Some(response_schema), deserialize)
+    }
+
+    /// Like [`interrupt_with_schema`](Self::interrupt_with_schema), with the
+    /// answer checked by `validate`, as Python validates the answer against
+    /// a Pydantic `response_schema` before it saves it. An answer `validate`
+    /// refuses is an invalid answer ([`is_invalid_resume`]): the node fails
+    /// with [`Error::InvalidInput`] and the refusal, the answer is not kept,
+    /// and the question stays open to be answered again.
+    pub fn interrupt_validated<T>(
+        &self,
+        question: impl Serialize,
+        response_schema: Option<Value>,
+        validate: impl FnOnce(&Value) -> Result<T>,
+    ) -> Result<T> {
+        self.ask(question, response_schema, validate)
+    }
+
+    fn ask<T>(
+        &self,
+        question: impl Serialize,
+        response_schema: Option<Value>,
+        validate: impl FnOnce(&Value) -> Result<T>,
+    ) -> Result<T> {
         if self.scope.saver.is_none() {
             return Err(Error::Config("interrupts need a checkpointer and a thread".into()));
         }
         let mut cell = self.cell();
         let index = cell.asked;
-        let mut problem = None;
         if let Some(answer) = cell.answers.get(index) {
-            let answer = T::deserialize(answer)
-                .map_err(|e| Error::InvalidInput(format!("unexpected answer: {e}")))
-                .and_then(check);
-            match answer {
-                Ok(answer) => {
-                    cell.asked += 1;
-                    return Ok(answer);
-                }
-                Err(error) => problem = Some(error.to_string()),
-            }
-            cell.answers.truncate(index);
+            // Taken only once it is valid, Python's `_validate_resume`
+            // before the `RESUME` write.
+            let answer = validate(answer).map_err(invalid_resume)?;
+            cell.asked += 1;
+            return Ok(answer);
         }
         let id = format!("{}:{index}", self.task.id);
         if !cell.pending.iter().any(|open| open.id == id) {
             let value = to_json(&question)?;
-            cell.pending.push(Interrupt { id, node: self.task.node.clone(), value, problem });
+            let node = self.task.node.clone();
+            cell.pending.push(Interrupt { id, node, value, response_schema });
         }
         Err(Error::Interrupted)
     }
@@ -487,9 +607,21 @@ impl Context {
         let name = name.replace('%', "%25").replace('|', "%7C");
         let scope = &self.scope;
         let namespace = format!("{}|{}:{name}", scope.namespace, self.task.id);
-        if !self.cell().children.insert(name.clone()) {
-            return Err(Error::InvalidInput("two graph calls share a name".into()));
-        }
+        // Python counts the subgraphs a task runs (`subgraph_counter`) and
+        // gives the second and later ones `|1`, `|2`, ... after its namespace.
+        let earlier = {
+            let mut cell = self.cell();
+            let earlier =
+                cell.children.iter().filter(|call| !crate::func::is_task_call(call)).count();
+            if !cell.children.insert(name.clone()) {
+                return Err(Error::InvalidInput("two graph calls share a name".into()));
+            }
+            earlier
+        };
+        let checkpoint_ns = match earlier {
+            0 => self.checkpoint_ns(),
+            index => format!("{}|{index}", self.checkpoint_ns()),
+        };
         let key =
             scope.key.as_ref().map(|key| ThreadKey { namespace: namespace.clone(), ..key.clone() });
         let handoff = Arc::new(Mutex::new(None));
@@ -502,10 +634,13 @@ impl Context {
         let child = Scope {
             key,
             namespace,
+            checkpoint_ns: Arc::from(checkpoint_ns),
             parents: Arc::new(parents),
             nested: true,
             handoff: Arc::clone(&handoff),
             store: graph.0.options.store.clone().or_else(|| scope.store.clone()),
+            // A subgraph caches in its own cache only, as in Python.
+            cache: graph.0.cache.clone(),
             trace: trace.clone(),
             ..Scope::clone(scope)
         };
@@ -552,7 +687,9 @@ impl Context {
     ) -> Result<AiMessage> {
         let messages = self.scope.wants(StreamMode::Messages);
         if !messages && self.trace.is_none() {
-            return model.generate(request).await;
+            // A run of its own, as in Python: a reply without an id from the
+            // provider gets `lc_run--<run id>-0`.
+            return invoke_chat_model(model, request).await;
         }
         let trace = self.trace.as_ref().map(|trace| {
             let trace = trace.child(
@@ -567,10 +704,23 @@ impl Context {
             trace.emit(EventType::OnChatModelStart, EventData::input(input));
             trace
         });
+        // The model runs as the run its events report, as Python's callback
+        // run: chunks without an id from the provider get
+        // `lc_run--<run id>`, and so does the reply.
+        let run_id = trace.as_ref().map_or_else(uuid4, |trace| trace.run_id().to_owned());
+        let chunk_id = stream_message_id(&run_id);
         let context = self.clone();
         let chunks = trace.clone();
-        let reply = async move {
-            let stream = model.stream(request).await?.inspect(move |chunk| {
+        let reply = with_run_id(run_id, async move {
+            let stream = model.stream(request).await?.map(move |chunk| {
+                chunk.map(|mut chunk| {
+                    if needs_reply_id(chunk.id.as_deref()) {
+                        chunk.id = Some(chunk_id.clone());
+                    }
+                    chunk
+                })
+            });
+            let stream = stream.inspect(move |chunk| {
                 let Ok(chunk) = chunk else { return };
                 if let (true, Some(sink)) = (messages, &context.scope.sink) {
                     let kind = EventKind::Message(chunk.clone());
@@ -581,7 +731,7 @@ impl Context {
                 }
             });
             collect_stream(stream.boxed()).await
-        }
+        })
         .await;
         if let Some(trace) = &trace {
             match &reply {
@@ -606,4 +756,28 @@ fn visible_text(error: &Error) -> String {
         Error::Tool(text) | Error::InvalidInput(text) => text.clone(),
         _ => "the tool failed".to_owned(),
     }
+}
+
+/// How the error of an answer that failed its check starts.
+const INVALID_RESUME: &str = "unexpected answer: ";
+
+/// Whether `error` is an answer to an interrupt that failed its check
+/// ([`Context::interrupt`], [`Context::interrupt_validated`]), Python's
+/// `is_invalid_resume`. Such an answer is not kept, so the question can be
+/// answered again; a [`ToolNode`](crate::prebuilt::ToolNode) never turns
+/// it into a message for the model.
+pub fn is_invalid_resume(error: &Error) -> bool {
+    matches!(error, Error::InvalidInput(text) if text.starts_with(INVALID_RESUME))
+}
+
+fn invalid_resume(error: Error) -> Error {
+    match error {
+        error if is_invalid_resume(&error) => error,
+        Error::InvalidInput(text) => Error::InvalidInput(format!("{INVALID_RESUME}{text}")),
+        other => Error::InvalidInput(format!("{INVALID_RESUME}{other}")),
+    }
+}
+
+fn deserialize<T: DeserializeOwned>(answer: &Value) -> Result<T> {
+    T::deserialize(answer).map_err(|e| Error::InvalidInput(e.to_string()))
 }

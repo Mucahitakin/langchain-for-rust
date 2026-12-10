@@ -44,7 +44,33 @@ async fn reads_reasoning_and_sends_json_schema() {
     assert_eq!(reasoning_text(&reply.content[0], "fireworks"), Some("Thinking."));
     assert_eq!(reply.text(), "{}");
     let body = sent(&server, 0).await;
-    assert_eq!(body["response_format"]["type"], "json_schema");
+    assert_eq!(
+        body["response_format"],
+        json!({"type": "json_object", "schema": {"type": "object"}})
+    );
+}
+
+#[tokio::test]
+async fn structured_output_matches_chat_fireworks() {
+    use langchain_core::language_models::StructuredOutputMethod as M;
+    let server = serve("/chat/completions", Some(KEY), structured_reply()).await;
+    let model: std::sync::Arc<dyn ChatModel> = std::sync::Arc::new(model(&server));
+    // Function calling by default; `strict` is dropped and no
+    // `parallel_tool_calls` is sent.
+    let (parsed, body) = structured_call(model.clone(), &server, None, Some(true)).await.unwrap();
+    assert_eq!(parsed, json!({"a": 1}));
+    assert_eq!(body["tool_choice"], json!({"type": "function", "function": {"name": "A"}}));
+    assert!(body.get("parallel_tool_calls").is_none());
+    assert!(body["tools"][0]["function"].get("strict").is_none());
+    // JSON schema: `{"type": "json_object", "schema": convert_to_json_schema(schema)}`.
+    let (parsed, body) =
+        structured_call(model.clone(), &server, Some(M::JsonSchema), Some(true)).await.unwrap();
+    assert_eq!(parsed, json!({"a": 1}));
+    assert_eq!(body["response_format"], json!({"type": "json_object", "schema": schema_a()}));
+    assert!(body.get("tools").is_none());
+    // JSON mode; `strict` is dropped here too.
+    let (_, body) = structured_call(model, &server, Some(M::JsonMode), Some(true)).await.unwrap();
+    assert_eq!(body["response_format"], json!({"type": "json_object"}));
 }
 
 #[tokio::test]

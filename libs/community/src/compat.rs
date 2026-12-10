@@ -26,6 +26,14 @@ macro_rules! openai_chat_model {
             pub fn with_header(self, name: &'static str, value: &str) -> langchain_core::Result<Self> {
                 self.0.with_header(name, value).map(Self)
             }
+
+            /// Replaces the model's
+            /// [profile](langchain_core::ChatModel::profile), LangChain's
+            /// `profile=` argument.
+            #[must_use]
+            pub fn with_profile(self, profile: langchain_core::language_models::ModelProfile) -> Self {
+                Self(self.0.with_profile(profile))
+            }
         }
     };
 }
@@ -67,8 +75,19 @@ macro_rules! delegate_chat_model {
                 langchain_core::ChatModel::model_name(&self.0)
             }
 
+            fn profile(&self) -> Option<langchain_core::language_models::ModelProfile> {
+                langchain_core::ChatModel::profile(&self.0)
+            }
+
             fn supports_native_structured_output(&self) -> bool {
                 langchain_core::ChatModel::supports_native_structured_output(&self.0)
+            }
+
+            fn structured_output_style(
+                &self,
+                request: &langchain_core::ChatRequest,
+            ) -> langchain_core::language_models::StructuredOutputStyle {
+                langchain_core::ChatModel::structured_output_style(&self.0, request)
             }
 
             fn supports_media(&self, media_type: &str) -> bool {
@@ -125,6 +144,13 @@ macro_rules! openai_embeddings {
 
 pub(crate) use openai_chat_model;
 
+/// The default profile of integrations whose LangChain class is not built on
+/// `ChatOpenAI`, and so has no profile data: none.
+#[cfg(any(feature = "deepinfra", feature = "ibm", feature = "llamacpp", feature = "writer"))]
+pub(crate) fn no_profile(_model: &str) -> Option<langchain_core::language_models::ModelProfile> {
+    None
+}
+
 #[cfg(any(
     feature = "baseten",
     feature = "deepinfra",
@@ -138,6 +164,24 @@ pub(crate) use openai_chat_model;
     feature = "writer"
 ))]
 pub(crate) use delegate_chat_model;
+
+/// `with_structured_output` of `ChatFireworks` and `ChatHuggingFace`
+/// (`BaseChatModel`s): function calling by default with the schema's tool
+/// named in `tool_choice` and no `parallel_tool_calls`; `strict` dropped;
+/// JSON mode; JSON schema as `convert_to_json_schema(schema)`, sent with
+/// [`Compatibility::json_object_schema`](langchain_openai::Compatibility::json_object_schema);
+/// plain JSON parsers, without `BaseChatOpenAI`'s refusal checks.
+#[cfg(any(feature = "fireworks", feature = "huggingface"))]
+pub(crate) const JSON_OBJECT_SCHEMA_STYLE: langchain_core::language_models::StructuredOutputStyle =
+    langchain_core::language_models::StructuredOutputStyle {
+        parallel_tool_calls: None,
+        strict_tools: false,
+        strict_schema: false,
+        openai_response_format: false,
+        strict_rejected_with_json_mode: false,
+        openai_refusals: false,
+        ..langchain_core::language_models::StructuredOutputStyle::BASE_OPENAI
+    };
 
 #[cfg(any(
     feature = "deepinfra",

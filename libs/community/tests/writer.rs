@@ -49,3 +49,34 @@ async fn errors_hide_the_key() {
     let server = serve("/chat", None, unauthorized()).await;
     check_error_hides_key(&model(&server), "writer").await;
 }
+
+#[tokio::test]
+async fn structured_output_matches_chat_writer() {
+    use langchain_core::language_models::StructuredOutputMethod as M;
+    let server = serve("/chat", Some(KEY), structured_reply()).await;
+    let model: std::sync::Arc<dyn ChatModel> = std::sync::Arc::new(model(&server));
+    let (parsed, body) = structured_call(model.clone(), &server, None, None).await.unwrap();
+    assert_eq!(parsed, json!({"a": 1}));
+    assert_eq!(body["tool_choice"], json!({"type": "function", "function": {"name": "A"}}));
+    assert!(body.get("parallel_tool_calls").is_none());
+    // JSON schema and JSON mode both send
+    // `_convert_to_openai_response_format(schema, strict=True)`.
+    let expected = json!({"type": "json_schema", "json_schema": {
+        "name": "A", "strict": true,
+        "schema": {"type": "object", "properties": {"a": {"type": "integer"}},
+                   "required": ["a"], "additionalProperties": false}
+    }});
+    for method in [M::JsonSchema, M::JsonMode] {
+        let (_, body) = structured_call(model.clone(), &server, Some(method), None).await.unwrap();
+        assert_eq!(body["response_format"], expected);
+    }
+    // `strict` is an unsupported argument, checked before sending.
+    let sent_before = server.received_requests().await.unwrap().len();
+    let error = structured_call(model, &server, None, Some(true)).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::InvalidInput(message)
+            if message == "Received unsupported arguments {'strict': True}"),
+        "{error:?}"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), sent_before);
+}

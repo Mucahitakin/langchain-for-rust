@@ -118,6 +118,28 @@ fn write_number(out: &mut String, number: &serde_json::Number) {
     }
 }
 
+/// Python's `str()` of the value a JSON document decodes to: a string as
+/// it is, anything else as [`repr_value`].
+pub fn str_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => repr_value(other),
+    }
+}
+
+/// Python's truthiness of a JSON value (`bool(value)`): `null`, `false`,
+/// zero, and empty strings, lists and objects are false.
+pub fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
 /// Python's `json.dumps(value, ensure_ascii=False)`: `", "` between items
 /// and `": "` after keys. Keys keep the order of the map.
 pub fn json_dumps(value: &Value) -> String {

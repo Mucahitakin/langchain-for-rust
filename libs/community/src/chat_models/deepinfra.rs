@@ -18,7 +18,7 @@
 use langchain_core::{Result, SecretString};
 use langchain_openai::{ChatOpenAi, Compatibility, HttpConfig};
 
-use crate::compat::{delegate_chat_model, openai_chat_model};
+use crate::compat::{delegate_chat_model, no_profile, openai_chat_model};
 
 pub(crate) const API_KEY_VARIABLE: &str = "DEEPINFRA_API_TOKEN";
 pub(crate) const BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
@@ -34,6 +34,15 @@ pub(crate) const COMPAT: Compatibility = Compatibility {
     // Images only, as before; its LangChain integration sends them as
     // `image_url` parts.
     media_types: langchain_openai::IMAGE_MEDIA_TYPES,
+    // `ChatDeepInfra` is a `BaseChatModel` without its own
+    // `with_structured_output`.
+    structured_output: langchain_core::language_models::StructuredOutputStyle::LANGCHAIN_CORE,
+    // `ChatDeepInfra.bind_tools` passes `tool_choice` on as it is, so
+    // `"any"` (`BaseChatModel`'s structured output) and `"required"` go out
+    // raw.
+    any_choice: "any",
+    // Its LangChain integration sends no refusal content parts.
+    refusal_parts: false,
     ..Compatibility::openai()
 };
 
@@ -61,7 +70,8 @@ impl ChatDeepInfra {
         api_token: &SecretString,
         config: HttpConfig,
     ) -> Result<Self> {
-        ChatOpenAi::compatible(model, api_token, config, COMPAT).map(Self)
+        ChatOpenAi::compatible(model, api_token, config, COMPAT)
+            .map(|model| Self(model.with_profile_lookup(no_profile)))
     }
 
     /// Sets `reasoning_effort`, such as `low` or `high`, for models that have it.

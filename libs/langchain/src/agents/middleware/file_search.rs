@@ -12,7 +12,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::Middleware;
-use crate::agents::{AgentTool, FnAgentTool, ToolRuntime};
+use crate::agents::{AgentTool, FnAgentTool, ToolOutput, ToolRuntime};
 
 /// Longest regular expression or glob accepted.
 pub(super) const MAX_PATTERN_CHARS: usize = 1_000;
@@ -135,7 +135,7 @@ impl Middleware for FileSearch {
             "Finds files whose path matches a glob pattern, newest first.",
             move |args: GlobArgs, _: ToolRuntime| {
                 let searcher = Arc::clone(&searcher);
-                async move { blocking(move || searcher.glob(&args)).await }
+                async move { answered(blocking(move || searcher.glob(&args)).await) }
             },
         )?;
         let searcher = Arc::clone(&self.searcher);
@@ -144,17 +144,24 @@ impl Middleware for FileSearch {
             "Searches the contents of files with a regular expression.",
             move |args: GrepArgs, _: ToolRuntime| {
                 let searcher = Arc::clone(&searcher);
-                async move { blocking(move || searcher.grep(&args)).await }
+                async move { answered(blocking(move || searcher.grep(&args)).await) }
             },
         )?;
         Ok(vec![Arc::new(glob), Arc::new(grep)])
     }
 }
 
+/// Python's search tools answer the model with text such as `Invalid regex
+/// pattern: ...` instead of failing.
+fn answered(result: Result<String>) -> Result<ToolOutput> {
+    ToolOutput::answer_tool_errors(result.map(ToolOutput::from))
+}
+
 async fn blocking(work: impl FnOnce() -> Result<String> + Send + 'static) -> Result<String> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|e| Error::Tool(format!("the search stopped: {e}")))?
+    tokio::task::spawn_blocking(work).await.map_err(|e| Error::Transport {
+        message: format!("the search stopped: {e}"),
+        retryable: false,
+    })?
 }
 
 /// A file found by a walk.

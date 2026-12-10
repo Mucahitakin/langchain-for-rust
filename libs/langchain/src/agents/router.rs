@@ -1,6 +1,7 @@
 //! The router pattern: classify the input, run the agents it is for, and
 //! combine their answers.
 
+use langchain_core::language_models::invoke_chat_model;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -421,8 +422,8 @@ impl Shared {
             Classifier::Conversation(classify) => classify(&state.messages)?,
             Classifier::Model { model, instructions } => {
                 let request = self.classify_request(&query, earlier, instructions);
-                let reply = model.generate(&request).await?;
-                if let Some(usage) = reply.usage {
+                let reply = invoke_chat_model(&**model, &request).await?;
+                if let Some(usage) = &reply.usage {
                     work.usage.accumulate(usage);
                 }
                 let parsed: Classifications =
@@ -529,7 +530,7 @@ impl Shared {
                 let reply =
                     context.generate(&**model, &self.synthesis_request(state, results)).await?;
                 work.model_calls += 1;
-                if let Some(usage) = reply.usage {
+                if let Some(usage) = &reply.usage {
                     work.usage.accumulate(usage);
                 }
                 (reply, Finish::Completed)

@@ -13,6 +13,10 @@ use serde_json::{Map, Value};
 
 use crate::Result;
 
+mod usage;
+
+pub use usage::{UsageMetadataCallbackHandler, get_usage_metadata_callback};
+
 /// What happened, named as in LangChain's `streamEvents` v2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -4,7 +4,7 @@
 
 use futures::StreamExt;
 use langchain_core::language_models::collect_stream;
-use langchain_core::messages::MessageAccumulator;
+use langchain_core::messages::{ContentDelta, MessageAccumulator};
 use langchain_core::tools::ToolDefinition;
 use langchain_core::*;
 use langchain_xai::{ChatXai, HttpConfig, reasoning_text};
@@ -112,8 +112,10 @@ async fn streams_reasoning_then_text() {
     while let Some(chunk) = stream.next().await {
         chunks.push(chunk.unwrap());
     }
-    // Text streams before the reasoning block, which comes complete at the end.
-    assert_eq!(chunks[0].text(), "Hi");
+    // Reasoning streams as deltas before the text, as in LangChain v1.
+    assert!(
+        matches!(&chunks[0].deltas[0], ContentDelta::Reasoning { reasoning, .. } if reasoning == "a")
+    );
     let mut accumulator = MessageAccumulator::default();
     for chunk in chunks {
         accumulator.push(chunk).unwrap();

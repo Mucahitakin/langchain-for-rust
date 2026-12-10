@@ -32,6 +32,10 @@ pub struct DataContent {
     /// `id`. For audio a model produced, the provider's audio id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Position of the block in the aggregate response (an integer or a
+    /// string), LangChain's `index`, used while streaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<Value>,
     /// Address the provider downloads. This library never fetches it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -161,6 +165,191 @@ impl PlainTextContent {
     }
 }
 
+/// A source cited by a text block, LangChain's `Citation` annotation.
+///
+/// Every field is optional: a web citation has a `url` (and usually a
+/// `title`), a document citation a `title` and the `cited_text`. Provider
+/// fields without a standard name, such as Anthropic's `document_index` or
+/// `start_char_index`, are kept in [`extras`](Self::extras) so the citation
+/// can be sent back.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Citation {
+    /// Identifier of the citation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Address of the cited source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Title of the cited source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Where the cited span starts in the block's text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_index: Option<u64>,
+    /// Where the cited span ends in the block's text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_index: Option<u64>,
+    /// The text quoted from the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cited_text: Option<String>,
+    /// Provider-specific fields.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub extras: Map<String, Value>,
+}
+
+/// An annotation of a text block, LangChain's `Annotation`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Annotation {
+    /// A cited source, LangChain's `Citation` (`{"type": "citation"}`).
+    Citation(Citation),
+    /// A provider annotation with no standard form, LangChain's
+    /// `NonStandardAnnotation` (`{"type": "non_standard_annotation"}`).
+    NonStandardAnnotation {
+        /// Identifier of the annotation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// The provider's annotation, verbatim.
+        value: Value,
+    },
+}
+
+/// The model's reasoning, LangChain's `ReasoningContentBlock`
+/// (`{"type": "reasoning"}`).
+///
+/// Provider data needed to send it back goes in [`extras`](Self::extras),
+/// such as the `signature` of Anthropic thinking.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReasoningContent {
+    /// Identifier of the block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Position of the block in the aggregate response (an integer or a
+    /// string), LangChain's `index`, used while streaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<Value>,
+    /// The reasoning text (may be a summary, or empty when the provider
+    /// hides it).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning: String,
+    /// Provider-specific fields, such as Anthropic's `signature`.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub extras: Map<String, Value>,
+}
+
+impl ReasoningContent {
+    /// Reasoning with this text.
+    pub fn new(reasoning: impl Into<String>) -> Self {
+        Self { reasoning: reasoning.into(), ..Self::default() }
+    }
+}
+
+/// An explicit refusal reported by the provider, LangChain's
+/// `RefusalContentBlock` (`{"type": "refusal"}`), such as OpenAI's refusal
+/// content.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RefusalContent {
+    /// The refusal message, or empty when the provider gave none.
+    #[serde(default)]
+    pub refusal: String,
+    /// Identifier of the block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Position of the block in the aggregate response (an integer or a
+    /// string), used while streaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<Value>,
+    /// Provider-specific fields, such as Anthropic's refusal `category`.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub extras: Map<String, Value>,
+}
+
+impl RefusalContent {
+    /// A refusal with this message.
+    pub fn new(refusal: impl Into<String>) -> Self {
+        Self { refusal: refusal.into(), ..Self::default() }
+    }
+}
+
+/// A tool the provider ran on its side, such as web search or code
+/// execution, LangChain's `ServerToolCall` (`{"type": "server_tool_call"}`).
+/// Never run by this library.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServerToolCall {
+    /// Identifier of the call; its [`ServerToolResult::tool_call_id`].
+    pub id: String,
+    /// Position of the block in the aggregate response (an integer or a
+    /// string), LangChain's `index`, used while streaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<Value>,
+    /// Name of the tool, such as `web_search`.
+    pub name: String,
+    /// Arguments of the call.
+    #[serde(default)]
+    pub args: Value,
+    /// Provider-specific fields.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub extras: Map<String, Value>,
+}
+
+/// Part of a streamed [`ServerToolCall`], LangChain's `ServerToolCallChunk`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServerToolCallChunk {
+    /// Identifier of the call, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Position of the block in the aggregate response (an integer or a
+    /// string), LangChain's `index`, used while streaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<Value>,
+    /// Name of the tool, once known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Partial argument text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<String>,
+    /// Provider-specific fields.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub extras: Map<String, Value>,
+}
+
+/// Outcome of a [`ServerToolResult`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerToolStatus {
+    /// The tool succeeded.
+    #[default]
+    Success,
+    /// The tool failed.
+    Error,
+}
+
+/// The result of a [`ServerToolCall`], LangChain's `ServerToolResult`
+/// (`{"type": "server_tool_result"}`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ServerToolResult {
+    /// Identifier of the block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Position of the block in the aggregate response (an integer or a
+    /// string), LangChain's `index`, used while streaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<Value>,
+    /// Identifier of the call it answers.
+    pub tool_call_id: String,
+    /// Whether the tool succeeded.
+    #[serde(default)]
+    pub status: ServerToolStatus,
+    /// The tool's output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Value>,
+    /// Provider-specific fields, such as Anthropic's `block_type`
+    /// (for example `web_search_tool_result`).
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub extras: Map<String, Value>,
+}
+
 /// A request by the model to run a tool. The arguments are untrusted input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -174,14 +363,29 @@ pub struct ToolCall {
 
 /// One part of a message. Order is significant and preserved.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", from = "WireBlock")]
+#[serde(tag = "type", rename_all = "snake_case", try_from = "Value")]
 #[non_exhaustive]
 pub enum ContentBlock {
-    /// Plain text.
+    /// Plain text, LangChain's `TextContentBlock`.
     Text {
         /// The text.
         text: String,
+        /// Citations and other annotations of the text.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        annotations: Vec<Annotation>,
+        /// Identifier of the block.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// Position of the block in the aggregate response (an integer or
+        /// a string), LangChain's `index`, used while streaming.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<Value>,
+        /// Provider-specific fields, such as Anthropic's `cache_control`.
+        #[serde(default, skip_serializing_if = "Map::is_empty")]
+        extras: Map<String, Value>,
     },
+    /// The model's reasoning, LangChain's `ReasoningContentBlock`.
+    Reasoning(ReasoningContent),
     /// An image, LangChain's `ImageContentBlock`.
     Image(DataContent),
     /// Audio, LangChain's `AudioContentBlock`.
@@ -205,9 +409,42 @@ pub enum ContentBlock {
         args: String,
         /// Why parsing failed.
         error: String,
+        /// Position of the block in the aggregate response (an integer or
+        /// a string), LangChain's `index`, used while streaming.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<Value>,
+    },
+    /// A tool the provider ran, LangChain's `ServerToolCall`.
+    ServerToolCall(ServerToolCall),
+    /// Part of a streamed server tool call, LangChain's `ServerToolCallChunk`.
+    ServerToolCallChunk(ServerToolCallChunk),
+    /// The result of a server tool call, LangChain's `ServerToolResult`.
+    ServerToolResult(ServerToolResult),
+    /// An explicit refusal, LangChain's `RefusalContentBlock`.
+    Refusal(RefusalContent),
+    /// Provider data with no standard form, LangChain's
+    /// `NonStandardContentBlock` (`{"type": "non_standard", "value": {...}}`),
+    /// such as Anthropic's `redacted_thinking`. The provider that made it
+    /// gets it back; others drop it. A block of a type LangChain does not
+    /// know loads as one, with the whole block as its value, as Python's
+    /// `content_blocks` does.
+    NonStandard {
+        /// Identifier of the block.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// Position of the block in the aggregate response (an integer or
+        /// a string), LangChain's `index`, used while streaming.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<Value>,
+        /// The provider's block, verbatim.
+        value: Value,
     },
     /// Provider-specific data (for example signed reasoning) that must be sent
     /// back unchanged to the same provider and is dropped for any other.
+    /// Replies are now parsed into standard blocks where LangChain has one
+    /// ([`Reasoning`](Self::Reasoning), [`NonStandard`](Self::NonStandard),
+    /// ...); this block remains for data saved by earlier versions and for
+    /// provider data such as kept response fields.
     Provider {
         /// Name of the provider that produced it.
         provider: String,
@@ -219,7 +456,31 @@ pub enum ContentBlock {
 impl ContentBlock {
     /// Creates a text block.
     pub fn text(text: impl Into<String>) -> Self {
-        Self::Text { text: text.into() }
+        Self::Text {
+            text: text.into(),
+            annotations: Vec::new(),
+            id: None,
+            index: None,
+            extras: Map::new(),
+        }
+    }
+
+    /// Creates a text block with these annotations.
+    pub fn text_with_annotations(text: impl Into<String>, annotations: Vec<Annotation>) -> Self {
+        Self::Text { text: text.into(), annotations, id: None, index: None, extras: Map::new() }
+    }
+
+    /// Creates a reasoning block with this text.
+    pub fn reasoning(reasoning: impl Into<String>) -> Self {
+        Self::Reasoning(ReasoningContent::new(reasoning))
+    }
+
+    /// The text of a text block.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text { text, .. } => Some(text),
+            _ => None,
+        }
     }
 
     /// An image at a URL.
@@ -264,6 +525,7 @@ impl ContentBlock {
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::Text { .. } => "text",
+            Self::Reasoning(_) => "reasoning",
             Self::Image(_) => "image",
             Self::Audio(_) => "audio",
             Self::Video(_) => "video",
@@ -271,6 +533,11 @@ impl ContentBlock {
             Self::PlainText(_) => "text-plain",
             Self::ToolCall(_) => "tool_call",
             Self::InvalidToolCall { .. } => "invalid_tool_call",
+            Self::ServerToolCall(_) => "server_tool_call",
+            Self::ServerToolCallChunk(_) => "server_tool_call_chunk",
+            Self::ServerToolResult(_) => "server_tool_result",
+            Self::Refusal(_) => "refusal",
+            Self::NonStandard { .. } => "non_standard",
             Self::Provider { .. } => "provider",
         }
     }
@@ -288,8 +555,9 @@ impl ContentBlock {
                 name,
                 args,
                 error: "arguments are not a JSON object".into(),
+                index: None,
             },
-            Err(e) => Self::InvalidToolCall { id, name, args, error: e.to_string() },
+            Err(e) => Self::InvalidToolCall { id, name, args, error: e.to_string(), index: None },
         }
     }
 }
@@ -308,7 +576,7 @@ pub fn text_of(blocks: &[ContentBlock]) -> String {
 pub(super) fn join_text(blocks: &[ContentBlock]) -> String {
     let mut out = String::new();
     for block in blocks {
-        if let ContentBlock::Text { text } = block {
+        if let ContentBlock::Text { text, .. } = block {
             out.push_str(text);
         }
     }
@@ -330,6 +598,8 @@ enum LegacyImageSource {
 struct WireData {
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    index: Option<Value>,
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
@@ -371,6 +641,7 @@ impl From<WireData> for DataContent {
         }
         let mut out = Self {
             id: wire.id,
+            index: wire.index,
             url: wire.url,
             base64: wire.base64,
             file_id: wire.file_id,
@@ -403,7 +674,16 @@ enum WireBlock {
         /// Python v0 plain-text data block: `{"type": "text", "source_type": "text"}`.
         #[serde(default)]
         source_type: Option<String>,
+        #[serde(default)]
+        annotations: Vec<Annotation>,
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        index: Option<Value>,
+        #[serde(default)]
+        extras: Map<String, Value>,
     },
+    Reasoning(ReasoningContent),
     Image(DataContent),
     Audio(DataContent),
     Video(DataContent),
@@ -418,6 +698,19 @@ enum WireBlock {
         name: String,
         args: String,
         error: String,
+        #[serde(default)]
+        index: Option<Value>,
+    },
+    ServerToolCall(ServerToolCall),
+    ServerToolCallChunk(ServerToolCallChunk),
+    ServerToolResult(ServerToolResult),
+    Refusal(RefusalContent),
+    NonStandard {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        index: Option<Value>,
+        value: Value,
     },
     Provider {
         provider: String,
@@ -444,17 +737,21 @@ struct PlainTextOrData {
 impl From<WireBlock> for ContentBlock {
     fn from(wire: WireBlock) -> Self {
         match wire {
-            WireBlock::Text { text, source_type: Some(kind) } if kind == "text" => {
+            WireBlock::Text { text, source_type: Some(kind), index, .. } if kind == "text" => {
                 Self::PlainText(PlainTextContent {
                     data: DataContent {
                         mime_type: Some("text/plain".into()),
+                        index,
                         ..DataContent::default()
                     },
                     text: Some(text),
                     ..PlainTextContent::default()
                 })
             }
-            WireBlock::Text { text, .. } => Self::Text { text },
+            WireBlock::Text { text, annotations, id, index, extras, .. } => {
+                Self::Text { text, annotations, id, index, extras }
+            }
+            WireBlock::Reasoning(r) => Self::Reasoning(r),
             WireBlock::Image(d) => Self::Image(d),
             WireBlock::Audio(d) => Self::Audio(d),
             WireBlock::Video(d) => Self::Video(d),
@@ -487,10 +784,56 @@ impl From<WireBlock> for ContentBlock {
                 }
             }
             WireBlock::ToolCall(call) => Self::ToolCall(call),
-            WireBlock::InvalidToolCall { id, name, args, error } => {
-                Self::InvalidToolCall { id, name, args, error }
+            WireBlock::InvalidToolCall { id, name, args, error, index } => {
+                Self::InvalidToolCall { id, name, args, error, index }
             }
+            WireBlock::ServerToolCall(c) => Self::ServerToolCall(c),
+            WireBlock::ServerToolCallChunk(c) => Self::ServerToolCallChunk(c),
+            WireBlock::ServerToolResult(r) => Self::ServerToolResult(r),
+            WireBlock::Refusal(r) => Self::Refusal(r),
+            WireBlock::NonStandard { id, index, value } => Self::NonStandard { id, index, value },
             WireBlock::Provider { provider, data } => Self::Provider { provider, data },
+        }
+    }
+}
+
+/// The `type` values [`WireBlock`] reads.
+const WIRE_TYPES: [&str; 16] = [
+    "text",
+    "reasoning",
+    "image",
+    "audio",
+    "video",
+    "file",
+    "text-plain",
+    "media",
+    "tool_call",
+    "invalid_tool_call",
+    "server_tool_call",
+    "server_tool_call_chunk",
+    "server_tool_result",
+    "refusal",
+    "non_standard",
+    "provider",
+];
+
+impl TryFrom<Value> for ContentBlock {
+    type Error = serde_json::Error;
+
+    /// A block of a known type is read as that type; a string is a text
+    /// block; anything else, such as a provider block of a type LangChain
+    /// does not know or one without a `type`, is kept as a
+    /// [`NonStandard`](Self::NonStandard) block, as Python's
+    /// `content_blocks` does, instead of failing the whole message.
+    fn try_from(value: Value) -> Result<Self, Self::Error> {
+        let known = value
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| WIRE_TYPES.contains(&kind));
+        match value {
+            Value::String(text) => Ok(Self::text(text)),
+            value if known => serde_json::from_value::<WireBlock>(value).map(Into::into),
+            value => Ok(Self::NonStandard { id: None, index: None, value }),
         }
     }
 }
@@ -606,6 +949,79 @@ mod tests {
     }
 
     #[test]
+    fn standard_v1_blocks_have_python_shape_and_round_trip() {
+        let extras = |v: Value| v.as_object().cloned().unwrap();
+        let cases = [
+            (
+                ContentBlock::Reasoning(ReasoningContent {
+                    reasoning: "think".into(),
+                    extras: extras(json!({"signature": "s"})),
+                    ..ReasoningContent::default()
+                }),
+                json!({"type": "reasoning", "reasoning": "think", "extras": {"signature": "s"}}),
+            ),
+            (
+                ContentBlock::text_with_annotations(
+                    "t",
+                    vec![
+                        Annotation::Citation(Citation {
+                            url: Some("https://x.test".into()),
+                            start_index: Some(0),
+                            end_index: Some(1),
+                            ..Citation::default()
+                        }),
+                        Annotation::NonStandardAnnotation { id: None, value: json!({"k": 1}) },
+                    ],
+                ),
+                json!({"type": "text", "text": "t", "annotations": [
+                    {"type": "citation", "url": "https://x.test", "start_index": 0, "end_index": 1},
+                    {"type": "non_standard_annotation", "value": {"k": 1}}]}),
+            ),
+            (
+                ContentBlock::ServerToolCall(ServerToolCall {
+                    id: "s1".into(),
+                    name: "web_search".into(),
+                    args: json!({"query": "q"}),
+                    ..ServerToolCall::default()
+                }),
+                json!({"type": "server_tool_call", "id": "s1", "name": "web_search",
+                       "args": {"query": "q"}}),
+            ),
+            (
+                ContentBlock::ServerToolCallChunk(ServerToolCallChunk {
+                    args: Some("{\"q".into()),
+                    ..ServerToolCallChunk::default()
+                }),
+                json!({"type": "server_tool_call_chunk", "args": "{\"q"}),
+            ),
+            (
+                ContentBlock::ServerToolResult(ServerToolResult {
+                    tool_call_id: "s1".into(),
+                    status: ServerToolStatus::Error,
+                    output: Some(json!({"error_code": "x"})),
+                    ..ServerToolResult::default()
+                }),
+                json!({"type": "server_tool_result", "tool_call_id": "s1", "status": "error",
+                       "output": {"error_code": "x"}}),
+            ),
+            (
+                ContentBlock::NonStandard {
+                    id: None,
+                    index: None,
+                    value: json!({"type": "redacted_thinking"}),
+                },
+                json!({"type": "non_standard", "value": {"type": "redacted_thinking"}}),
+            ),
+        ];
+        for (block, expected) in cases {
+            assert_eq!(round_trip(&block), expected);
+        }
+        assert_eq!(ContentBlock::reasoning("r").type_name(), "reasoning");
+        // Text blocks without annotations keep their short form.
+        assert_eq!(round_trip(&ContentBlock::text("x")), json!({"type": "text", "text": "x"}));
+    }
+
+    #[test]
     fn from_base64_picks_the_block_type() {
         assert!(matches!(ContentBlock::from_base64("image/png", "x"), ContentBlock::Image(_)));
         assert!(matches!(ContentBlock::from_base64("audio/wav", "x"), ContentBlock::Audio(_)));
@@ -617,5 +1033,62 @@ mod tests {
             "data:application/pdf;base64,x"
         );
         assert_eq!(pdf.type_name(), "file");
+    }
+
+    #[test]
+    fn refusal_blocks_round_trip_and_unknown_types_are_non_standard() {
+        let refusal = ContentBlock::Refusal(RefusalContent {
+            index: Some(json!(0)),
+            ..RefusalContent::new("no")
+        });
+        assert_eq!(round_trip(&refusal), json!({"type": "refusal", "refusal": "no", "index": 0}));
+        assert_eq!(refusal.type_name(), "refusal");
+        let load = |v: Value| serde_json::from_value::<ContentBlock>(v).unwrap();
+        assert_eq!(
+            load(json!({"type": "refusal"})),
+            ContentBlock::Refusal(RefusalContent::new(""))
+        );
+        // Unknown and missing types load as non-standard blocks.
+        let thinking = json!({"type": "thinking", "thinking": "t", "index": 1});
+        assert_eq!(
+            load(thinking.clone()),
+            ContentBlock::NonStandard { id: None, index: None, value: thinking }
+        );
+        assert_eq!(
+            load(json!({"text": "x"})),
+            ContentBlock::NonStandard { id: None, index: None, value: json!({"text": "x"}) }
+        );
+        let blocks: Vec<ContentBlock> =
+            serde_json::from_value(json!([{"type": "text", "text": "a"}, {"type": "mystery"}]))
+                .unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0], ContentBlock::text("a"));
+    }
+
+    #[test]
+    fn blocks_keep_their_index_like_python() {
+        let load = |v: Value| serde_json::from_value::<ContentBlock>(v).unwrap();
+        for block in [
+            json!({"type": "text", "text": "a", "index": 0}),
+            json!({"type": "reasoning", "reasoning": "r", "index": "lc_rs_1"}),
+            json!({"type": "image", "url": "https://x.test/a.png", "index": 2}),
+            json!({"type": "text-plain", "mime_type": "text/plain", "text": "t", "index": 3}),
+            json!({"type": "server_tool_call", "id": "s", "name": "n", "args": {}, "index": 4}),
+            json!({"type": "server_tool_call_chunk", "index": 5}),
+            json!({"type": "server_tool_result", "tool_call_id": "s", "status": "success",
+                   "index": 6}),
+            json!({"type": "invalid_tool_call", "id": "i", "name": "n", "args": "{",
+                   "error": "e", "index": 7}),
+            json!({"type": "non_standard", "value": {"k": 1}, "index": 8}),
+            json!({"type": "refusal", "refusal": "no", "index": 9}),
+        ] {
+            assert_eq!(round_trip(&load(block.clone())), block);
+        }
+        let ContentBlock::Text { index, .. } =
+            load(json!({"type": "text", "text": "a", "index": 0}))
+        else {
+            unreachable!()
+        };
+        assert_eq!(index, Some(json!(0)));
     }
 }

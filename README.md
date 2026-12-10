@@ -318,10 +318,13 @@ cargo run --release -p langchain --example speed
   çağrı sayısıyla eşleşmezse hiçbiri çalışmaz.
 - Cevaplanmış bir onay ikinci kez kullanılamaz; yutulan bir `interrupt` yine de durdurur.
 - Dosya araçları verilen klasörün dışına çıkamaz; `..`, sürücü adları ve linkler reddedilir.
-- Komut çalıştırma kapalıdır. Açılırsa (`UnsandboxedShell`, `Shell` middleware'i) her komut
-  onay ister; `Shell` varsayılan olarak ortam değişkenlerinden yalnızca güvenli birkaçını
-  aktarır. Host modunda sandbox yoktur: onaylanan komut, kullanıcının yapabildiği her şeyi
-  yapabilir. Yalıtım için `DockerExecutionPolicy` kullanın.
+- Komut çalıştırma varsayılan olarak kapalıdır. `LocalShellBackend` (`UnsandboxedShell`) veya
+  `Shell` middleware'i ile açılırsa komutlar, Python'daki gibi, varsayılan olarak **onaysız**
+  çalışır. Onay için `LocalShellBackend::with_command_approval()`, `Shell::with_approval()`
+  veya `approve_tools(["execute"])` kullanın. Komutlara ortam değişkenlerinden yalnızca
+  açıkça verilenler (Windows'ta ayrıca `SystemRoot`) aktarılır. Host modunda sandbox yoktur:
+  çalışan komut, kullanıcının yapabildiği her şeyi yapabilir; dosya izinleri ve klasör
+  sınırı komutlara uygulanmaz. Yalıtım için `DockerExecutionPolicy` kullanın.
 - Agent'ın tur, token ve paralellik sınırları vardır. Yarım kalan yanıttaki araçlar çalışmaz.
 
 Sizin sağlamanız gerekenler:
@@ -469,12 +472,45 @@ Bunlar da yalnızca sahte sunucuyla test edildi.
 Gerçek sunucuya karşı test edilenler (Docker): Postgres (pgvector), MongoDB, Redis, Neo4j ve
 Shell'in Docker modu. Model sağlayıcıları ve bulut servisleri sahte sunucuyla test edilir.
 
+## Python eşitliği turu 3: varsayılanlar ve mesaj modeli
+
+- **Varsayılanlar Python'la aynı:** agent'ta tur sınırı, araçlarda zaman aşımı/çıktı kesme yok;
+  kesilen ya da reddedilen yanıttaki araç çağrıları çalışır; shell ve deep agent `execute` onaysız
+  çalışır; `approve_tools` tek başına interrupt ile onay bekler. LangGraph durability `async`,
+  eşzamanlılık sınırsız, önbellek yalnız `cache` verilince açık, `LANGGRAPH_DEFAULT_RECURSION_LIMIT`
+  okunur.
+- **Retry:** LangGraph `RetryPolicy` (0.5 sn, ×2, 128 sn, 3 deneme, jitter, `retry_on`,
+  `default_retry_on`); `ModelRetry`/`ToolRetry` Python parametreleriyle (`on_failure`, `retry_on`,
+  `backoff_factor`, `jitter`).
+- **Middleware:** özetleme tetikleyicileri (token/mesaj/oran) ve Python prompt'u; LLMToolSelector
+  `on_parsing_failure`; ToolCallLimit `exit_behavior`; ContextEditing `ClearToolUsesEdit`.
+- **Deep Agents:** boş taban prompt, Python `MEMORY_SYSTEM_PROMPT`, thread başına bir kez yüklenen
+  memory, Python gibi özetleme (`/conversation_history`), Python biçiminde `execute` çıktısı.
+- **Mesajlar:** her mesajda `id`, `RemoveMessage`, `REMOVE_ALL_MESSAGES`, `add_messages`;
+  `response_metadata` ve `additional_kwargs`; reasoning, alıntı ve sunucu aracı blokları (Anthropic
+  thinking/citations, OpenAI annotations, Gemini/Ollama thinking); blok listeli system mesajı;
+  ayrıntılı token kullanımı; `UsageMetadataCallbackHandler`.
+- Python'la kalan farkların tam listesi: [docs/python-parity-gaps.md](docs/python-parity-gaps.md).
+
+## Python eşitliği turu 4: model API'si, middleware ve inceleme
+
+- **Model API'si:** `init_chat_model` / `ConfigurableModel`, `init_embeddings`,
+  `with_structured_output` (method, include_raw, strict), model profilleri (`profile()`,
+  `max_input_tokens`), tipli model hataları ve `lc_error_code`, fake chat modelleri,
+  `batch_as_completed`, Python `RunnableRetry` gibi `with_retry`, `lc_run--<run_id>` mesaj id'leri.
+- **Middleware:** dekoratör middleware'ler ve `can_jump_to`; Python wire biçiminde HITL; agent'ın
+  `Runnable` olarak kullanımı ve `with_config`; Python araç sırası; özetleme ve ContextEditing Python
+  parametreleri ve token sayacıyla.
+- **LangGraph:** `ExecutionInfo`, `Interrupt.response_schema`, `interrupt_validated`, Python resume
+  kuralları (hata veren düğümün aldığı cevap saklanır), önbellek işareti, `clear_cache` hatası.
+- **İnceleme:** her alanın kodu Python kaynağıyla satır satır karşılaştırılıp ~80 fark düzeltildi;
+  ayrıntılar [docs/python-parity-gaps.md](docs/python-parity-gaps.md) "Durum" bölümünde.
+
 ## Henüz yok
 
 - **langgraph:** Python v3 akışının `run.values` / `run.messages` / alt graf görünümleri; düğüm
   içinde yazılan `branch:to:X` kayıtları (kenarlar adım sonunda çözülür); DeltaChannel.
 - **langchain:** LangSmith'e gönderim (izleme `tracing` ve `CallbackHandler` ile yapılır).
-  `can_jump_to` bildirimi yoktur. Metin bloklarında alıntı/not alanları ve reasoning blokları yok.
   Kütüphane URL indirmez: Python'un indirip gömdüğü Google URL'leri `fileData` olarak gider.
 - **Metin bölme:** NLTK, spaCy ve Konlpy bölücüleri (saf Rust karşılığı yok).
 - **langchain-community:** Cloudflare Browser Run, Apify'ın yeni yardımcıları; tarayıcı gerektiren

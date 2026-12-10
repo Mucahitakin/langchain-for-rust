@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 
-use super::ChatRequest;
+use super::{ChatRequest, ModelProfile, StructuredOutputStyle};
 use crate::messages::{AiMessage, AiMessageChunk, MessageAccumulator};
 use crate::{Error, Result};
 
@@ -20,11 +20,33 @@ pub trait ChatModel: Send + Sync {
     /// Model identifier sent to the provider.
     fn model_name(&self) -> &str;
 
+    /// What the model can do, LangChain's `model.profile`: by default the
+    /// integration's data for [`model_name`](Self::model_name), or the
+    /// profile set with the integration's `with_profile`. `None` when
+    /// nothing is known, which is the default.
+    fn profile(&self) -> Option<ModelProfile> {
+        None
+    }
+
     /// Whether the provider itself constrains the reply to
-    /// [`ChatRequest::output_schema`]. Agents use tool calls for structured
-    /// answers when it does not. The default is `false`.
+    /// [`ChatRequest::output_schema`]: a property of the integration, not of
+    /// a particular model. Agents do not read it: like LangChain's
+    /// `_supports_provider_strategy`, they choose provider-native structured
+    /// output from [`profile`](Self::profile)'s `structured_output` and known
+    /// model names. The default is `false`.
     fn supports_native_structured_output(&self) -> bool {
         false
+    }
+
+    /// How the model does [structured output](super::with_structured_output),
+    /// as its LangChain integration's `with_structured_output` does it: the
+    /// default method, how the tool call is forced, and how `strict` is
+    /// treated. `request` is the call's request (without the structured
+    /// output settings), for models that are chosen per call. The default is
+    /// [`StructuredOutputStyle::LANGCHAIN_CORE`], `BaseChatModel`'s.
+    fn structured_output_style(&self, request: &ChatRequest) -> StructuredOutputStyle {
+        let _ = request;
+        StructuredOutputStyle::LANGCHAIN_CORE
     }
 
     /// Whether the model accepts inline content of this media type, such as
@@ -39,9 +61,11 @@ pub trait ChatModel: Send + Sync {
     /// Produces a complete reply.
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage>;
 
-    /// Streams a reply. The default yields the complete reply as one chunk.
+    /// Streams a reply. The default yields the complete reply as one chunk,
+    /// with its id assigned as [`invoke_chat_model`](super::invoke_chat_model)
+    /// does (Python's `stream` falls back to `invoke`).
     async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
-        let message = self.generate(request).await?;
+        let message = super::invoke_chat_model(self, request).await?;
         Ok(stream::iter([Ok(message.into())]).boxed())
     }
 }

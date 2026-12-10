@@ -207,7 +207,7 @@ impl Pii {
     fn clean_blocks(&self, content: &mut [ContentBlock]) -> Result<bool> {
         let mut changed = false;
         for block in content {
-            let ContentBlock::Text { text } = block else { continue };
+            let ContentBlock::Text { text, .. } = block else { continue };
             if let Cow::Owned(clean) = self.clean(text)? {
                 *text = clean;
                 changed = true;
@@ -227,7 +227,7 @@ impl Pii {
                     Cow::Owned(clean) => Some(clean),
                 })
             }),
-            Message::System { .. } => Ok(false),
+            Message::System { .. } | Message::Remove(_) => Ok(false),
         }
     }
 

@@ -236,6 +236,18 @@ async fn tool_parsers_match_python() {
     let unknown = PydanticToolsParser::<Tool>::new().tool::<Joke>();
     assert!(matches!(unknown.parse_message(&reply), Err(Error::InvalidInput(_))));
     assert_eq!(unknown.with_first_tool_only(true).parse_message(&reply).unwrap().len(), 1);
+    // Non-dict arguments are shown with `str()`, as Python's f-string does.
+    let mut bad = AiMessage::default();
+    bad.content.push(ContentBlock::ToolCall(ToolCall {
+        id: "1".into(),
+        name: "Joke".into(),
+        args: json!("not a dict"),
+    }));
+    let error = PydanticToolsParser::<Tool>::new().tool::<Joke>().parse_message(&bad).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid input: Tool arguments must be specified as a dict, received: not a dict"
+    );
 }
 
 #[tokio::test]

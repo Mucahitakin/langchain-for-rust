@@ -1,10 +1,11 @@
-//! Approving sensitive tool calls.
+//! Approving sensitive tool calls: code that approves them, and the wire
+//! format of approval by a person, Python's `HumanInTheLoopMiddleware`
+//! (see [`HumanInTheLoop`](super::middleware::HumanInTheLoop)).
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use langchain_core::{Error, Result, ToolCall};
-use langgraph::Context;
+use langchain_core::{Result, ToolCall};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -24,30 +25,82 @@ pub trait ToolApprover: Send + Sync {
     async fn review(&self, call: &ToolCall) -> Result<Approval>;
 }
 
-/// Question asked when approval happens through an interrupt.
+/// An action with a name and arguments, Python's `Action`: what a reviewer
+/// runs instead with an [`Decision::Edit`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApprovalRequest {
-    /// Calls waiting for a decision.
-    pub approve: Vec<ApprovalCall>,
+pub struct Action {
+    /// The name of the tool, Python's `name`.
+    pub name: String,
+    /// Its arguments, Python's `args`.
+    pub args: Value,
 }
 
-/// A call waiting for a decision. Everything here was written by the model, so
-/// display it as plain text.
+/// A tool call to review, Python's `ActionRequest`. Everything here but the
+/// description was written by the model, so display it as plain text.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApprovalCall {
-    /// Identifier of the tool call.
-    #[serde(default)]
-    pub tool_call_id: String,
-    /// Tool to run.
+pub struct ActionRequest {
+    /// The name of the tool.
     pub name: String,
     /// Its arguments.
     pub args: Value,
-    /// Decisions accepted for this call; others are refused.
-    #[serde(default = "DecisionKind::all")]
-    pub allowed_decisions: Vec<DecisionKind>,
+    /// Text shown to the reviewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
-/// Kind of a [`Decision`], for limiting what a reviewer may do.
+/// What a reviewer may decide about an [`ActionRequest`], Python's
+/// `ReviewConfig`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewConfig {
+    /// The name of the tool.
+    pub action_name: String,
+    /// Decisions accepted for this call; others fail the run.
+    pub allowed_decisions: Vec<DecisionKind>,
+    /// Unused, as in Python: the middleware does not set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_schema: Option<Value>,
+}
+
+/// Value of the interrupt asking about the calls of one model reply in
+/// [`InterruptMode::Batched`], Python's `HITLRequest`: the calls that need
+/// review and, at the same positions, what may be decided about them.
+/// Answer it with [`Agent::decide`](super::Agent::decide), which sends a
+/// [`HitlResponse`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HitlRequest {
+    /// The calls to review, Python's `action_requests`.
+    pub action_requests: Vec<ActionRequest>,
+    /// What may be decided about each, Python's `review_configs`.
+    pub review_configs: Vec<ReviewConfig>,
+}
+
+/// Answer to a [`HitlRequest`], Python's `HITLResponse`: one decision per
+/// call, in the order of its `action_requests`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HitlResponse {
+    /// The decisions.
+    pub decisions: Vec<Decision>,
+}
+
+/// Value of the interrupt asking about one tool call in
+/// [`InterruptMode::PerCall`], Python's `ToolApprovalRequest`, serialized
+/// with `"type": "tool_approval"`. Answer it with one [`Decision`] through
+/// [`Agent::decide_each`](super::Agent::decide_each).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename = "tool_approval")]
+pub struct ToolApprovalRequest {
+    /// Identifier of the model's tool call.
+    pub tool_call_id: String,
+    /// The name of the tool, as the model requested it.
+    pub name: String,
+    /// Its arguments, as the model requested them.
+    pub args: Value,
+    /// Text shown to the reviewer.
+    pub description: String,
+}
+
+/// Kind of a [`Decision`], Python's `DecisionType`, for limiting what a
+/// reviewer may do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecisionKind {
@@ -62,12 +115,23 @@ pub enum DecisionKind {
 }
 
 impl DecisionKind {
-    /// Every kind.
+    /// Every kind, in Python's order.
     pub fn all() -> Vec<Self> {
         vec![Self::Approve, Self::Edit, Self::Reject, Self::Respond]
     }
 
-    fn of(decision: &Decision) -> Self {
+    /// Python's name: `"approve"`, `"edit"`, `"reject"`, or `"respond"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Edit => "edit",
+            Self::Reject => "reject",
+            Self::Respond => "respond",
+        }
+    }
+
+    /// The kind of a decision.
+    pub fn of(decision: &Decision) -> Self {
         match decision {
             Decision::Approve => Self::Approve,
             Decision::Edit { .. } => Self::Edit,
@@ -77,159 +141,88 @@ impl DecisionKind {
     }
 }
 
-/// Answer to one [`ApprovalCall`]. The answer to a request is a list with one
-/// decision per call, in the same order.
+/// A reviewer's answer about one tool call, Python's `Decision`; in JSON
+/// `{"type": "approve"}`, `{"type": "edit", "edited_action": {"name": ...,
+/// "args": ...}}`, `{"type": "reject", "message": ...}` (the message is
+/// optional), or `{"type": "respond", "message": ...}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Decision {
     /// Run it as requested.
     Approve,
-    /// Run it with other arguments.
+    /// Run this instead. The model's call stays in its message; the result
+    /// tells the model what ran (see
+    /// [`HumanInTheLoop::edit_notice`](super::middleware::HumanInTheLoop::edit_notice)).
     Edit {
-        /// Replaces the arguments.
-        args: Value,
+        /// What runs.
+        edited_action: Action,
     },
     /// Do not run it.
     Reject {
-        /// Told to the model.
-        #[serde(default)]
-        message: String,
+        /// The reviewer's reason, told to the model as the user's. Without
+        /// one the model is told the tool did not run and not to retry it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
-    /// Do not run it, and use this as its result.
+    /// Do not run it, and use this as its result, for tools whose real work
+    /// is the person's answer.
     Respond {
         /// Shown to the model as the result.
         message: String,
     },
 }
 
-/// How approval through interrupts asks.
+/// How approval through interrupts asks, Python's `interrupt_mode`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterruptMode {
-    /// One interrupt per model reply, listing all its calls that need
-    /// approval. It is answered with one decision per call, in order.
+    /// `"batched"`: one interrupt per model reply, a [`HitlRequest`] listing
+    /// all its calls that need approval, answered with one decision per
+    /// call, in order.
     #[default]
     Batched,
-    /// One interrupt per call that needs approval, raised when the call is
-    /// about to run. Each is answered with one decision (or a list of one)
-    /// under its own interrupt identifier, see [`Agent::decide_each`]; calls
-    /// answered earlier run while the others stay open.
+    /// `"per_call"`: one interrupt per call that needs approval, a
+    /// [`ToolApprovalRequest`] raised when the call is about to run. Each is
+    /// answered with one decision under its own interrupt identifier, see
+    /// [`Agent::decide_each`]; calls answered earlier run while the others
+    /// stay open.
     ///
     /// [`Agent::decide_each`]: super::Agent::decide_each
     PerCall,
 }
 
+/// Who approves calls that need it, when the agent itself gates them.
 #[derive(Clone, Default)]
 pub(crate) enum ApprovalMode {
     /// Nobody can approve.
     #[default]
     Deny,
+    /// Code approves.
     Ask(Arc<dyn ToolApprover>),
+    /// A person, through the agent's [`HumanInTheLoop`](super::middleware::HumanInTheLoop)
+    /// middleware, which gates the calls itself.
     Interrupt(InterruptMode),
 }
 
-/// Answer to a per-call interrupt: one decision, or a list of one.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum OneDecision {
-    One(Decision),
-    List(Vec<Decision>),
-}
-
-/// Asks about a single call through an interrupt and checks the answer.
-pub(crate) fn decide_one(
-    call: &ToolCall,
-    allowed: &[DecisionKind],
-    context: &Context,
-) -> Result<Decision> {
-    let request = ApprovalRequest { approve: vec![show(call, allowed)] };
-    context.interrupt_checked(request, |answer: OneDecision| {
-        let decision = match answer {
-            OneDecision::One(decision) => decision,
-            OneDecision::List(mut list) if list.len() == 1 => list.remove(0),
-            OneDecision::List(_) => {
-                return Err(Error::InvalidInput("expected 1 decision".into()));
-            }
-        };
-        allow(&decision, call, allowed)?;
-        Ok(decision)
-    })
-}
-
-fn show(call: &ToolCall, allowed: &[DecisionKind]) -> ApprovalCall {
-    ApprovalCall {
-        tool_call_id: call.id.clone(),
-        name: call.name.clone(),
-        args: call.args.clone(),
-        allowed_decisions: allowed.to_vec(),
-    }
-}
-
-fn allow(decision: &Decision, call: &ToolCall, allowed: &[DecisionKind]) -> Result<()> {
-    let kind = DecisionKind::of(decision);
-    if !allowed.contains(&kind) {
-        return Err(Error::InvalidInput(format!("`{kind:?}` is not allowed for `{}`", call.name)));
-    }
-    if let Decision::Respond { message } = decision
-        && message.trim().is_empty()
-    {
-        return Err(Error::InvalidInput(format!("a response for `{}` needs a message", call.name)));
-    }
-    Ok(())
-}
-
 impl ApprovalMode {
-    /// Whether calls are asked about one by one when they are about to run.
-    pub fn per_call(&self) -> bool {
-        matches!(self, Self::Interrupt(InterruptMode::PerCall))
+    /// Whether the agent's own gate applies, rather than middleware.
+    pub fn gates(&self) -> bool {
+        !matches!(self, Self::Interrupt(_))
     }
 
-    /// Returns one decision per call.
-    pub async fn decide(
-        &self,
-        calls: &[(&ToolCall, Vec<DecisionKind>)],
-        context: &Context,
-    ) -> Result<Vec<Decision>> {
-        if calls.is_empty() {
-            return Ok(Vec::new());
-        }
+    /// Whether to run each call, with the reason told to the model if not.
+    pub async fn decide(&self, calls: &[&ToolCall]) -> Result<Vec<Approval>> {
         match self {
-            Self::Deny => {
+            Self::Deny | Self::Interrupt(_) => {
                 let message = "this tool needs approval and nobody can give it".to_owned();
-                Ok(vec![Decision::Reject { message }; calls.len()])
+                Ok(vec![Approval::Deny(message); calls.len()])
             }
             Self::Ask(approver) => {
                 let mut decisions = Vec::with_capacity(calls.len());
-                for (call, _) in calls {
-                    decisions.push(match approver.review(call).await? {
-                        Approval::Allow => Decision::Approve,
-                        Approval::Deny(message) => Decision::Reject { message },
-                    });
+                for call in calls {
+                    decisions.push(approver.review(call).await?);
                 }
                 Ok(decisions)
-            }
-            Self::Interrupt(InterruptMode::PerCall) => {
-                let mut decisions = Vec::with_capacity(calls.len());
-                for (call, allowed) in calls {
-                    decisions.push(decide_one(call, allowed, context)?);
-                }
-                Ok(decisions)
-            }
-            Self::Interrupt(InterruptMode::Batched) => {
-                let approve = calls.iter().map(|(call, allowed)| show(call, allowed)).collect();
-                let request = ApprovalRequest { approve };
-                context.interrupt_checked(request, |decisions: Vec<Decision>| {
-                    if decisions.len() != calls.len() {
-                        return Err(Error::InvalidInput(format!(
-                            "expected {} decisions",
-                            calls.len()
-                        )));
-                    }
-                    for (decision, (call, allowed)) in decisions.iter().zip(calls) {
-                        allow(decision, call, allowed)?;
-                    }
-                    Ok(decisions)
-                })
             }
         }
     }

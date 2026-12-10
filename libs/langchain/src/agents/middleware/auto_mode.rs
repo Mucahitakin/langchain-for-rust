@@ -1,5 +1,6 @@
 //! Letting a decision model block risky tool calls before they run.
 
+use langchain_core::language_models::invoke_chat_model;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -205,7 +206,7 @@ impl AutoMode {
             ChatRequest::new(vec![Message::system(system), Message::human(data.to_string())])
                 .with_output_schema(OutputSchema::of::<Verdict>("auto_mode_verdict")?);
         // Called directly so that the verdict is not streamed as an answer.
-        let reply = self.classifier.generate(&chat).await?;
+        let reply = invoke_chat_model(&*self.classifier, &chat).await?;
         let verdict: Verdict = JsonOutputParser::new().parse_lenient(&reply.text())?;
         if !(0.0..=1.0).contains(&verdict.probability) {
             return Err(Error::InvalidInput(
@@ -235,6 +236,7 @@ fn render(message: &Message) -> Value {
             "content": result.content,
             "is_error": result.is_error,
         }),
+        Message::Remove(remove) => json!({ "role": "remove", "id": remove.id }),
     }
 }
 
@@ -252,7 +254,7 @@ impl Middleware for AutoMode {
     }
 
     fn hooks(&self) -> crate::agents::middleware::Hooks {
-        crate::agents::middleware::Hooks::NONE
+        crate::agents::middleware::Hooks::NONE.with_wrap_tool_call()
     }
 
     async fn wrap_tool_call(&self, request: ToolRequest, next: NextTool<'_>) -> Result<ToolOutput> {

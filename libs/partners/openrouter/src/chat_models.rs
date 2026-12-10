@@ -1,12 +1,13 @@
 //! Chat completions.
 
 use async_trait::async_trait;
+use langchain_core::language_models::ModelProfile;
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Error, Result, SecretString};
 use langchain_openai::{ChatOpenAi, HttpConfig};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{API_KEY_VARIABLE, BASE_URL, COMPAT};
+use crate::{API_KEY_VARIABLE, BASE_URL, COMPAT, profiles};
 
 /// Which upstream providers OpenRouter may route to, sent as the `provider`
 /// body field. Empty and unset fields are left out.
@@ -74,7 +75,16 @@ impl ChatOpenRouter {
         api_key: &SecretString,
         config: HttpConfig,
     ) -> Result<Self> {
-        ChatOpenAi::compatible(model, api_key, config, COMPAT).map(Self)
+        ChatOpenAi::compatible(model, api_key, config, COMPAT)
+            .map(|model| Self(model.with_profile_lookup(profiles::lookup)))
+    }
+
+    /// Replaces the model's [profile](ChatModel::profile), LangChain's
+    /// `profile=` argument. Without it, the profile is LangChain's data for
+    /// the model name.
+    #[must_use]
+    pub fn with_profile(self, profile: ModelProfile) -> Self {
+        Self(self.0.with_profile(profile))
     }
 
     /// Attributes requests to your app on openrouter.ai: `site_url` goes in
@@ -124,8 +134,19 @@ impl ChatModel for ChatOpenRouter {
         self.0.model_name()
     }
 
+    fn profile(&self) -> Option<ModelProfile> {
+        self.0.profile()
+    }
+
     fn supports_native_structured_output(&self) -> bool {
         self.0.supports_native_structured_output()
+    }
+
+    fn structured_output_style(
+        &self,
+        request: &ChatRequest,
+    ) -> langchain_core::language_models::StructuredOutputStyle {
+        self.0.structured_output_style(request)
     }
 
     fn supports_media(&self, media_type: &str) -> bool {

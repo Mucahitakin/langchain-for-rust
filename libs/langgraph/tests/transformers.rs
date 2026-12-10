@@ -227,10 +227,12 @@ async fn every_event_comes_before_the_end_of_a_busy_run() {
 
 #[test]
 fn a_set_step_limit_wins_over_a_default() {
-    assert_eq!(RunConfig::default().step_limit(), RunConfig::DEFAULT_STEP_LIMIT);
-    assert_eq!(RunConfig::default().with_default_step_limit(9_999).step_limit(), 9_999);
+    if std::env::var_os("LANGGRAPH_DEFAULT_RECURSION_LIMIT").is_none() {
+        assert_eq!(RunConfig::default().step_limit().unwrap(), RunConfig::DEFAULT_STEP_LIMIT);
+    }
+    assert_eq!(RunConfig::default().with_default_step_limit(9_999).step_limit().unwrap(), 9_999);
     let set = RunConfig::default().with_step_limit(5).with_default_step_limit(9_999);
-    assert_eq!(set.step_limit(), 5);
+    assert_eq!(set.step_limit().unwrap(), 5);
 }
 
 /// A node that loops `times` times, then ends.

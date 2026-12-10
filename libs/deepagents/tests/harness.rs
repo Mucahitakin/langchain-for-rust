@@ -36,7 +36,7 @@ impl Middleware for Note {
         mut request: ModelRequest,
         next: NextModel<'_>,
     ) -> langchain::Result<AiMessage> {
-        request.system.push(self.0.into());
+        request.append_system_prompt(self.0);
         next.run(request).await
     }
 }
@@ -66,10 +66,9 @@ async fn profiles_apply_by_provider_and_model() {
     let _ = agent.run("go").await.unwrap();
     let request = &model.requests()[0];
     let prompt = system(request);
-    assert!(prompt.starts_with("USER\n\nBASE-M1"), "{prompt}");
-    assert!(!prompt.contains("You are an agent that completes tasks"));
-    assert!(prompt.contains("EXTRA-A"));
-    assert!(prompt.trim_end().ends_with("SUFFIX-A"), "{prompt}");
+    // USER, BASE, SUFFIX as Python assembles them; middleware adds after that.
+    assert!(prompt.starts_with("USER\n\nBASE-M1\n\nSUFFIX-A\n\n"), "{prompt}");
+    assert!(prompt.trim_end().ends_with("EXTRA-A"), "{prompt}");
     let names = tools(request);
     assert!(names.contains(&"ls".to_owned()) && !names.contains(&"grep".to_owned()));
     let task = request.tools.iter().find(|tool| tool.name == "task").unwrap();
@@ -80,9 +79,54 @@ async fn profiles_apply_by_provider_and_model() {
     let wrapped = Arc::new(Wrapped::new(model.clone()).named("prof-a", "m2"));
     let _ = create_deep_agent(wrapped).build().unwrap().run("go").await.unwrap();
     let prompt = system(&model.requests()[0]);
+    assert!(prompt.starts_with("SUFFIX-A\n\n") && !prompt.contains("BASE-M1"), "{prompt}");
+}
+
+#[tokio::test]
+async fn without_instructions_the_prompt_is_empty_as_in_python() {
+    let model = fake(vec![says("ok")]);
+    let _ = create_deep_agent(model.clone()).build().unwrap().run("go").await.unwrap();
+    let request = &model.requests()[0];
+    // Python's `create_agent(system_prompt="")` sends `SystemMessage(content="")`.
     assert!(
-        prompt.contains("You are an agent that completes tasks") && prompt.contains("SUFFIX-A")
+        matches!(&request.messages[0], Message::System { content, .. } if content.is_empty()),
+        "{:?}",
+        request.messages[0]
     );
+
+    let model = fake(vec![says("ok")]);
+    let agent = create_deep_agent(model.clone()).system("Be brief.").build().unwrap();
+    let _ = agent.run("go").await.unwrap();
+    assert_eq!(system(&model.requests()[0]), "Be brief.");
+}
+
+#[tokio::test]
+async fn subagents_get_the_profile_prompts_over_their_own() {
+    register_harness_profile(
+        "prof-sub",
+        HarnessProfile {
+            base_system_prompt: Some("BASE-S".into()),
+            system_prompt_suffix: Some("SUFFIX-S".into()),
+            ..Default::default()
+        },
+    );
+    let task = |to: &str| calls(&[("task", json!({"subagent_type": to, "description": "x"}))]);
+    let model =
+        fake(vec![task("general-purpose"), says("gp"), task("helper"), says("h"), says("ok")]);
+    let wrapped = Arc::new(Wrapped::new(model.clone()).named("prof-sub", "m"));
+    let helper = SubAgent::new("helper", "Helps.", "OWN");
+    let agent = create_deep_agent(wrapped).subagent(helper).build().unwrap();
+    let _ = agent.run("go").await.unwrap();
+    let requests = model.requests();
+    // `base_system_prompt` replaces the prompt of every subagent.
+    assert!(system(&requests[1]).starts_with("BASE-S\n\nSUFFIX-S"), "{}", system(&requests[1]));
+    assert!(system(&requests[3]).starts_with("BASE-S\n\nSUFFIX-S"), "{}", system(&requests[3]));
+
+    // Without a profile: the general-purpose subagent has Python's prompt.
+    let model = fake(vec![task("general-purpose"), says("gp"), says("ok")]);
+    let _ = create_deep_agent(model.clone()).build().unwrap().run("go").await.unwrap();
+    let gp = system(&model.requests()[1]);
+    assert!(gp.starts_with("In order to complete the objective that the user asks of you, you have access to a number of standard tools.\n\nThe calling agent only sees your final assistant message"), "{gp}");
 }
 
 #[tokio::test]
@@ -140,6 +184,7 @@ fn open_tool_calls_get_results() {
         content_blocks: Vec::new(),
         is_error: false,
         artifact: None,
+        ..ToolMessage::default()
     });
     let messages = vec![Message::human("hi"), reply, result, Message::human("later")];
     let patched = patch_tool_calls(&messages).unwrap();

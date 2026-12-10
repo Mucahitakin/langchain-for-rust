@@ -14,13 +14,14 @@
 //! build a new model when the token expires.
 
 use async_trait::async_trait;
+use langchain_core::language_models::ModelProfile;
 use langchain_core::{
     AiMessage, ChatModel, ChatRequest, ChunkStream, Embeddings, Error, Result, SecretString,
 };
 use langchain_http::{HttpClient, HttpConfig};
 use serde_json::Value;
 
-use crate::{ChatOpenAi, Compatibility, OpenAiEmbeddings, chat_models, embeddings};
+use crate::{ChatOpenAi, Compatibility, OpenAiEmbeddings, chat_models, embeddings, profiles};
 
 /// Provider name of the Azure models.
 pub const AZURE_PROVIDER: &str = "azure_openai";
@@ -63,6 +64,13 @@ impl AzureApi {
 
 /// Reads the endpoint from `AZURE_OPENAI_ENDPOINT`, or builds it from
 /// `AZURE_OPENAI_API_INSTANCE_NAME`.
+/// The endpoint from `AZURE_OPENAI_ENDPOINT`, or else
+/// `https://{AZURE_OPENAI_API_INSTANCE_NAME}.openai.azure.com`, LangChain's
+/// default `azure_endpoint`.
+pub fn azure_endpoint_from_env() -> Result<String> {
+    endpoint_from_env()
+}
+
 fn endpoint_from_env() -> Result<String> {
     if let Ok(endpoint) = std::env::var(ENDPOINT_VARIABLE)
         && !endpoint.trim().is_empty()
@@ -168,7 +176,17 @@ impl AzureChatOpenAi {
     ) -> Result<Self> {
         let deployment = deployment.into();
         let (http, path) = azure_client(&deployment, &api, credential, config, chat_models::PATH)?;
-        Ok(Self(ChatOpenAi::from_parts(http, deployment, COMPAT, path)))
+        let model = ChatOpenAi::from_parts(http, deployment, COMPAT, path)
+            .with_profile_lookup(profiles::azure_profile);
+        Ok(Self(model))
+    }
+
+    /// Replaces the model's [profile](ChatModel::profile), LangChain's
+    /// `profile=` argument. Without it, the profile is OpenAI's data for the
+    /// deployment name, without `mid_conversation_tools`.
+    #[must_use]
+    pub fn with_profile(self, profile: ModelProfile) -> Self {
+        Self(self.0.with_profile(profile))
     }
 
     /// See [`ChatOpenAi::with_header`].
@@ -192,8 +210,19 @@ impl ChatModel for AzureChatOpenAi {
         self.0.model_name()
     }
 
+    fn profile(&self) -> Option<ModelProfile> {
+        self.0.profile()
+    }
+
     fn supports_native_structured_output(&self) -> bool {
         self.0.supports_native_structured_output()
+    }
+
+    fn structured_output_style(
+        &self,
+        request: &ChatRequest,
+    ) -> langchain_core::language_models::StructuredOutputStyle {
+        self.0.structured_output_style(request)
     }
 
     fn supports_media(&self, media_type: &str) -> bool {
@@ -249,6 +278,12 @@ impl AzureOpenAiEmbeddings {
     #[must_use]
     pub fn with_dimensions(self, dimensions: u32) -> Self {
         Self(self.0.with_dimensions(dimensions))
+    }
+
+    /// Adds a field to every request body, as
+    /// [`OpenAiEmbeddings::with_body_field`].
+    pub fn with_body_field(self, name: impl Into<String>, value: Value) -> Result<Self> {
+        Ok(Self(self.0.with_body_field(name, value)?))
     }
 }
 

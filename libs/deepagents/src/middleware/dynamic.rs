@@ -118,7 +118,7 @@ impl Middleware for DynamicSubAgents {
         mut request: ModelRequest,
         next: NextModel<'_>,
     ) -> Result<AiMessage> {
-        request.system.push(PROMPT.into());
+        request.append_system_prompt(PROMPT);
         next.run(request).await
     }
 }
@@ -216,7 +216,7 @@ impl EvalTool {
                 Ok((state, answer)) => {
                     // In call order, so a later subagent wins when two change one file.
                     work.files.extend(file_changes(&runtime.state, &state));
-                    work.usage.accumulate(state.run.usage);
+                    work.usage.accumulate(&state.run.usage);
                     answers.push((index, answer));
                 }
                 // Finished subagents are saved; the script runs again after the answer.

@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use langchain::agents::middleware::{Hook, Jump, Middleware};
+use langchain::agents::middleware::{Hook, HookKind, Jump, Middleware};
 use langchain::agents::{
     Agent, AgentBuilder, AgentState, AgentTool, AgentUpdate, Finish, PlainTool, StateSchema,
 };
@@ -123,8 +123,10 @@ pub struct RubricEvaluation {
 }
 
 /// What [`RubricMiddleware`] keeps in the state. Its fields are top-level
-/// entries of [`AgentState::data`]; read them with
-/// [`AgentOutcome::extra`](langchain::agents::AgentOutcome::extra).
+/// entries of [`AgentState::data`]. As in Python, all but `rubric` are private:
+/// a run's output does not show them, so read them from the saved state of a
+/// thread (see `CompiledGraph::get_state`) or follow the passes with
+/// [`RubricMiddleware::on_evaluation`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RubricState {
     /// The criteria, one per line; set it with [`RubricInput`]. Without it
@@ -151,6 +153,16 @@ pub struct RubricState {
     #[serde(default, rename = "_rubric_criteria")]
     pub criteria: Option<Vec<String>>,
 }
+
+/// Fields of [`RubricState`] that are `PrivateStateAttr` in Python.
+const PRIVATE_FIELDS: [&str; 6] = [
+    "_rubric_status",
+    "_rubric_iterations",
+    "_rubric_evaluations",
+    "_current_grading_run_id",
+    "_active_rubric",
+    "_rubric_criteria",
+];
 
 /// Input that sets the rubric of a run, for
 /// [`Agent::invoke_with_state`].
@@ -360,7 +372,7 @@ impl RubricMiddleware {
         match message {
             Message::Human { content, .. } => matches!(
                 content.first(),
-                Some(ContentBlock::Text { text }) if text.starts_with(RUBRIC_FEEDBACK_MARKER)
+                Some(ContentBlock::Text { text, .. }) if text.starts_with(RUBRIC_FEEDBACK_MARKER)
             ),
             _ => false,
         }
@@ -473,13 +485,22 @@ impl Middleware for RubricMiddleware {
         langchain::agents::middleware::Hooks::NONE.with_before_agent().with_after_agent()
     }
 
+    /// Python's `@hook_config(can_jump_to=["model"])` on `after_agent`.
+    fn can_jump_to(&self, hook: HookKind) -> Vec<Jump> {
+        if hook == HookKind::AfterAgent { vec![Jump::Model] } else { Vec::new() }
+    }
+
     fn state_schema(&self) -> Result<Option<StateSchema>> {
         if self.max_iterations == 0 {
             return Err(Error::Config(
                 "RubricMiddleware: `max_iterations` must be positive, got 0.".into(),
             ));
         }
-        StateSchema::of::<RubricState>().map(Some)
+        // As in Python, everything but the rubric itself is private.
+        let schema = PRIVATE_FIELDS
+            .iter()
+            .fold(StateSchema::of::<RubricState>()?, |schema, field| schema.private(field));
+        Ok(Some(schema))
     }
 
     async fn before_agent(&self, state: &AgentState, _context: &Context) -> Result<Hook> {
@@ -762,6 +783,7 @@ fn render(message: &Message) -> String {
             };
             (label, None, result.content.clone())
         }
+        Message::Remove(remove) => ("remove".to_owned(), None, remove.id.clone()),
     };
     let text = match blocks {
         Some(blocks) => blocks.iter().map(render_block).collect::<Vec<_>>().join("\n"),
@@ -772,7 +794,7 @@ fn render(message: &Message) -> String {
 
 fn render_block(block: &ContentBlock) -> String {
     match block {
-        ContentBlock::Text { text } => text.clone(),
+        ContentBlock::Text { text, .. } => text.clone(),
         ContentBlock::Image { .. } => "[image]".into(),
         other if other.data().is_some() => {
             let media_type = other.data().and_then(|d| d.mime_type.as_deref());

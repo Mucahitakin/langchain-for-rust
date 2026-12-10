@@ -94,12 +94,7 @@ impl Neo4jChatMessageHistory {
 }
 
 fn role(message: &Message) -> &'static str {
-    match message {
-        Message::System { .. } => "system",
-        Message::Human { .. } => "human",
-        Message::Ai(_) => "ai",
-        Message::Tool(_) => "tool",
-    }
+    message.type_name()
 }
 
 fn from_stored(role: &str, content: String) -> Result<Message> {

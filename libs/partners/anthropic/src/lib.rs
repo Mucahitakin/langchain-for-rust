@@ -53,8 +53,9 @@
 //! [`ChatAnthropic::with_beta`].
 
 mod chat_models;
+mod profiles;
 
-pub use chat_models::{ChatAnthropic, Effort};
+pub use chat_models::{ChatAnthropic, Effort, Thinking, ThinkingDisplay};
 pub use langchain_http::HttpConfig;
 
 /// Provider name, also the key of this crate's entry in the provider options.

@@ -619,7 +619,9 @@ impl ChatCloudflareWorkersAI {
                         .content
                         .iter()
                         .filter_map(|b| match b {
-                            ContentBlock::Text { text } => Some(text.as_str()),
+                            ContentBlock::Text { text, .. } => Some(text.as_str()),
+                            // A refusal is model output with no input form here.
+                            ContentBlock::Refusal(_) => None,
                             _ => None,
                         })
                         .collect();
@@ -657,6 +659,11 @@ impl ChatCloudflareWorkersAI {
                     object.insert("tool_call_id".into(), json!(tool.tool_call_id));
                 }
                 message
+            }
+            Message::Remove(_) => {
+                return Err(Error::InvalidInput(
+                    "a RemoveMessage cannot be sent to a chat model".into(),
+                ));
             }
         })
     }
@@ -703,6 +710,8 @@ fn tool_choice(choice: &ToolChoice) -> Value {
     match choice {
         ToolChoice::None => json!("none"),
         ToolChoice::Required => json!("required"),
+        // `ChatCloudflareWorkersAI.bind_tools` maps `"any"` to `"required"`.
+        ToolChoice::Any => json!("required"),
         ToolChoice::Tool(name) => json!({"type": "function", "function": {"name": name}}),
         _ => json!("auto"),
     }
@@ -714,7 +723,7 @@ fn human_content(blocks: &[ContentBlock]) -> Result<Value> {
         let text: String = blocks
             .iter()
             .filter_map(|b| match b {
-                ContentBlock::Text { text } => Some(text.as_str()),
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -723,7 +732,7 @@ fn human_content(blocks: &[ContentBlock]) -> Result<Value> {
     let mut parts = Vec::new();
     for block in blocks {
         match block {
-            ContentBlock::Text { text } => parts.push(json!({"type": "text", "text": text})),
+            ContentBlock::Text { text, .. } => parts.push(json!({"type": "text", "text": text})),
             ContentBlock::Image(image) if image.url.is_some() || image.data_url().is_some() => {
                 let url = image.url.clone().or_else(|| image.data_url());
                 parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
@@ -772,6 +781,7 @@ fn call_block(id: String, name: String, args: Value) -> ContentBlock {
             name,
             args: other.to_string(),
             error: "arguments are not a JSON object".into(),
+            index: None,
         },
     }
 }
@@ -860,11 +870,7 @@ fn calls_in_text(content: &str) -> Vec<ContentBlock> {
 fn usage_of(usage: Option<&Value>) -> Option<Usage> {
     let usage = usage?.as_object().filter(|u| !u.is_empty())?;
     let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
-    Some(Usage {
-        input_tokens: count("prompt_tokens"),
-        output_tokens: count("completion_tokens"),
-        cached_input_tokens: 0,
-    })
+    Some(Usage::new(count("prompt_tokens"), count("completion_tokens")))
 }
 
 fn thinking_block(reasoning: &str) -> ContentBlock {
@@ -975,6 +981,7 @@ impl ChatCloudflareWorkersAI {
             stop_reason: Some(stop_reason),
             usage,
             name: None,
+            ..AiMessage::default()
         })
     }
 }
@@ -1058,6 +1065,7 @@ impl ChatModel for ChatCloudflareWorkersAI {
             calls_detected: false,
             next_index: 1,
             done: false,
+            sent_usage: Usage::default(),
         };
         Ok(chunk_stream(events, decoder))
     }
@@ -1072,9 +1080,28 @@ struct StreamDecoder {
     calls_detected: bool,
     next_index: u32,
     done: bool,
+    /// The sum of the usage sent so far: chunk usage is summed, so a count
+    /// the server repeats is sent once.
+    sent_usage: Usage,
 }
 
 impl StreamDecoder {
+    /// The part of a reported (cumulative) usage not sent yet, `None` when
+    /// nothing is new.
+    fn usage_increment(&mut self, reported: Option<Usage>) -> Option<Usage> {
+        let reported = reported?;
+        let sent = &self.sent_usage;
+        let increment = Usage::new(
+            reported.input_tokens.saturating_sub(sent.input_tokens),
+            reported.output_tokens.saturating_sub(sent.output_tokens),
+        );
+        if increment.input_tokens == 0 && increment.output_tokens == 0 && sent.total_tokens > 0 {
+            return None;
+        }
+        self.sent_usage.accumulate(&increment);
+        Some(increment)
+    }
+
     fn calls(&mut self, chunk: &mut AiMessageChunk, calls: Vec<ContentBlock>) {
         for block in calls {
             chunk.deltas.push(ContentDelta::Block { index: self.next_index, block });
@@ -1103,7 +1130,7 @@ impl StreamDecoder {
         } else {
             self.calls(chunk, calls);
         }
-        if let Some(usage) = usage_of(item.get("usage")) {
+        if let Some(usage) = self.usage_increment(usage_of(item.get("usage"))) {
             chunk.usage = Some(usage);
         }
     }
@@ -1138,7 +1165,7 @@ impl ChunkDecoder for StreamDecoder {
                     chunk.deltas.push(ContentDelta::Text { index: 0, text });
                 }
             }
-            chunk.usage = usage_of(value.get("usage"));
+            chunk.usage = self.usage_increment(usage_of(value.get("usage")));
         } else if let Some(items) = value.get("streamed_data").and_then(Value::as_array) {
             for item in items {
                 self.response_item(&mut chunk, item, false);

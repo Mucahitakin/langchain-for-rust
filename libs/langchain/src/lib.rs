@@ -26,6 +26,7 @@
 
 pub mod agents;
 pub mod chat_models;
+pub mod embeddings;
 pub mod output_parsers;
 pub mod query_constructor;
 pub mod retrievers;
@@ -34,6 +35,7 @@ pub mod trim;
 
 pub use agents::{create_agent, create_agent_from};
 pub use chat_models::init_chat_model;
+pub use embeddings::init_embeddings;
 pub use retrievers::MultiQueryRetriever;
 #[cfg(feature = "text-splitters")]
 pub use retrievers::ParentDocumentRetriever;

@@ -244,6 +244,7 @@ fn tools_graph(node: ToolNode) -> Graph<MessagesState> {
 async fn the_tool_node_answers_in_order_and_reports_tools() {
     let node = ToolNode::new([tool("good", false), tool("bad", false), tool("broken", true)])
         .unwrap()
+        .with_tool_errors(ToolErrors::Message)
         .with_max_concurrency(2);
     let graph = tools_graph(node);
     let input = vec![reply_with(vec![call("1", "good"), call("2", "broken"), call("3", "nope")])];
@@ -261,7 +262,7 @@ async fn the_tool_node_answers_in_order_and_reports_tools() {
     assert_eq!(ids, ["1", "2", "3"]);
     assert_eq!(answers[0].content, r#"got {"x":"1"}"#);
     assert!(!answers[0].is_error);
-    assert_eq!(answers[1].content, "Error: broken\n Please fix your mistakes.");
+    assert_eq!(answers[1].content, "Error: ToolException('broken')\n Please fix your mistakes.");
     assert!(answers[1].is_error);
     assert!(answers[2].is_error);
     assert!(answers[2].content.contains("nope is not a valid tool"), "{}", answers[2].content);
@@ -293,8 +294,37 @@ async fn tool_errors_can_be_custom_or_raised() {
     assert_eq!(output.state.messages[1].text(), "sorry 1");
 
     let raised = ToolNode::new([tool("broken", true)]).unwrap().with_tool_errors(ToolErrors::Raise);
-    let error = tools_graph(raised).invoke(input, &RunConfig::default()).await.unwrap_err();
+    let error = tools_graph(raised).invoke(input.clone(), &RunConfig::default()).await.unwrap_err();
     assert!(matches!(error, Error::Tool(_)), "{error}");
+
+    // LangGraph's default raises every error but arguments that do not fit.
+    let default = ToolNode::new([tool("broken", true)]).unwrap();
+    let error = tools_graph(default).invoke(input, &RunConfig::default()).await.unwrap_err();
+    assert!(matches!(error, Error::Tool(_)), "{error}");
+    let typed: Arc<dyn Tool> = Arc::new(
+        FnTool::new("typed", "", |_: Map<String, Value>| async move {
+            Err::<String, _>(Error::InvalidInput(
+                "arguments do not match the schema: invalid type: string \"x\", expected i64"
+                    .into(),
+            ))
+        })
+        .unwrap(),
+    );
+    let wrong = vec![reply_with(vec![ToolCall {
+        id: "1".into(),
+        name: "typed".into(),
+        args: json!({"n": "x"}),
+    }])];
+    let output = tools_graph(ToolNode::new([typed]).unwrap())
+        .invoke(wrong, &RunConfig::default())
+        .await
+        .unwrap();
+    let text = output.state.messages[1].text();
+    assert!(
+        text.starts_with("Error invoking tool 'typed' with kwargs {'n': 'x'} with error:\n "),
+        "{text}"
+    );
+    assert!(text.ends_with("\n Please fix the error and try again."), "{text}");
 
     let not_a_reply = vec![Message::human("hi")];
     let plain = ToolNode::new([tool("broken", true)]).unwrap();
@@ -313,13 +343,16 @@ async fn the_tool_node_respects_tool_limits() {
     let long: Arc<dyn Tool> = Arc::new(
         FnTool::new("long", "", |_: Map<String, Value>| async { Ok("x".repeat(100)) }).unwrap(),
     );
-    let limits = ToolLimits { timeout: std::time::Duration::from_millis(10), max_output_bytes: 60 };
-    let node = ToolNode::new([slow, long]).unwrap().with_limits(limits);
+    let limits = ToolLimits { timeout: std::time::Duration::from_millis(10), max_output_bytes: 80 };
+    let node = ToolNode::new([slow, long])
+        .unwrap()
+        .with_limits(limits)
+        .with_tool_errors(ToolErrors::Message);
     let input = vec![reply_with(vec![call("1", "slow"), call("2", "long")])];
     let output = tools_graph(node).invoke(input, &RunConfig::default()).await.unwrap();
     let texts: Vec<String> = output.state.messages[1..].iter().map(Message::text).collect();
-    assert_eq!(texts[0], "Error: the tool timed out\n Please fix your mistakes.");
-    assert_eq!(texts[1], format!("{}\n[output truncated]", "x".repeat(60)));
+    assert_eq!(texts[0], "Error: ToolException('the tool timed out')\n Please fix your mistakes.");
+    assert_eq!(texts[1], format!("{}\n[output truncated]", "x".repeat(80)));
 }
 
 #[tokio::test]
@@ -646,4 +679,28 @@ async fn entrypoints_report_their_values_and_tasks() {
     let config = RunConfig::default().with_callback(recorder.clone());
     assert_eq!(workflow.invoke(4, &config).await.unwrap().state, Some(8));
     assert_eq!(recorder.events().last().unwrap().data.output, Some(json!(8)));
+}
+
+#[tokio::test]
+async fn model_replies_are_named_after_their_run_like_python() {
+    // Python gives a reply without a provider id `lc_run--<run id>`, the id of
+    // the chat model run its callbacks report.
+    let model = FakeChatModel::new([Ok(AiMessage::new("hello"))]).with_chunk_chars(2);
+    let graph = model_graph(Arc::new(model));
+    let events = collect(&graph, vec![Message::human("hi")], RunConfig::default()).await;
+    let models: Vec<&StreamEvent> =
+        events.iter().filter(|event| event.event.run_type() == "chat_model").collect();
+    let expected = format!("lc_run--{}", models[0].run_id);
+    for chunk in models.iter().filter_map(|event| event.data.chunk.as_ref()) {
+        assert_eq!(chunk["id"], expected.as_str());
+    }
+    let end = models.last().unwrap().data.output.as_ref().unwrap();
+    assert_eq!(end["id"], expected.as_str());
+
+    // Without listeners, a run of its own: `lc_run--<run id>-0`.
+    let model = FakeChatModel::new([Ok(AiMessage::new("hello"))]);
+    let graph = model_graph(Arc::new(model));
+    let output = graph.invoke(vec![Message::human("hi")], &RunConfig::default()).await.unwrap();
+    let id = output.state.messages[1].id().unwrap().to_owned();
+    assert!(id.starts_with("lc_run--") && id.ends_with("-0") && id.len() > 12, "{id}");
 }

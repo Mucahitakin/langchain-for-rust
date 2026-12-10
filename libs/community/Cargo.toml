@@ -381,6 +381,8 @@ fastrand.workspace = true
 futures.workspace = true
 langchain-core.workspace = true
 langchain-http = { workspace = true, features = ["aws-sigv4"] }
+schemars.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 wiremock.workspace = true

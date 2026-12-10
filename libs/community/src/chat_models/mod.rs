@@ -35,7 +35,7 @@ pub use fireworks::ChatFireworks;
 #[cfg(feature = "huggingface")]
 pub use huggingface::ChatHuggingFace;
 #[cfg(feature = "ibm")]
-pub use ibm::{ChatWatsonx, WatsonxAuth, WatsonxScope};
+pub use ibm::{ChatWatsonx, WatsonxAuth, WatsonxScope, service_url_from_env};
 #[cfg(feature = "llamacpp")]
 pub use llamacpp::ChatLlamaCpp;
 #[cfg(feature = "moonshot")]

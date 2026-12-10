@@ -39,3 +39,4 @@ mod task;
 
 pub use entrypoint::{EntryContext, Entrypoint, EntrypointBuilder, Final};
 pub use task::Task;
+pub(crate) use task::is_task_call;

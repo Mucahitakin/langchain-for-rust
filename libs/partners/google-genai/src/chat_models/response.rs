@@ -2,7 +2,7 @@
 
 use langchain_core::{AiMessage, ContentBlock, Error, Result, StopReason, ToolCall, Usage};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::GENERATED_ID_PREFIX;
 
@@ -27,6 +27,7 @@ pub struct WireResponse {
 pub(super) struct Candidate {
     pub content: Option<WireContent>,
     pub finish_reason: Option<String>,
+    pub safety_ratings: Option<Vec<Value>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -39,6 +40,8 @@ pub(super) struct WireContent {
 #[serde(rename_all = "camelCase")]
 pub(super) struct PromptFeedback {
     pub block_reason: Option<String>,
+    #[serde(default)]
+    pub safety_ratings: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -48,24 +51,105 @@ pub(super) struct WireUsage {
     candidates_token_count: Option<u64>,
     thoughts_token_count: Option<u64>,
     cached_content_token_count: Option<u64>,
+    total_token_count: Option<u64>,
+    /// Prompt tokens of server-side tool use, such as agentic video
+    /// processing; counted in `total_token_count`.
+    tool_use_prompt_token_count: Option<u64>,
 }
 
 impl From<WireUsage> for Usage {
+    /// LangChain's `_response_to_result` usage of `ChatGoogleGenerativeAI`:
+    /// the prompt tokens of server-side tool use count as input, thoughts
+    /// count as output and as reasoning, cached content as cache reads (the
+    /// prompt count already includes it); a cached count above the prompt
+    /// count cannot be trusted and becomes 0.
     fn from(usage: WireUsage) -> Self {
-        Self {
-            // The prompt count already includes cached tokens.
-            input_tokens: usage.prompt_token_count.unwrap_or(0),
-            output_tokens: usage
-                .candidates_token_count
-                .unwrap_or(0)
-                .saturating_add(usage.thoughts_token_count.unwrap_or(0)),
-            cached_input_tokens: usage.cached_content_token_count.unwrap_or(0),
+        let thoughts = usage.thoughts_token_count.unwrap_or(0);
+        let prompt = usage.prompt_token_count.unwrap_or(0);
+        let cached = usage.cached_content_token_count.unwrap_or(0);
+        let mut out = Self {
+            input_tokens: prompt.saturating_add(usage.tool_use_prompt_token_count.unwrap_or(0)),
+            output_tokens: usage.candidates_token_count.unwrap_or(0).saturating_add(thoughts),
+            total_tokens: usage.total_token_count.unwrap_or(0),
+            ..Self::default()
+        };
+        out.input_token_details.cache_read = Some(if cached > prompt { 0 } else { cached });
+        if thoughts > 0 {
+            out.output_token_details.reasoning = Some(thoughts);
         }
+        out
     }
 }
 
+/// The usage of a response, `None` when every count is zero, as LangChain
+/// reports none then.
+pub(super) fn usage_of(usage: Option<WireUsage>) -> Option<Usage> {
+    usage.map(Usage::from).filter(|u| {
+        u.input_tokens > 0
+            || u.output_tokens > 0
+            || u.total_tokens > 0
+            || u.input_token_details.cache_read.is_some_and(|c| c > 0)
+    })
+}
+
+/// Gemini's camelCase keys in snake case, as LangChain's `proto.Message.to_dict`
+/// writes them.
+fn snake_keys(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| {
+                    let mut snake = String::with_capacity(key.len() + 4);
+                    for c in key.chars() {
+                        if c.is_ascii_uppercase() {
+                            snake.push('_');
+                            snake.push(c.to_ascii_lowercase());
+                        } else {
+                            snake.push(c);
+                        }
+                    }
+                    (snake, snake_keys(value))
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(snake_keys).collect()),
+        other => other,
+    }
+}
+
+/// LangChain's `generation_info` of a candidate: `finish_reason`,
+/// `model_name`, `safety_ratings`, with `model_provider`.
+pub(super) fn candidate_metadata(
+    provider: &str,
+    model: Option<&str>,
+    finish_reason: Option<&str>,
+    safety_ratings: Option<Vec<Value>>,
+) -> Map<String, Value> {
+    let mut metadata = Map::new();
+    metadata.insert("model_provider".into(), provider.into());
+    if let Some(model) = model {
+        metadata.insert("model_name".into(), model.into());
+    }
+    if let Some(reason) = finish_reason {
+        metadata.insert("finish_reason".into(), reason.into());
+    }
+    if let Some(ratings) = safety_ratings {
+        metadata.insert("safety_ratings".into(), snake_keys(Value::Array(ratings)));
+    }
+    metadata
+}
+
+/// LangChain's `prompt_feedback` metadata.
+pub(super) fn prompt_feedback_metadata(feedback: &PromptFeedback) -> Value {
+    json!({
+        "block_reason": feedback.block_reason,
+        "safety_ratings": snake_keys(Value::Array(feedback.safety_ratings.clone())),
+    })
+}
+
 impl PromptFeedback {
-    pub fn blocked(feedback: Option<Self>) -> bool {
+    pub fn blocked(feedback: Option<&Self>) -> bool {
         feedback.is_some_and(|f| f.block_reason.is_some())
     }
 }
@@ -85,8 +169,8 @@ pub(super) fn stop_reason(reason: String, called_tools: bool) -> StopReason {
 
 /// What one reply part means for the provider-neutral blocks.
 pub(super) enum Meaning {
-    /// A thought summary: neither text nor needed again.
-    Thought,
+    /// A thought summary: a reasoning block, not needed again.
+    Thought(String),
     Text(String),
     Call(Box<ContentBlock>),
     /// Kept only in the raw parts.
@@ -97,7 +181,8 @@ pub(super) enum Meaning {
 /// into ids the API did not provide.
 pub(super) fn read_part(part: &Value, call_number: usize) -> Meaning {
     if part.get("thought").and_then(Value::as_bool) == Some(true) {
-        return Meaning::Thought;
+        let text = part.get("text").and_then(Value::as_str).unwrap_or_default();
+        return Meaning::Thought(text.to_owned());
     }
     if let Some(text) = part.get("text").and_then(Value::as_str) {
         return Meaning::Text(text.to_owned());
@@ -118,6 +203,7 @@ pub(super) fn read_part(part: &Value, call_number: usize) -> Meaning {
             name,
             args: other.to_string(),
             error: "arguments are not a JSON object".into(),
+            index: None,
         },
     }))
 }
@@ -134,11 +220,24 @@ impl WireResponse {
         let mut message = AiMessage {
             id: self.response_id,
             model: self.model_version,
-            usage: self.usage_metadata.map(Into::into),
+            usage: usage_of(self.usage_metadata),
             ..Default::default()
         };
-        let Some(candidate) = self.candidates.into_iter().next() else {
-            if PromptFeedback::blocked(self.prompt_feedback) {
+        let mut candidates = self.candidates.into_iter();
+        let candidate = candidates.next();
+        message.response_metadata = candidate_metadata(
+            provider,
+            message.model.as_deref(),
+            candidate.as_ref().and_then(|c| c.finish_reason.as_deref()),
+            candidate.as_ref().and_then(|c| c.safety_ratings.clone()),
+        );
+        if let Some(feedback) = &self.prompt_feedback {
+            message
+                .response_metadata
+                .insert("prompt_feedback".into(), prompt_feedback_metadata(feedback));
+        }
+        let Some(candidate) = candidate else {
+            if PromptFeedback::blocked(self.prompt_feedback.as_ref()) {
                 message.stop_reason = Some(StopReason::Refusal);
                 return Ok(message);
             }
@@ -148,11 +247,19 @@ impl WireResponse {
         let mut calls = 0;
         for part in candidate.content.unwrap_or_default().parts {
             match read_part(&part, calls) {
-                Meaning::Thought => continue,
+                Meaning::Thought(text) => {
+                    if !text.is_empty() {
+                        match message.content.last_mut() {
+                            Some(ContentBlock::Reasoning(last)) => last.reasoning.push_str(&text),
+                            _ => message.content.push(ContentBlock::reasoning(text)),
+                        }
+                    }
+                    continue;
+                }
                 Meaning::Text(text) if text.is_empty() => {}
                 Meaning::Text(text) => match message.content.last_mut() {
-                    Some(ContentBlock::Text { text: last }) => last.push_str(&text),
-                    _ => message.content.push(ContentBlock::Text { text }),
+                    Some(ContentBlock::Text { text: last, .. }) => last.push_str(&text),
+                    _ => message.content.push(ContentBlock::text(text)),
                 },
                 Meaning::Call(block) => {
                     calls += 1;

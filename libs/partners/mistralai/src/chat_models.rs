@@ -1,10 +1,11 @@
 //! Chat completions.
 
 use async_trait::async_trait;
+use langchain_core::language_models::ModelProfile;
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Result, SecretString};
 use langchain_openai::{ChatOpenAi, HttpConfig};
 
-use crate::{API_KEY_VARIABLE, BASE_URL, COMPAT};
+use crate::{API_KEY_VARIABLE, BASE_URL, COMPAT, profiles};
 
 /// A Mistral AI chat model, for example `mistral-large-latest`.
 #[derive(Clone)]
@@ -27,7 +28,26 @@ impl ChatMistralAi {
         api_key: &SecretString,
         config: HttpConfig,
     ) -> Result<Self> {
-        ChatOpenAi::compatible(model, api_key, config, COMPAT).map(Self)
+        ChatOpenAi::compatible(model, api_key, config, COMPAT)
+            .map(|model| Self(model.with_profile_lookup(profiles::lookup)))
+    }
+
+    /// Sends a body field with every request, LangChain's `model_kwargs`;
+    /// see [`ChatOpenAi::with_body_field`].
+    pub fn with_body_field(
+        self,
+        name: impl Into<String>,
+        value: serde_json::Value,
+    ) -> Result<Self> {
+        self.0.with_body_field(name, value).map(Self)
+    }
+
+    /// Replaces the model's [profile](ChatModel::profile), LangChain's
+    /// `profile=` argument. Without it, the profile is LangChain's data for
+    /// the model name.
+    #[must_use]
+    pub fn with_profile(self, profile: ModelProfile) -> Self {
+        Self(self.0.with_profile(profile))
     }
 }
 
@@ -39,6 +59,17 @@ impl ChatModel for ChatMistralAi {
 
     fn model_name(&self) -> &str {
         self.0.model_name()
+    }
+
+    fn profile(&self) -> Option<ModelProfile> {
+        self.0.profile()
+    }
+
+    fn structured_output_style(
+        &self,
+        request: &ChatRequest,
+    ) -> langchain_core::language_models::StructuredOutputStyle {
+        self.0.structured_output_style(request)
     }
 
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {

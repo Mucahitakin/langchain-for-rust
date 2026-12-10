@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use langchain_core::testing::FakeChatModel;
-use langchain_core::utils::RetryPolicy;
 use langchain_core::{AiMessage, ChatRequest, Error, Result};
 use langgraph::*;
 use serde::{Deserialize, Serialize};
@@ -113,7 +112,10 @@ async fn mistakes_are_found() {
 async fn retries_timeouts_and_contains_panics() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&calls);
-    let options = NodeOptions::new().retry(RetryPolicy::default()).timeout(Duration::from_secs(1));
+    // A policy of LangChain's core converts, retrying what reports itself retryable.
+    let options = NodeOptions::new()
+        .retry(langchain_core::utils::RetryPolicy::default())
+        .timeout(Duration::from_secs(1));
     let graph = Built::new()
         .add_node_with("slow", options, move |_, _| {
             let first = counter.fetch_add(1, Ordering::SeqCst) == 0;
@@ -263,13 +265,17 @@ async fn cached_node_runs_once_per_state() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&calls);
     let policy = CachePolicy::new().with_ttl(Duration::from_secs(60));
+    // On Tokio's clock, so that paused time expires entries.
+    let start = tokio::time::Instant::now();
+    let clock = move || u64::try_from(start.elapsed().as_millis()).unwrap();
+    let cache: Arc<dyn Cache> = Arc::new(InMemoryCache::new().with_clock(clock));
     let graph = Built::new()
         .add_node_with("slow", NodeOptions::new().cache(policy), move |_, _| {
             counter.fetch_add(1, Ordering::SeqCst);
             async { Ok("computed".to_owned()) }
         })
         .add_edge(START, "slow")
-        .compile()
+        .compile_with(CompileOptions { cache: Some(cache), ..Default::default() })
         .unwrap();
     let config = RunConfig::default();
     for _ in 0..2 {

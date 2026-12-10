@@ -25,20 +25,72 @@ use crate::execute::{ExecuteResponse, UnsandboxedShell};
 /// effects cannot be undone. The file tools stay inside the directory; commands
 /// do not. Text the agent reads can steer it into running harmful commands.
 ///
-/// Every command needs approval by a person (see
-/// [`approve_by_interrupt`](crate::DeepAgentBuilder::approve_by_interrupt)),
-/// and only a few environment variables are passed on unless you ask for more.
-/// Use it only in development environments that you can afford to lose.
+/// As in Python Deep Agents, commands run without approval unless you ask for
+/// it, with [`with_command_approval`](Self::with_command_approval) or
+/// [`approve_tools`](crate::DeepAgentBuilder::approve_tools)`(["execute"])`
+/// (Python's `interrupt_on`). As with Python's default `inherit_env=False`,
+/// commands get only the variables set with [`env`](Self::env) (and, on
+/// Windows, `SystemRoot`, without which no program starts there) unless you
+/// ask for more with [`allow_env`](Self::allow_env) or
+/// [`inherit_env`](Self::inherit_env). Use it only in development
+/// environments that you can afford to lose.
+///
+/// Python's security warning applies unchanged. The agent gets **both** direct
+/// file access and unrestricted shell execution on your machine.
+///
+/// Appropriate uses:
+///
+/// - local development tools, such as coding assistants;
+/// - personal development environments where you trust the agent's code;
+/// - CI/CD pipelines with proper secret management.
+///
+/// Inappropriate uses:
+///
+/// - production environments, such as web servers, APIs, and multi-tenant
+///   systems;
+/// - processing untrusted user input or running untrusted code.
+///
+/// Use [`StateBackend`](super::StateBackend), [`StoreBackend`](super::StoreBackend),
+/// or a sandboxed [`SandboxBackend`] in production.
+///
+/// Risks:
+///
+/// - the agent can run **arbitrary shell commands** with your user's rights;
+/// - it can read **any accessible file**, including secrets such as API keys,
+///   credentials, `.env` files, and SSH keys;
+/// - together with network tools, secrets can be sent out (SSRF);
+/// - changes to files and the effects of commands are **permanent**;
+/// - it can install packages, change system files, and start processes;
+/// - there is **no process isolation** and there are **no resource limits**.
+///
+/// Recommended safeguards, since the shell can get around every file
+/// restriction:
+///
+/// 1. **Require approval** of every operation by a person, with
+///    [`with_command_approval`](Self::with_command_approval) and
+///    [`approve_tools`](crate::DeepAgentBuilder::approve_tools) (Python's
+///    human-in-the-loop middleware). This is strongly recommended as the
+///    primary safeguard.
+/// 2. Run it only in dedicated development environments, never on shared or
+///    production systems.
+/// 3. Never expose it to untrusted users or let it run untrusted code.
+/// 4. Where production needs to run code, use a backend that isolates it, such
+///    as a container or a virtual machine.
+///
+/// The directory boundary and [`Permissions`](crate::Permissions) give **no**
+/// protection once commands can run, since commands can reach any path.
 ///
 /// Commands run in the directory with `cmd.exe` on Windows and `/bin/sh`
 /// elsewhere, for 120 seconds by default, keeping 100,000 bytes of output. A
 /// command that takes too long is stopped together with the programs it
-/// started.
+/// started. Results read as those of Python's `LocalShellBackend`; see
+/// [`UnsandboxedShell::run_like_python`].
 #[derive(Clone)]
 pub struct LocalShellBackend {
     files: FilesystemBackend,
     shell: UnsandboxedShell,
     id: String,
+    approve: bool,
 }
 
 impl LocalShellBackend {
@@ -46,7 +98,16 @@ impl LocalShellBackend {
     pub fn new(root: impl AsRef<Path>) -> Result<Self> {
         let files = FilesystemBackend::new(root.as_ref())?;
         let shell = UnsandboxedShell::new(root.as_ref());
-        Ok(Self { files, shell, id: format!("local-{:016x}", fastrand::u64(..)) })
+        let id = format!("local-{:016x}", fastrand::u64(..));
+        Ok(Self { files, shell, id, approve: false })
+    }
+
+    /// Requires approval by a person for every command; see
+    /// [`approve_by_interrupt`](crate::DeepAgentBuilder::approve_by_interrupt).
+    #[must_use]
+    pub fn with_command_approval(mut self) -> Self {
+        self.approve = true;
+        self
     }
 
     /// Sets the default time limit of a command.
@@ -156,7 +217,7 @@ impl SandboxBackend for LocalShellBackend {
     }
 
     async fn execute(&self, command: &str, timeout: Option<Duration>) -> Result<ExecuteResponse> {
-        self.shell.run(command, timeout).await
+        self.shell.run_like_python(command, timeout).await
     }
 
     async fn upload_files(
@@ -183,5 +244,9 @@ impl SandboxBackend for LocalShellBackend {
             responses.push(FileDownloadResponse { path: path.clone(), content, error });
         }
         Ok(responses)
+    }
+
+    fn commands_need_approval(&self) -> bool {
+        self.approve
     }
 }

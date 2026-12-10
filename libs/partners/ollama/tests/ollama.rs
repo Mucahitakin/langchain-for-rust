@@ -46,6 +46,7 @@ async fn sends_images_tools_and_results() {
             content_blocks: Vec::new(),
             is_error: false,
             artifact: None,
+            ..ToolMessage::default()
         }),
     ])
     .with_tools(vec![ToolDefinition {
@@ -72,8 +73,21 @@ async fn sends_images_tools_and_results() {
             "stream": false
         })
     );
+    // As in `ChatOllama.bind_tools`, a forced choice is ignored.
     request.tool_choice = Some(ToolChoice::Required);
-    assert!(matches!(model(&server).generate(&request).await, Err(Error::InvalidInput(_))));
+    model(&server).generate(&request).await.unwrap();
+    let sent: Value =
+        server.received_requests().await.unwrap().last().unwrap().body_json().unwrap();
+    assert_eq!(sent["tools"][0]["function"]["name"], "t");
+    assert!(sent.get("tool_choice").is_none());
+
+    // JSON mode is `format="json"`.
+    let mut json_mode = ChatRequest::new(vec![Message::human("h")]);
+    json_mode.json_mode = true;
+    model(&server).generate(&json_mode).await.unwrap();
+    let sent: Value =
+        server.received_requests().await.unwrap().last().unwrap().body_json().unwrap();
+    assert_eq!(sent["format"], "json");
 }
 
 #[tokio::test]
@@ -171,4 +185,32 @@ async fn user_text_is_joined_by_line_breaks_and_only_base64_images_are_sent() {
         }
     }
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn thinking_and_metadata_like_python() {
+    let server = serve(
+        "/api/chat",
+        ndjson(&[
+            json!({"model": "qwen3", "message": {"content": "", "thinking": "Hm"}, "done": false}),
+            json!({"model": "qwen3", "message": {"content": "", "thinking": "m."}, "done": false}),
+            json!({"model": "qwen3", "message": {"content": "Yes"}, "done": false}),
+            json!({"model": "qwen3", "message": {"content": ""}, "done": true,
+                "done_reason": "stop", "prompt_eval_count": 3, "eval_count": 4,
+                "total_duration": 10, "created_at": "2025-01-01T00:00:00Z"}),
+        ]),
+    )
+    .await;
+    let request = ChatRequest::new(vec![Message::human("h")]);
+    let reply = collect_stream(model(&server).stream(&request).await.unwrap()).await.unwrap();
+    assert_eq!(reply.content[0], ContentBlock::reasoning("Hmm."));
+    assert_eq!(reply.text(), "Yes");
+    let usage = reply.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens, usage.total_tokens), (3, 4, 7));
+    let metadata = Value::Object(reply.response_metadata);
+    assert_eq!(metadata["model_provider"], "ollama");
+    assert_eq!(metadata["model_name"], "qwen3");
+    assert_eq!(metadata["done_reason"], "stop");
+    assert_eq!(metadata["total_duration"], 10);
+    assert_eq!(metadata["eval_count"], 4);
 }

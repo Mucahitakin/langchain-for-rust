@@ -8,6 +8,7 @@ mod sandbox;
 mod state;
 mod store;
 
+pub(crate) use base::artifacts_path;
 pub use base::{Backend, Entry, Run};
 pub use composite::CompositeBackend;
 pub use filesystem::FilesystemBackend;

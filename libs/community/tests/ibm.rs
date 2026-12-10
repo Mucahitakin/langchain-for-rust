@@ -159,3 +159,70 @@ async fn bearer_tokens_are_sent_and_hidden() {
     let empty = WatsonxScope::Project(" ".into());
     assert!(ChatWatsonx::with_config("m", empty, &auth, HttpConfig::new(server.uri())).is_err());
 }
+
+#[tokio::test]
+async fn structured_output_matches_chat_watsonx() {
+    use langchain_core::language_models::StructuredOutputMethod as M;
+    let server = MockServer::start().await;
+    let auth = iam(&server).await;
+    mount(&server, "/ml/v1/text/chat", structured_reply()).await;
+    let model: std::sync::Arc<dyn ChatModel> = std::sync::Arc::new(chat(&server, &auth));
+    // The tool is named in `tool_choice`, made strict, and sent without
+    // `parallel_tool_calls`.
+    let (parsed, body) = structured_call(model.clone(), &server, None, Some(true)).await.unwrap();
+    assert_eq!(parsed, json!({"a": 1}));
+    assert_eq!(body["tool_choice"], json!({"type": "function", "function": {"name": "A"}}));
+    assert_eq!(body["tools"][0]["function"]["strict"], true);
+    assert!(body.get("parallel_tool_calls").is_none());
+    // `_convert_to_openai_response_format(schema, strict=None)`.
+    let (_, body) =
+        structured_call(model.clone(), &server, Some(M::JsonSchema), None).await.unwrap();
+    assert_eq!(
+        body["response_format"],
+        json!({"type": "json_schema", "json_schema": {
+            "name": "A", "strict": false,
+            "schema": {"type": "object", "properties": {"a": {"type": "integer"}}}
+        }})
+    );
+    // A typed schema goes as its plain `model_json_schema()`, named after
+    // the class, with its docstring and no `strict`, whatever is asked.
+    let body = structured_call_typed(model.clone(), &server, Some(M::JsonSchema), Some(true))
+        .await
+        .unwrap();
+    let format = &body["response_format"];
+    assert_eq!(format["type"], "json_schema");
+    let json_schema = &format["json_schema"];
+    assert_eq!(
+        (&json_schema["name"], &json_schema["description"]),
+        (
+            &json!("A"),
+            &json!("The typed schema `A` of [`structured_call_typed`], Python's Pydantic class.")
+        )
+    );
+    assert!(json_schema.get("strict").is_none(), "{format}");
+    assert_eq!(json_schema["schema"]["title"], "A");
+    assert!(json_schema["schema"].get("additionalProperties").is_none(), "{format}");
+    // Without a docstring, `"description": null`.
+    #[derive(schemars::JsonSchema)]
+    #[schemars(rename = "A")]
+    #[allow(dead_code)]
+    struct Undocumented {
+        a: i64,
+    }
+    let body =
+        structured_call_type::<Undocumented>(model.clone(), &server, Some(M::JsonSchema), None)
+            .await
+            .unwrap();
+    let json_schema = &body["response_format"]["json_schema"];
+    assert_eq!(json_schema["description"], Value::Null);
+    assert!(json_schema.as_object().unwrap().contains_key("description"), "{json_schema}");
+    // A dictionary schema has no description key then.
+    let (_, body) =
+        structured_call(model.clone(), &server, Some(M::JsonSchema), None).await.unwrap();
+    assert!(body["response_format"]["json_schema"].get("description").is_none());
+    // `strict` with JSON mode is refused before sending.
+    let sent_before = server.received_requests().await.unwrap().len();
+    let error = structured_call(model, &server, Some(M::JsonMode), Some(true)).await.unwrap_err();
+    assert!(error.to_string().contains("not supported with `method`='json_mode'"), "{error}");
+    assert_eq!(server.received_requests().await.unwrap().len(), sent_before);
+}

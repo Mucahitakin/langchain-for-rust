@@ -24,6 +24,7 @@
 mod auth;
 mod chat;
 mod embeddings;
+mod profiles;
 
 pub use auth::{CLOUD_PLATFORM_SCOPE, GoogleCredentials};
 pub use chat::ChatVertexAi;
@@ -102,6 +103,24 @@ impl Target {
         let config = HttpConfig::new(endpoint(&location)?);
         Self::new(model, &project, &location, &credentials, config)
     }
+}
+
+/// The project of a model without one: `GOOGLE_CLOUD_PROJECT`, or else the
+/// one the credentials name.
+pub fn project_from_env(credentials: &GoogleCredentials) -> Result<String> {
+    env(PROJECT_VARIABLE).or_else(|| credentials.project_id().map(str::to_owned)).ok_or_else(
+        || {
+            Error::Config(format!(
+                "environment variable {PROJECT_VARIABLE} is not set, and the credentials name no project"
+            ))
+        },
+    )
+}
+
+/// The location of a model without one: `GOOGLE_CLOUD_LOCATION`, or else
+/// `us-central1`, LangChain's default.
+pub fn location_from_env() -> String {
+    env(LOCATION_VARIABLE).unwrap_or_else(|| DEFAULT_LOCATION.to_owned())
 }
 
 fn env(name: &str) -> Option<String> {

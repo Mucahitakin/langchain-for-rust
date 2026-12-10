@@ -50,6 +50,7 @@ fn tool_turn(id: &str) -> [Message; 2] {
             content_blocks: Vec::new(),
             is_error: false,
             artifact: None,
+            ..ToolMessage::default()
         }),
     ]
 }
@@ -88,7 +89,8 @@ async fn sends_mistral_fields() {
     assert_eq!(body["max_tokens"], 5);
     assert!(body.get("max_completion_tokens").is_none());
     assert!(body.get("stream").is_none() && body.get("stream_options").is_none());
-    assert_eq!(body["tool_choice"], "any");
+    // `ChatMistralAI` passes the string on: `"required"` stays.
+    assert_eq!(body["tool_choice"], "required");
     let messages = body["messages"].as_array().unwrap();
     let foreign = messages[1]["tool_calls"][0]["id"].as_str().unwrap();
     assert_eq!(foreign.len(), 9);

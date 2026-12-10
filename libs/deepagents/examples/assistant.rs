@@ -68,11 +68,12 @@ async fn main() -> Result<()> {
         let mut answers = std::collections::BTreeMap::new();
         for (id, request) in open {
             let decisions: Vec<Decision> = request
-                .approve
+                .action_requests
                 .iter()
                 .map(|call| ask(&format!("{} {}", call.name, call.args)))
                 .collect();
-            let decisions = serde_json::to_value(decisions);
+            // Python's `HITLResponse`.
+            let decisions = serde_json::to_value(langchain::agents::HitlResponse { decisions });
             answers.insert(id, decisions.map_err(|e| Error::InvalidInput(e.to_string()))?);
         }
         input = langgraph::Input::Resume(Answers::ById(answers));
@@ -88,6 +89,6 @@ fn ask(call: &str) -> Decision {
     if line.trim().eq_ignore_ascii_case("e") {
         Decision::Approve
     } else {
-        Decision::Reject { message: "the user said no".into() }
+        Decision::Reject { message: Some("the user said no".into()) }
     }
 }

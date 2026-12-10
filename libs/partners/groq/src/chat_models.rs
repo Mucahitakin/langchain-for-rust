@@ -1,11 +1,12 @@
 //! Chat completions.
 
 use async_trait::async_trait;
+use langchain_core::language_models::ModelProfile;
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Result, SecretString};
 use langchain_openai::{ChatOpenAi, HttpConfig};
 use serde_json::Value;
 
-use crate::{API_KEY_VARIABLE, BASE_URL, COMPAT};
+use crate::{API_KEY_VARIABLE, BASE_URL, COMPAT, profiles};
 
 /// How reasoning models other than GPT-OSS return their reasoning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,10 @@ impl ReasoningFormat {
         }
     }
 }
+
+/// Models whose JSON schema output takes `strict`, LangChain's
+/// `_STRICT_STRUCTURED_OUTPUT_MODELS`.
+const STRICT_STRUCTURED_OUTPUT_MODELS: [&str; 2] = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"];
 
 /// A Groq chat model, for example `llama-3.3-70b-versatile` or
 /// `openai/gpt-oss-120b`.
@@ -50,7 +55,16 @@ impl ChatGroq {
         api_key: &SecretString,
         config: HttpConfig,
     ) -> Result<Self> {
-        ChatOpenAi::compatible(model, api_key, config, COMPAT).map(Self)
+        ChatOpenAi::compatible(model, api_key, config, COMPAT)
+            .map(|model| Self(model.with_profile_lookup(profiles::lookup)))
+    }
+
+    /// Replaces the model's [profile](ChatModel::profile), LangChain's
+    /// `profile=` argument. Without it, the profile is LangChain's data for
+    /// the model name.
+    #[must_use]
+    pub fn with_profile(self, profile: ModelProfile) -> Self {
+        Self(self.0.with_profile(profile))
     }
 
     /// Sets `reasoning_format`. GPT-OSS models do not accept it.
@@ -79,8 +93,23 @@ impl ChatModel for ChatGroq {
         self.0.model_name()
     }
 
+    fn profile(&self) -> Option<ModelProfile> {
+        self.0.profile()
+    }
+
     fn supports_native_structured_output(&self) -> bool {
         self.0.supports_native_structured_output()
+    }
+
+    /// `ChatGroq`'s style; JSON schema ignores `strict=true` (an explicit
+    /// `false` is kept) outside LangChain's `_STRICT_STRUCTURED_OUTPUT_MODELS`.
+    fn structured_output_style(
+        &self,
+        request: &ChatRequest,
+    ) -> langchain_core::language_models::StructuredOutputStyle {
+        let mut style = self.0.structured_output_style(request);
+        style.strict_true_ignored = !STRICT_STRUCTURED_OUTPUT_MODELS.contains(&self.0.model_name());
+        style
     }
 
     fn supports_media(&self, media_type: &str) -> bool {

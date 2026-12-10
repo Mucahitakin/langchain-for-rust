@@ -213,7 +213,10 @@ async fn cache_keys_come_from_the_key_function() {
             async { Ok("computed".to_owned()) }
         })
         .add_edge(START, "slow")
-        .compile()
+        .compile_with(CompileOptions {
+            cache: Some(Arc::new(InMemoryCache::new())),
+            ..Default::default()
+        })
         .unwrap();
     for input in ["x", "y"] {
         let output = graph.invoke(input.into(), &RunConfig::default()).await.unwrap();

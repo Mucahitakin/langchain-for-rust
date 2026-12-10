@@ -176,7 +176,7 @@ impl Settings {
     /// Adds the system prompt and, for Anthropic, the native tool.
     async fn wrap(&self, mut request: ModelRequest, next: NextModel<'_>) -> Result<AiMessage> {
         if let Some(prompt) = &self.system_prompt {
-            request.system.push(prompt.clone());
+            request.append_system_prompt(prompt);
         }
         swap_native(&mut request, self.tool.name(), self.native());
         next.run(request).await

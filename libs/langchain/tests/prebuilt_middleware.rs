@@ -11,7 +11,7 @@ use langchain::tools::FnTool;
 use langchain::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[derive(Deserialize, JsonSchema)]
 struct Text {
@@ -65,7 +65,7 @@ fn agent_with(model: Arc<FakeChatModel>, middleware: impl Middleware + 'static) 
 
 #[tokio::test]
 async fn selector_narrows_tools_and_keeps_those_always_included() {
-    let selector_model = fake(vec![says(r#"{"tools": ["gamma", "unknown", "gamma", "beta"]}"#)]);
+    let selector_model = fake(vec![says(r#"{"tools": ["gamma", "gamma", "beta"]}"#)]);
     let main = fake(vec![says("done")]);
     let selector = LlmToolSelector::new()
         .with_model(selector_model.clone())
@@ -73,13 +73,45 @@ async fn selector_narrows_tools_and_keeps_those_always_included() {
         .with_always_include(["delta"]);
     let outcome = agent_with(main.clone(), selector).run("find gamma").await.unwrap();
     assert_eq!(outcome.text(), "done");
-    // Unknown names are ignored, the limit applies, delta is always kept.
-    assert_eq!(tool_names(&main.requests()[0]), ["delta", "gamma"]);
+    // Duplicates are dropped, the limit applies, delta is always kept, last.
+    assert_eq!(tool_names(&main.requests()[0]), ["gamma", "delta"]);
     let asked = &selector_model.requests()[0];
     let schema = &asked.output_schema.as_ref().unwrap().schema;
-    let allowed = &schema["properties"]["tools"]["items"]["enum"];
-    assert_eq!(*allowed, json!(["alpha", "beta", "gamma"]));
-    assert!(asked.messages[1].text().contains("find gamma"));
+    let allowed: Vec<&Value> = schema["properties"]["tools"]["items"]["anyOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| &item["const"])
+        .collect();
+    assert_eq!(allowed, [&json!("alpha"), &json!("beta"), &json!("gamma")]);
+    // Python sends the system prompt and the user's own message.
+    assert_eq!(asked.messages.len(), 2);
+    assert!(asked.messages[0].text().starts_with(DEFAULT_TOOL_SELECTION_PROMPT));
+    assert!(asked.messages[0].text().contains("only the first 1 will be used"));
+    assert_eq!(asked.messages[1].text(), "find gamma");
+}
+
+#[tokio::test]
+async fn selector_may_drop_a_forced_tool_as_python_does() {
+    // Python's selector does not look at `tool_choice`: a forced tool is
+    // a candidate like the others.
+    let forcing = wrap_model_call(|mut request, next| {
+        Box::pin(async move {
+            request.chat.tool_choice =
+                Some(langchain::core::language_models::ToolChoice::Tool("alpha".into()));
+            next.run(request).await
+        })
+    });
+    let selector_model = fake(vec![says(r#"{"tools": ["beta"]}"#)]);
+    let main = fake(vec![says("done")]);
+    let selector = LlmToolSelector::new().with_model(selector_model);
+    let mut builder = Agent::builder(main.clone());
+    for name in ["alpha", "beta"] {
+        builder = builder.tool(tool(name));
+    }
+    let agent = builder.middleware(forcing).middleware(selector).build().unwrap();
+    let _ = agent.run("hi").await.unwrap();
+    assert_eq!(tool_names(&main.requests()[0]), ["beta"]);
 }
 
 #[tokio::test]
@@ -92,21 +124,60 @@ async fn selector_honours_an_empty_selection() {
 }
 
 #[tokio::test]
-async fn selector_falls_back_to_all_tools_or_fails_if_asked() {
-    let all = ["alpha", "beta", "delta", "gamma"];
-    let failures = [Err(Error::Config("down".into())), says("no json"), says(r#"{"tools":["x"]}"#)];
+async fn selector_fails_like_python() {
+    // Errors of the call, unknown names and missing tools to always include.
+    let failures = [Err(Error::Config("down".into())), says(r#"{"tools":["x"]}"#)];
     for failure in failures {
         let main = fake(vec![says("done")]);
         let selector = LlmToolSelector::new().with_model(fake(vec![failure]));
+        assert!(agent_with(main.clone(), selector).run("hi").await.is_err());
+        assert!(main.requests().is_empty());
+    }
+    let main = fake(vec![says("done")]);
+    let selector = LlmToolSelector::new()
+        .with_model(fake(vec![says(r#"{"tools":[]}"#)]))
+        .with_always_include(["nope"]);
+    assert!(agent_with(main, selector).run("hi").await.is_err());
+
+    // A malformed answer is asked again once, then fails by default.
+    let selector_model = fake(vec![says("no json"), says(r#"{"tool": 1}"#)]);
+    let main = fake(vec![says("done")]);
+    let selector = LlmToolSelector::new().with_model(selector_model.clone());
+    let error = agent_with(main.clone(), selector).run("hi").await.unwrap_err();
+    assert!(error.to_string().contains("malformed response after 1 retries"), "{error}");
+    assert_eq!(selector_model.requests().len(), 2);
+    assert!(main.requests().is_empty());
+
+    // A retry may fix it.
+    let selector_model = fake(vec![says("no json"), says(r#"{"tools":["beta"]}"#)]);
+    let main = fake(vec![says("done")]);
+    let selector = LlmToolSelector::new().with_model(selector_model);
+    let _ = agent_with(main.clone(), selector).run("hi").await.unwrap();
+    assert_eq!(tool_names(&main.requests()[0]), ["beta"]);
+}
+
+#[tokio::test]
+async fn selector_falls_back_as_told() {
+    // The order the tools were given, as in Python.
+    let all = ["alpha", "beta", "gamma", "delta"];
+    let cases: [(OnParsingFailure, Vec<&str>); 4] = [
+        (OnParsingFailure::All, all.to_vec()),
+        (OnParsingFailure::None, vec![]),
+        (OnParsingFailure::Tools(vec!["gamma".into(), "alpha".into()]), vec!["alpha", "gamma"]),
+        (OnParsingFailure::Custom(Arc::new(|_| vec!["delta".into()])), vec!["delta"]),
+    ];
+    for (on_failure, expected) in cases {
+        let main = fake(vec![says("done")]);
+        let selector = LlmToolSelector::new()
+            .with_model(fake(vec![says("no json")]))
+            .with_max_retries(0)
+            .with_max_tools(1)
+            .with_on_parsing_failure(on_failure);
         let outcome = agent_with(main.clone(), selector).run("hi").await.unwrap();
         assert_eq!(outcome.text(), "done");
-        assert_eq!(tool_names(&main.requests()[0]), all);
+        // A fallback is not capped by `max_tools`.
+        assert_eq!(tool_names(&main.requests()[0]), expected);
     }
-    let strict =
-        LlmToolSelector::new().with_model(fake(vec![says("no json")])).with_fail_open(false);
-    let main = fake(vec![says("done")]);
-    assert!(agent_with(main.clone(), strict).run("hi").await.is_err());
-    assert!(main.requests().is_empty());
 }
 
 #[tokio::test]

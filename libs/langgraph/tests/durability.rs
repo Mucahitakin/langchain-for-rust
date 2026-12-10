@@ -138,6 +138,25 @@ async fn async_writes_overlap_the_next_step_and_exit_writes_once() {
     assert!(took[2] < Duration::from_millis(450), "{took:?}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_dropped_run_still_writes_what_it_queued() {
+    // Python's loop waits for its checkpointer writes on exit, also when the
+    // run is cancelled.
+    for (mode, expected) in [(Durability::Async, vec![2, 1, 0, -1]), (Durability::Exit, vec![2])] {
+        let saver = Arc::new(Slow { delay: Duration::from_millis(100), ..Slow::default() });
+        let graph = chain(saver.clone());
+        // `b` ends at 200 ms; most writes are still queued at 250 ms.
+        let config = thread(mode);
+        let run = graph.invoke("in".into(), &config);
+        assert!(tokio::time::timeout(Duration::from_millis(250), run).await.is_err());
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let history = graph.history(&thread(mode), 10).await.unwrap();
+        let steps: Vec<i64> = history.iter().map(|snapshot| snapshot.step).collect();
+        assert_eq!(steps, expected, "{mode:?}");
+        assert_eq!(history[0].state.0, ["in", "a", "b"]);
+    }
+}
+
 #[tokio::test]
 async fn interrupts_resume_in_every_mode() {
     for mode in MODES {
@@ -351,6 +370,7 @@ async fn nodes_report_tool_progress() {
                 content_blocks: Vec::new(),
                 is_error: false,
                 artifact: None,
+                ..ToolMessage::default()
             });
             assert!(ctx.tool_progress("too late").is_err());
             Ok("done".to_owned())

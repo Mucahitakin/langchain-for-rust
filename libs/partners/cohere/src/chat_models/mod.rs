@@ -5,6 +5,9 @@ mod response;
 mod stream;
 
 use async_trait::async_trait;
+use langchain_core::language_models::{
+    StructuredOutputMethod, StructuredOutputStyle, StructuredToolChoice,
+};
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Result, SecretString};
 use langchain_http::{HttpClient, HttpConfig, chunk_stream, decode_sse};
 use request::{Options, WireRequest};
@@ -98,6 +101,19 @@ impl ChatModel for ChatCohere {
 
     fn supports_native_structured_output(&self) -> bool {
         true
+    }
+
+    /// `ChatCohere.with_structured_output`: JSON schema by default, function
+    /// calling without a tool choice (a reply without the call parses to
+    /// nothing), and JSON mode as a `json_object` response format.
+    fn structured_output_style(&self, _request: &ChatRequest) -> StructuredOutputStyle {
+        StructuredOutputStyle {
+            default_method: StructuredOutputMethod::JsonSchema,
+            tool_choice: StructuredToolChoice::Auto,
+            json_mode: Some(StructuredOutputMethod::JsonMode),
+            json_schema: Some(StructuredOutputMethod::JsonSchema),
+            ..StructuredOutputStyle::LANGCHAIN_CORE
+        }
     }
 
     fn supports_media(&self, _media_type: &str) -> bool {

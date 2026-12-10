@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
-use langchain_core::utils::RetryPolicy;
 use langchain_core::{Error, Result};
 use langgraph::func::{EntryContext, Entrypoint, Final, Task};
 use langgraph::*;
@@ -176,7 +175,7 @@ async fn failures_continue_with_saved_task_results() {
 async fn retries_and_cache_of_tasks() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&attempts);
-    let retry = RetryPolicy { max_retries: 3, base_delay: Duration::ZERO, ..RetryPolicy::none() };
+    let retry = RetryPolicy::new().with_initial_interval(Duration::ZERO).with_jitter(false);
     let options = NodeOptions::new().retry(retry).cache(CachePolicy::default());
     let shaky = Task::with_options("shaky", options, move |x: i64, _| {
         let attempt = counter.fetch_add(1, Ordering::SeqCst);
@@ -186,6 +185,7 @@ async fn retries_and_cache_of_tasks() {
     })
     .unwrap();
     let workflow = Entrypoint::builder("cached")
+        .cache(Arc::new(InMemoryCache::new()))
         .build(move |x: i64, ctx: EntryContext| {
             let shaky = shaky.clone();
             async move { shaky.call(&ctx, x).await }
@@ -328,4 +328,34 @@ async fn result_type() -> Result<()> {
     let output = echo.invoke("x".into(), &RunConfig::default()).await?;
     assert_eq!(output.state.as_deref(), Some("x"));
     Ok(())
+}
+
+#[tokio::test]
+async fn tasks_see_pythons_checkpoint_namespace() {
+    // A `@task` runs as a task of the graph that calls it: Python's
+    // `langgraph_checkpoint_ns` of it is `name:task_id`.
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let probe = Task::new("probe", move |_: (), ctx: Context| {
+        let info = ctx.execution_info();
+        sink.lock().unwrap().push((info.checkpoint_ns, info.task_id, ctx.checkpoint_ns()));
+        async { Ok(()) }
+    })
+    .unwrap();
+    let workflow = Entrypoint::builder("workflow")
+        .checkpointer(saver())
+        .build(move |_: (), ctx: EntryContext| {
+            let probe = probe.clone();
+            async move {
+                probe.call(&ctx, ()).await?;
+                Ok(ctx.checkpoint_ns())
+            }
+        })
+        .unwrap();
+    let output = workflow.invoke((), &thread()).await.unwrap();
+    let entry_ns = output.state.unwrap();
+    assert!(entry_ns.starts_with("workflow:") && !entry_ns.contains('|'), "{entry_ns}");
+    let (ns, task_id, from_context) = seen.lock().unwrap()[0].clone();
+    assert_eq!(ns, format!("probe:{task_id}"));
+    assert_eq!(from_context, ns);
 }

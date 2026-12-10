@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use futures::future::{BoxFuture, Either, ready};
+use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use langchain_core::messages::ToolMessage;
-use langchain_core::tools::{ToolCommand, ToolLimits, ToolRegistry, ToolRuntime, visible_error};
+use langchain_core::tools::{ToolCommand, ToolLimits, ToolRegistry, ToolRuntime};
 use langchain_core::{ContentBlock, Error, Message, Result, Tool, ToolCall};
 use langgraph_checkpoint::Store;
 use serde::Deserialize as _;
@@ -107,12 +107,22 @@ pub type ErrorMessage = Arc<dyn Fn(&ToolCall, &Error) -> String + Send + Sync>;
 /// LangGraph. Interrupts and hand-overs always pass through.
 #[derive(Clone, Default)]
 pub enum ToolErrors {
-    /// Tells the model what went wrong in an error [`ToolMessage`], so that it
-    /// can try again: `Error: {text}\n Please fix your mistakes.` Only the
-    /// text of [`Error::Tool`] and [`Error::InvalidInput`] is shown; other
-    /// errors become a generic message, as with
-    /// [`visible_error`](langchain_core::tools::visible_error).
+    /// LangGraph's default (`_default_handle_tool_errors`): arguments that do
+    /// not match the tool's schema (`ToolInvocationError`) are answered with
+    /// `Error invoking tool '<name>' with kwargs <args> with error:` and the
+    /// error, as LangGraph's `TOOL_INVOCATION_ERROR_TEMPLATE`; every other
+    /// error fails the node.
     #[default]
+    InvocationErrors,
+    /// `handle_tool_errors=True`: tells the model what went wrong in an error
+    /// [`ToolMessage`], so that it can try again, with LangGraph's
+    /// `TOOL_CALL_ERROR_TEMPLATE` and the `repr` of the error:
+    /// `Error: ToolException('...')\n Please fix your mistakes.` The class is
+    /// the Python exception the error stands for: `ToolException` for
+    /// [`Error::Tool`], `ValueError` for [`Error::InvalidInput`],
+    /// [`Error::Config`] and [`Error::Template`], `OutputParserException` for
+    /// [`Error::Parse`], LangChain's model error classes for model failures
+    /// (see [`Error::model_error_kind`]), else `Exception`.
     Message,
     /// Answers every failure with this text, as an error message.
     Text(String),
@@ -125,6 +135,7 @@ pub enum ToolErrors {
 impl fmt::Debug for ToolErrors {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvocationErrors => f.write_str("InvocationErrors"),
             Self::Message => f.write_str("Message"),
             Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
             Self::With(_) => f.write_str("With(..)"),
@@ -140,9 +151,12 @@ impl fmt::Debug for ToolErrors {
 /// [`with_max_concurrency`](Self::with_max_concurrency) of them (by default
 /// as many as the run allows nodes, see
 /// [`RunConfig::with_max_concurrency`](crate::RunConfig::with_max_concurrency)),
-/// each within its [`ToolLimits`]. A call of an unknown tool, or with
-/// arguments that are not a JSON object, gets an error message; a failing
-/// tool is handled by [`ToolErrors`]. Each call is reported for
+/// each within its [`ToolLimits`]. A call of an unknown tool gets an error
+/// message; a failing tool is handled by [`ToolErrors`], by default as in
+/// LangGraph: arguments that do not fit the tool get an error message, other
+/// errors fail the node. Calls whose arguments could not be parsed
+/// ([`ContentBlock::InvalidToolCall`]) are not run or answered, as in
+/// LangGraph. Each call is reported for
 /// [`StreamMode::Tools`](crate::StreamMode::Tools) and as `on_tool_start` and
 /// `on_tool_end` or `on_tool_error` for run events, see
 /// [`Context::call_tool`].
@@ -349,14 +363,10 @@ impl ToolNode {
         ctx: &Context,
     ) -> Result<Vec<ToolAnswer>> {
         let limit = self.max_concurrency.unwrap_or(ctx.scope.max_concurrency).max(1);
+        // As in LangGraph, only calls whose arguments could be parsed run;
+        // invalid ones are left alone.
         let answers = blocks.into_iter().filter_map(|block| match block {
-            ContentBlock::ToolCall(call) => {
-                Some(Either::Left(self.answer(call, Arc::clone(&state), ctx)))
-            }
-            ContentBlock::InvalidToolCall { id, name, error, .. } => {
-                let text = format!("Error: the arguments were not valid JSON: {error}");
-                Some(Either::Right(ready(Ok(ToolAnswer::plain(failure(id, name, text))))))
-            }
+            ContentBlock::ToolCall(call) => Some(self.answer(call, Arc::clone(&state), ctx)),
             _ => None,
         });
         stream::iter(answers).buffered(limit).try_collect().await
@@ -383,17 +393,27 @@ impl ToolNode {
                         content_blocks,
                         is_error,
                         artifact,
+                        ..ToolMessage::default()
                     },
                     update,
                     goto,
                 })
             }
             Err(error @ (Error::Interrupted | Error::Handoff)) => Err(error),
+            // Python: the model cannot fix an answer to an interrupt that
+            // failed its check, so no setting turns it into a message.
+            Err(error) if crate::is_invalid_resume(&error) => Err(error),
             Err(error) => {
                 let text = match &self.errors {
                     ToolErrors::Raise => return Err(error),
+                    ToolErrors::InvocationErrors => match &error {
+                        Error::InvalidInput(text) if text.starts_with(SCHEMA_MISMATCH) => {
+                            invocation_error(&call.name, &call.args, text)
+                        }
+                        _ => return Err(error),
+                    },
                     ToolErrors::Message => {
-                        format!("Error: {}\n Please fix your mistakes.", visible_error(error))
+                        format!("Error: {}\n Please fix your mistakes.", python_repr(&error))
                     }
                     ToolErrors::Text(text) => text.clone(),
                     ToolErrors::With(make) => make(&call, &error),
@@ -427,6 +447,40 @@ fn to_json(message: &Message) -> Result<Value> {
     serde_json::to_value(message).map_err(|e| Error::InvalidInput(e.to_string()))
 }
 
+/// Python's `repr(e)` of the exception an error stands for, such as
+/// `ValueError('bad input')`.
+fn python_repr(error: &Error) -> String {
+    let (class, message) = match error {
+        Error::Tool(text) => ("ToolException", text.clone()),
+        Error::InvalidInput(text) | Error::Config(text) | Error::Template(text) => {
+            ("ValueError", text.clone())
+        }
+        Error::Parse(text) => ("OutputParserException", text.clone()),
+        other => match other.model_error_kind() {
+            Some(kind) => (kind.python_name(), other.to_string()),
+            None => ("Exception", other.to_string()),
+        },
+    };
+    format!("{class}({})", langchain_core::utils::python::repr_str(&message))
+}
+
+/// How an argument error of a tool starts: arguments that do not match the
+/// tool's schema, LangChain's `ToolInvocationError`.
+const SCHEMA_MISMATCH: &str = "arguments do not match the schema";
+
+/// LangGraph's `TOOL_INVOCATION_ERROR_TEMPLATE`, with the arguments in
+/// Python's notation.
+fn invocation_error(name: &str, args: &Value, error: &str) -> String {
+    let detail = error
+        .strip_prefix(SCHEMA_MISMATCH)
+        .map_or(error, |rest| rest.trim_start_matches(':').trim_start());
+    format!(
+        "Error invoking tool '{name}' with kwargs {} with error:\n {detail}\n Please fix the \
+         error and try again.",
+        langchain_core::utils::python::repr_value(args)
+    )
+}
+
 fn failure(id: String, name: String, content: String) -> ToolMessage {
     ToolMessage { is_error: true, ..ToolMessage::new(id, name, content) }
 }
@@ -434,7 +488,7 @@ fn failure(id: String, name: String, content: String) -> ToolMessage {
 /// Whether the last message is a model reply with tool calls.
 pub fn has_tool_calls<S: HasMessages>(state: &S) -> bool {
     matches!(state.messages().last(), Some(Message::Ai(reply)) if reply.content.iter().any(|block| {
-        matches!(block, ContentBlock::ToolCall(_) | ContentBlock::InvalidToolCall { .. })
+        matches!(block, ContentBlock::ToolCall(_))
     }))
 }
 
@@ -457,4 +511,25 @@ pub fn route_tool_calls<S: HasMessages>(
 ) -> impl Fn(&S) -> String + Send + Sync + 'static {
     let (tools, otherwise) = (tools.into(), otherwise.into());
     move |state| if has_tool_calls(state) { tools.clone() } else { otherwise.clone() }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn errors_are_shown_as_python_reprs() {
+        let cases = [
+            (Error::Tool("broken".into()), "ToolException('broken')"),
+            (Error::InvalidInput("it's bad".into()), "ValueError(\"it's bad\")"),
+            (Error::Parse("no".into()), "OutputParserException('no')"),
+            (Error::Timeout(Duration::from_secs(1)), "ModelTimeoutError('timed out after 1s')"),
+            (Error::LimitExceeded("x".into()), "Exception('limit exceeded: x')"),
+        ];
+        for (error, repr) in cases {
+            assert_eq!(python_repr(&error), repr);
+        }
+    }
 }

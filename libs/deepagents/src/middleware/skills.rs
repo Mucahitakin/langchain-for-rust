@@ -5,19 +5,29 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use langchain::agents::middleware::{Hook, Middleware, ModelRequest, NextModel};
-use langchain::agents::{AgentState, AgentUpdate};
+use langchain::agents::{AgentState, AgentUpdate, StateSchema};
 use langchain::{AiMessage, Error, Result};
 use langgraph::Context;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::VirtualPath;
 use crate::backends::{Backend, Run};
 
-const KEY: &str = "skills";
+/// Where the skills found are kept, Python's `skills_metadata`.
+const KEY: &str = "skills_metadata";
 const MAX_SKILLS: usize = 200;
 
+/// The state of [`Skills`], Python's `SkillsState`.
+#[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+struct SkillsState {
+    /// The skills found, left out of a run's output as in Python.
+    #[serde(default)]
+    skills_metadata: Option<Vec<Skill>>,
+}
+
 /// What the agent is told about a skill.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Skill {
     /// Name, equal to the name of its directory.
     pub name: String,
@@ -80,6 +90,10 @@ impl Skill {
 ///
 /// Skills are instructions: only use directories whose authors you trust, and
 /// keep the agent from writing there.
+///
+/// As in Python, the directories are read once per conversation, at the start
+/// of its first run, and kept in the `skills_metadata` state entry; a forked
+/// subagent keeps the main agent's. Set that entry to `null` to read them again.
 #[derive(Clone)]
 pub struct Skills {
     backend: Arc<dyn Backend>,
@@ -117,7 +131,7 @@ impl Skills {
         Ok(skills)
     }
 
-    /// Skills found at the start of the current run.
+    /// Skills found when the conversation started.
     pub fn read(state: &AgentState) -> Vec<Skill> {
         let list = state.data.get(KEY).map(Vec::deserialize);
         list.and_then(std::result::Result::ok).unwrap_or_default()
@@ -134,7 +148,18 @@ impl Middleware for Skills {
         langchain::agents::middleware::Hooks::NONE.with_before_agent().with_before_model()
     }
 
+    /// `skills_metadata`, which Python leaves out of a run's output.
+    fn state_schema(&self) -> Result<Option<StateSchema>> {
+        Ok(Some(StateSchema::of::<SkillsState>()?.omit_from_output(KEY)))
+    }
+
+    /// Python's `before_agent`: loads the skills once per conversation. A
+    /// list in the state, even an empty one from an earlier run or the one a
+    /// fork inherits, is kept; only a missing or `null` one is loaded.
     async fn before_agent(&self, state: &AgentState, context: &Context) -> Result<Hook> {
+        if state.data.get(KEY).is_some_and(|value| !value.is_null()) {
+            return Ok(Hook::default());
+        }
         let skills = self.load(Run { state, context }).await?;
         let skills =
             serde_json::to_value(skills).map_err(|e| Error::InvalidInput(e.to_string()))?;
@@ -155,7 +180,7 @@ impl Middleware for Skills {
             for skill in skills {
                 let _ = write!(text, "\n- {}: {} ({})", skill.name, skill.description, skill.path);
             }
-            request.system.push(text);
+            request.append_system_prompt(&text);
         }
         next.run(request).await
     }

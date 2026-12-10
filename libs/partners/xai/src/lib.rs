@@ -12,10 +12,13 @@
 //!   native.
 //! - Reasoning models reject `stop`, `presence_penalty` and
 //!   `frequency_penalty`; only `stop` can be set, through
-//!   [`ChatRequest::stop`](langchain_core::ChatRequest::stop), so leave it
-//!   empty for them.
+//!   [`ChatRequest::stop`](langchain_core::ChatRequest::stop), and it is
+//!   dropped for them as in LangChain: for models with profile data when
+//!   `reasoning_output` is set, otherwise for `grok-3*`, `grok-4*` and
+//!   `grok-code-fast` models.
 
 mod chat_models;
+mod profiles;
 
 pub use chat_models::ChatXai;
 pub use langchain_openai::{HttpConfig, reasoning_text};
@@ -31,5 +34,11 @@ const COMPAT: Compatibility = Compatibility {
     // Images only, as before; its LangChain integration sends them as
     // `image_url` parts.
     media_types: langchain_openai::IMAGE_MEDIA_TYPES,
+    // `ChatXAI.with_structured_output`: `BaseChatOpenAI`'s, with `strict`
+    // dropped for function calling.
+    structured_output: langchain_core::language_models::StructuredOutputStyle {
+        strict_tools: false,
+        ..langchain_core::language_models::StructuredOutputStyle::BASE_OPENAI
+    },
     ..Compatibility::openai()
 };

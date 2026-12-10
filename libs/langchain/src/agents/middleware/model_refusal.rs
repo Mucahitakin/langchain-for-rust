@@ -1,24 +1,23 @@
-//! Turning refusals into errors.
+//! Opt-in error handling for explicit model refusals.
 
 use async_trait::async_trait;
-use langchain_core::{AiMessage, Error, Result, StopReason};
+use langchain_core::output_parsers::raise_if_refused;
+use langchain_core::{Error, Message, Result};
 
-use super::{Middleware, ModelRequest, NextModel};
+use super::{Middleware, ModelRequest, ModelResponse, NextModel};
 
-/// Start of the message of the error [`ModelRefusal`] returns.
-const PREFIX: &str = "the model refused to answer";
-
-/// Fails the model call when the model declines to answer, that is when the
-/// reply has [`StopReason::Refusal`] (OpenAI's `refusal` field and Anthropic's
-/// `refusal` stop reason both map to it).
+/// Fails the model call with [`Error::ModelRefusal`] when the reply holds a
+/// standard refusal, Python's `ModelRefusalMiddleware`: OpenAI's `refusal`
+/// or Anthropic's `refusal` stop reason (see
+/// [`raise_if_refused`]).
 ///
-/// Without this middleware a refusal ends the run with
-/// [`Finish::Refused`](crate::agents::Finish::Refused) and the reply is saved.
-/// With it the refused reply is not saved and the call fails with an
-/// [`Error::Provider`] that is not retryable; [`ModelRefusal::is_refusal`] tells
-/// it apart. Add it after [`ModelFallback`](super::ModelFallback) so that the
-/// next model is tried. Refusals written as ordinary text are not detected, and
-/// text streamed before the refusal may already have reached the caller.
+/// Without this middleware a refusal is a reply like any other. Add it after
+/// [`ModelFallback`](super::ModelFallback) so that the fallback can catch the
+/// error. Streamed content may already have reached the caller before the
+/// refusal is known. Refusals written as ordinary text are not detected, and
+/// blocked requests are not retried. As in Python, a structured answer the
+/// provider could not give because the model refused fails with this error
+/// too, instead of the validation error.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ModelRefusal;
 
@@ -28,9 +27,9 @@ impl ModelRefusal {
         Self
     }
 
-    /// Whether an error came from this middleware.
+    /// Whether an error is a refusal, Python's `ModelRefusalError`.
     pub fn is_refusal(error: &Error) -> bool {
-        matches!(error, Error::Provider { message, .. } if message.starts_with(PREFIX))
+        matches!(error, Error::ModelRefusal { .. })
     }
 }
 
@@ -48,21 +47,40 @@ impl Middleware for ModelRefusal {
         &self,
         request: ModelRequest,
         next: NextModel<'_>,
-    ) -> Result<AiMessage> {
-        let provider = request.model.provider().to_owned();
-        let reply = next.run(request).await?;
-        if reply.stop_reason != Some(StopReason::Refusal) {
-            return Ok(reply);
+    ) -> Result<langchain_core::AiMessage> {
+        let response = self.check(next.call(request).await, next)?;
+        response
+            .into_reply()
+            .ok_or_else(|| Error::InvalidInput("the model response has no reply".into()))
+    }
+
+    async fn wrap_model_call_extended(
+        &self,
+        request: ModelRequest,
+        next: NextModel<'_>,
+    ) -> Result<super::ExtendedModelResponse> {
+        self.check(next.call(request).await, next).map(Into::into)
+    }
+}
+
+impl ModelRefusal {
+    /// Python's `_check_refusal`, and the `StructuredOutputValidationError`
+    /// handler of `wrap_model_call`.
+    fn check(&self, response: Result<ModelResponse>, next: NextModel<'_>) -> Result<ModelResponse> {
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(reply) = next.invalid_structured_reply(&error) {
+                    raise_if_refused(&reply)?;
+                }
+                return Err(error);
+            }
+        };
+        for message in &response.result {
+            if let Message::Ai(reply) = message {
+                raise_if_refused(reply)?;
+            }
         }
-        let text = reply.text();
-        let message =
-            if text.trim().is_empty() { PREFIX.to_owned() } else { format!("{PREFIX}: {text}") };
-        Err(Error::Provider {
-            provider,
-            status: None,
-            message,
-            retryable: false,
-            retry_after: None,
-        })
+        Ok(response)
     }
 }

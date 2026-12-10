@@ -7,8 +7,9 @@ use serde_json::{Map, Value};
 
 use super::BaseOutputParser;
 use super::base::short_type_name;
+use super::refusal::raise_if_refused;
 use crate::messages::AiMessage;
-use crate::utils::python::repr_value;
+use crate::utils::python::str_value;
 use crate::{Error, Result};
 
 const CHAT_ONLY: &str = "This output parser can only be used with a chat generation.";
@@ -60,6 +61,7 @@ impl BaseOutputParser for JsonOutputToolsParser {
     }
 
     fn parse_message(&self, message: &AiMessage) -> Result<Value> {
+        raise_if_refused(message)?;
         let calls = tool_call_dicts(message, self.return_id);
         if calls.is_empty() {
             return Ok(Value::Array(Vec::new()));
@@ -102,6 +104,7 @@ impl BaseOutputParser for JsonOutputKeyToolsParser {
     }
 
     fn parse_message(&self, message: &AiMessage) -> Result<Value> {
+        raise_if_refused(message)?;
         let calls = tool_call_dicts(message, self.return_id);
         if calls.is_empty() {
             return Ok(if self.first_tool_only { Value::Null } else { Value::Array(Vec::new()) });
@@ -213,6 +216,7 @@ impl<T: Send + 'static> BaseOutputParser for PydanticToolsParser<T> {
     }
 
     fn parse_message(&self, message: &AiMessage) -> Result<Vec<T>> {
+        raise_if_refused(message)?;
         let mut calls = tool_call_dicts(message, false);
         if self.first_tool_only {
             calls.truncate(1);
@@ -224,7 +228,7 @@ impl<T: Send + 'static> BaseOutputParser for PydanticToolsParser<T> {
             if !args.is_object() {
                 return Err(Error::InvalidInput(format!(
                     "Tool arguments must be specified as a dict, received: {}",
-                    repr_value(&args)
+                    str_value(&args)
                 )));
             }
             let Some((_, build)) = self.tools.iter().find(|(tool, _)| *tool == name) else {

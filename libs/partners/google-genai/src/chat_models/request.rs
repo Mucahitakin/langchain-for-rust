@@ -47,9 +47,11 @@ struct FunctionDeclaration<'a> {
     parameters_json_schema: &'a Value,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct GenerationConfig<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,6 +147,7 @@ impl<'a> WireRequest<'a> {
             .collect();
         let schema = request.output_schema.as_ref().map(|s| &s.schema);
         let config = GenerationConfig {
+            thinking_config: None,
             max_output_tokens: request.max_tokens,
             temperature: request.temperature,
             stop_sequences: &request.stop,
@@ -169,11 +172,44 @@ impl<'a> WireRequest<'a> {
     }
 }
 
+impl WireRequest<'_> {
+    /// Adds a `thinkingConfig` to the generation config, such as
+    /// `{"thinkingLevel": "HIGH", "includeThoughts": true}`.
+    #[must_use]
+    pub fn with_thinking_config(mut self, thinking_config: Value) -> Self {
+        self.generation_config.get_or_insert_with(GenerationConfig::default).thinking_config =
+            Some(thinking_config);
+        self
+    }
+
+    /// Leaves out the sampling settings (`temperature`), for models that use
+    /// fixed sampling defaults.
+    #[must_use]
+    pub fn without_sampling(mut self) -> Self {
+        if let Some(config) = &mut self.generation_config {
+            config.temperature = None;
+            if config.thinking_config.is_none()
+                && config.max_output_tokens.is_none()
+                && config.stop_sequences.is_empty()
+                && config.response_json_schema.is_none()
+            {
+                self.generation_config = None;
+            }
+        }
+        self
+    }
+
+    /// Whether the last turn of the conversation is the model's, a prefill.
+    pub fn ends_with_model_turn(&self) -> bool {
+        self.contents.last().is_some_and(|content| content.role == "model")
+    }
+}
+
 fn tool_config(choice: &ToolChoice) -> Option<Value> {
     let config = match choice {
         ToolChoice::Auto => json!({"mode": "AUTO"}),
         ToolChoice::None => json!({"mode": "NONE"}),
-        ToolChoice::Required => json!({"mode": "ANY"}),
+        ToolChoice::Required | ToolChoice::Any => json!({"mode": "ANY"}),
         ToolChoice::Tool(name) => json!({"mode": "ANY", "allowedFunctionNames": [name]}),
         _ => return None,
     };
@@ -197,6 +233,11 @@ fn contents<'a>(messages: &'a [Message], provider: &str) -> Result<Vec<WireConte
             }
             Message::Ai(reply) => ("model", model_parts(reply, provider)),
             Message::Tool(result) => ("user", tool_parts(result, provider)?),
+            Message::Remove(_) => {
+                return Err(Error::InvalidInput(
+                    "a RemoveMessage cannot be sent to a chat model".into(),
+                ));
+            }
         };
         if parts.is_empty() {
             continue;
@@ -217,7 +258,7 @@ fn text(text: &str) -> Part<'_> {
 fn human_part<'a>(block: &'a ContentBlock, provider: &str) -> Result<Option<Part<'a>>> {
     Ok(match block {
         // The API rejects empty text.
-        ContentBlock::Text { text: t } => (!t.is_empty()).then(|| text(t)),
+        ContentBlock::Text { text: t, .. } => (!t.is_empty()).then(|| text(t)),
         _ => match block.data() {
             Some(data) => Some(data_part(block.type_name(), data, provider)?),
             None => None,
@@ -334,7 +375,7 @@ fn model_parts<'a>(reply: &'a AiMessage, provider: &str) -> Vec<Part<'a>> {
         .content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text: t } => (!t.is_empty()).then(|| text(t)),
+            ContentBlock::Text { text: t, .. } => (!t.is_empty()).then(|| text(t)),
             ContentBlock::ToolCall(call) => Some(Part::Known(KnownPart::FunctionCall {
                 name: &call.name,
                 args: Cow::Borrowed(&call.args),
@@ -348,6 +389,8 @@ fn model_parts<'a>(reply: &'a AiMessage, provider: &str) -> Vec<Part<'a>> {
                     id: wire_id(id),
                 }))
             }
+            // Gemini has no refusal input part, so LangChain drops it.
+            ContentBlock::Refusal(_) => None,
             _ => None,
         })
         .collect()

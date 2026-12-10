@@ -1,11 +1,14 @@
 //! `generateContent` on Vertex AI.
 
 use async_trait::async_trait;
+use langchain_core::language_models::{
+    ModelProfile, StructuredOutputMethod, StructuredOutputStyle, StructuredToolChoice,
+};
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Result};
 use langchain_google_genai::gemini::{GeminiRequest, GeminiResponse, GeminiStreamDecoder};
 use langchain_http::{HttpClient, HttpConfig, chunk_stream, decode_sse};
 
-use crate::{GoogleCredentials, PROVIDER, Target, endpoint};
+use crate::{GoogleCredentials, PROVIDER, Target, endpoint, profiles};
 
 /// A Gemini chat model on Vertex AI, for example `gemini-2.5-flash`.
 ///
@@ -20,6 +23,8 @@ pub struct ChatVertexAi {
     http: HttpClient,
     model: String,
     resource: String,
+    /// The profile set with `with_profile`.
+    profile: Option<ModelProfile>,
 }
 
 impl ChatVertexAi {
@@ -58,7 +63,16 @@ impl ChatVertexAi {
     }
 
     fn from_target(target: Target) -> Self {
-        Self { http: target.http, model: target.model, resource: target.resource }
+        Self { http: target.http, model: target.model, resource: target.resource, profile: None }
+    }
+
+    /// Replaces the model's [profile](ChatModel::profile), LangChain's
+    /// `profile=` argument. Without it, the profile is LangChain's data for
+    /// the model name.
+    #[must_use]
+    pub fn with_profile(mut self, profile: ModelProfile) -> Self {
+        self.profile = Some(profile);
+        self
     }
 }
 
@@ -72,8 +86,24 @@ impl ChatModel for ChatVertexAi {
         &self.model
     }
 
+    fn profile(&self) -> Option<ModelProfile> {
+        self.profile.clone().or_else(|| profiles::lookup(&self.model))
+    }
+
     fn supports_native_structured_output(&self) -> bool {
         true
+    }
+
+    /// `ChatVertexAI.with_structured_output`: function calling naming the
+    /// schema's tool, except with JSON mode, which sends the schema as
+    /// `response_schema`; JSON schema is function calling.
+    fn structured_output_style(&self, _request: &ChatRequest) -> StructuredOutputStyle {
+        StructuredOutputStyle {
+            tool_choice: StructuredToolChoice::Named,
+            json_mode: Some(StructuredOutputMethod::JsonSchema),
+            json_schema: Some(StructuredOutputMethod::FunctionCalling),
+            ..StructuredOutputStyle::LANGCHAIN_CORE
+        }
     }
 
     /// Images, audio, video, PDF and plain text, as on the Gemini API.

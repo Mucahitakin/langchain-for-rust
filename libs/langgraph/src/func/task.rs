@@ -17,6 +17,11 @@ use crate::runtime::{Context, Scope, Sink, Status, StreamMode, Trace, to_json};
 /// calls never contain it, because [`Context::invoke`] escapes `%`.
 const MARK: &str = "%#";
 
+/// Whether a call of a node, as [`Context`] records it, is a task call.
+pub(crate) fn is_task_call(name: &str) -> bool {
+    name.contains(MARK)
+}
+
 /// Input and result of one task call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct TaskState {
@@ -86,10 +91,11 @@ where
 
     /// Creates a task with retries, a timeout, or a cache.
     ///
-    /// With [`NodeOptions::cache`], results are kept in memory for the life of
-    /// this task value (and its clones), keyed by the input. Unlike Python,
-    /// the entrypoint's [`CompileOptions::cache`](crate::CompileOptions) is not
-    /// used for tasks.
+    /// With [`NodeOptions::cache`], results are kept, keyed by the input, in
+    /// the cache of the entrypoint or graph that calls the task
+    /// ([`EntrypointBuilder::cache`](super::EntrypointBuilder::cache),
+    /// [`CompileOptions::cache`](crate::CompileOptions)), as in Python; without
+    /// one nothing is cached.
     pub fn with_options<F, Fut>(
         name: impl Into<String>,
         options: NodeOptions,

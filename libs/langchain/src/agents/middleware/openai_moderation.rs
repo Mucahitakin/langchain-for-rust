@@ -205,6 +205,7 @@ fn replace_text(message: &mut Message, text: String) {
         Message::Human { content, .. } => replace_blocks(content, text),
         Message::Ai(reply) => replace_blocks(&mut reply.content, text),
         Message::Tool(result) => result.set_text(text),
+        Message::Remove(_) => {}
     }
 }
 
@@ -225,6 +226,11 @@ impl Middleware for OpenAiModeration {
             .with_before_agent()
             .with_before_model()
             .with_after_model()
+    }
+
+    fn can_jump_to(&self, _: super::HookKind) -> Vec<Jump> {
+        // Python's `@hook_config(can_jump_to=["end"])`.
+        vec![Jump::End]
     }
 
     async fn before_agent(&self, state: &AgentState, _: &Context) -> Result<Hook> {

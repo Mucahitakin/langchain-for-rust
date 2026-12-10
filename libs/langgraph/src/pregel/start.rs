@@ -17,8 +17,8 @@ use langgraph_checkpoint::checkpoint::progress::{
 };
 use langgraph_checkpoint::{
     CHECKPOINT_VERSION, ChannelVersions, Checkpoint, CheckpointConfig, CheckpointMetadata,
-    CheckpointTuple, ListOptions, Source, Task, TaskProgress, get_checkpoint_metadata, iso_now,
-    next_version, uuid6,
+    CheckpointTuple, ListOptions, NULL_TASK_ID, RESUME, Source, Task, TaskProgress,
+    get_checkpoint_metadata, iso_now, next_version, uuid6,
 };
 use serde_json::{Map, Value};
 
@@ -39,6 +39,9 @@ pub(crate) struct Start<S> {
     pub tasks: Vec<Task>,
     pub joins: Joins,
     pub progress: BTreeMap<String, TaskProgress>,
+    /// The answer of an earlier `Command(resume=...)` to this step that
+    /// named no interrupt, Python's `RESUME` write of `NULL_TASK_ID`.
+    pub null_answer: Option<Value>,
     /// Whether this is a continuation, which moves past a configured pause.
     pub continued: bool,
     /// Channel values as last saved.
@@ -57,6 +60,7 @@ impl<S: State> Start<S> {
             tasks: Vec::new(),
             joins: Joins::new(),
             progress: BTreeMap::new(),
+            null_answer: None,
             continued: false,
             channels: Map::new(),
             versions: ChannelVersions::new(),
@@ -66,6 +70,7 @@ impl<S: State> Start<S> {
 
     pub fn from_saved(saved: CheckpointTuple) -> Result<Self> {
         let progress = saved.progress();
+        let null_answer = saved.null_resume();
         let CheckpointTuple { config, checkpoint, metadata, parent_config, .. } = saved;
         let step = metadata.step.unwrap_or(0);
         let values = checkpoint.channel_values;
@@ -87,6 +92,7 @@ impl<S: State> Start<S> {
             tasks,
             joins,
             progress,
+            null_answer,
             continued: true,
             channels: values,
             versions: checkpoint.channel_versions,
@@ -123,6 +129,7 @@ impl<S: State> Start<S> {
         let namespace = scope.key.as_ref().map_or("", |key| key.namespace.as_str());
         assign_task_ids(&mut self.tasks, &self.id, namespace, self.step);
         self.progress.clear();
+        self.null_answer = None;
         let writer = scope.writer();
         if writer.is_none() && !scope.wants(StreamMode::Debug) {
             return Ok(());
@@ -220,16 +227,26 @@ pub(crate) async fn start<S: State>(
 
 /// Loads unfinished work. An older checkpoint is copied, so that its nodes run
 /// again instead of reusing results.
+///
+/// Like Python, which keeps the answer of a `Command(resume=...)` that named
+/// no interrupt until its step is done, a step that failed after such an
+/// answer gives it again to the open question, if there is one.
 pub(crate) async fn proceed<S: State>(
     scope: &Scope,
     checkpoint_id: Option<&str>,
-) -> Result<Start<S>> {
+) -> Result<(Start<S>, BTreeMap<String, Value>)> {
     let mut start = Start::from_saved(load_existing(scope, checkpoint_id).await?)?;
     if checkpoint_id.is_some() {
+        // Time travel: answers saved for the step are not reused.
         start.step += 1;
         start.advance(scope, Source::Fork).await?;
     }
-    Ok(start)
+    let open: Vec<&str> = open_interrupts(&start.progress).collect();
+    let answers = match (&start.null_answer, &open[..]) {
+        (Some(answer), [id]) => BTreeMap::from([((*id).to_owned(), answer.clone())]),
+        _ => BTreeMap::new(),
+    };
+    Ok((start, answers))
 }
 
 /// The interrupts of tasks that have not finished.
@@ -254,7 +271,21 @@ pub(crate) async fn resume<S: State>(
     let open: Vec<&str> = open_interrupts(&start.progress).collect();
     let answers = match (answers, &open[..]) {
         (_, []) => return Err(Error::InvalidInput("no interrupt is open".into())),
-        (Answers::One(answer), [id]) => BTreeMap::from([((*id).to_owned(), answer)]),
+        (Answers::One(answer), [id]) => {
+            // Python saves an answer that names no interrupt as a write of
+            // the step (`NULL_TASK_ID`), so that it is not lost if the step
+            // fails; see `proceed`.
+            if let Some((writer, key)) = scope.writer() {
+                let write = Write::Writes {
+                    config: CheckpointConfig::from_key(key, Some(start.id.clone())),
+                    task_id: NULL_TASK_ID.to_owned(),
+                    task_path: String::new(),
+                    writes: vec![(RESUME.to_owned(), answer.clone())],
+                };
+                writer.write(write).await?;
+            }
+            BTreeMap::from([((*id).to_owned(), answer)])
+        }
         (Answers::One(_), _) => {
             return Err(Error::InvalidInput("several interrupts are open; answer by id".into()));
         }

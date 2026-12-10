@@ -35,7 +35,7 @@ use langchain_http::{HttpClient, StaticToken, TokenCache, TokenSource};
 use langchain_openai::{ChatOpenAi, Compatibility, HttpConfig};
 use serde::Deserialize;
 
-use crate::compat::{delegate_chat_model, openai_chat_model};
+use crate::compat::{delegate_chat_model, no_profile, openai_chat_model};
 
 /// Name of the provider, in errors and in the blocks of its replies.
 pub const PROVIDER: &str = "ibm";
@@ -66,6 +66,22 @@ const COMPAT: Compatibility = Compatibility {
     // Images only, as before; its LangChain integration sends them as
     // `image_url` parts.
     media_types: langchain_openai::IMAGE_MEDIA_TYPES,
+    // `ChatWatsonx` is a `BaseChatModel` with its own
+    // `with_structured_output`: as `BaseChatOpenAI`'s, but without
+    // `parallel_tool_calls` and without its refusal checks.
+    structured_output: langchain_core::language_models::StructuredOutputStyle {
+        parallel_tool_calls: None,
+        openai_refusals: false,
+        // A Pydantic class goes as its `model_json_schema()`, not strict.
+        typed_plain_schema: true,
+        ..langchain_core::language_models::StructuredOutputStyle::BASE_OPENAI
+    },
+    // A Pydantic schema's `response_format` has no `strict`, and its
+    // `description` is `schema.__doc__`, `null` without a docstring.
+    schema_strict: None,
+    null_schema_description: true,
+    // Its LangChain integration sends no refusal content parts.
+    refusal_parts: false,
     ..Compatibility::openai()
 };
 
@@ -194,7 +210,9 @@ impl WatsonxScope {
 }
 
 /// The service URL from `WATSONX_AI_SERVICE_URL` or `WATSONX_AI_URL`.
-pub(crate) fn service_url_from_env() -> Result<String> {
+/// The service URL from `WATSONX_AI_SERVICE_URL` (or `WATSONX_AI_URL`),
+/// LangChain's default `url`.
+pub fn service_url_from_env() -> Result<String> {
     SERVICE_URL_VARIABLES
         .iter()
         .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
@@ -258,7 +276,8 @@ impl ChatWatsonx {
     ) -> Result<Self> {
         let (field, id) = scope.field()?;
         let id = id.to_owned();
-        let model = ChatOpenAi::from_client(auth.client(config)?, model, COMPAT);
+        let model = ChatOpenAi::from_client(auth.client(config)?, model, COMPAT)
+            .with_profile_lookup(no_profile);
         Self(model).with_version(DEFAULT_VERSION)?.with_body_field(field, id.into())
     }
 

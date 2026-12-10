@@ -58,9 +58,46 @@ pub trait Cache: Send + Sync {
 
 /// The default cache key of a node input: the SHA-256 of its JSON, in hex.
 /// Python `default_cache_key` (which hashes the pickled input with xxh3).
+///
+/// Keys of objects are sorted, at every depth, before hashing, so the key
+/// does not depend on the order in which the input's fields were inserted:
+/// equal inputs always get the same key, the key of their compact JSON with
+/// sorted keys.
 pub fn default_cache_key(input: &Value) -> String {
-    let digest = Sha256::digest(input.to_string().as_bytes());
+    let canonical = serde_json::to_string(&Canonical(input)).unwrap_or_else(|_| input.to_string());
+    let digest = Sha256::digest(canonical.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A JSON value that serializes with the keys of its objects sorted.
+struct Canonical<'a>(&'a Value);
+
+impl serde::Serialize for Canonical<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self.0 {
+            Value::Object(map) => {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                let mut out = serializer.serialize_map(Some(entries.len()))?;
+                for (key, value) in entries {
+                    out.serialize_entry(key, &Canonical(value))?;
+                }
+                out.end()
+            }
+            Value::Array(items) => {
+                let mut out = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    out.serialize_element(&Canonical(item))?;
+                }
+                out.end()
+            }
+            other => other.serialize(serializer),
+        }
+    }
 }
 
 /// The SHA-256 of `raw` in hex: the cache key Python makes with
@@ -243,6 +280,28 @@ mod tests {
         assert_eq!(a.len(), 64);
         assert_eq!(a, default_cache_key(&json!({"x": [1, 2]})));
         assert_ne!(a, default_cache_key(&json!({"x": [2, 1]})));
+    }
+
+    #[test]
+    fn keys_do_not_depend_on_the_order_of_fields() {
+        let mut inner = serde_json::Map::new();
+        inner.insert("b".into(), json!(1));
+        inner.insert("a".into(), json!([{"z": 1, "y": 2}]));
+        let mut outer = serde_json::Map::new();
+        outer.insert("q".into(), Value::Object(inner));
+        outer.insert("p".into(), json!(null));
+        let mut reversed_inner = serde_json::Map::new();
+        reversed_inner.insert("a".into(), json!([{"y": 2, "z": 1}]));
+        reversed_inner.insert("b".into(), json!(1));
+        let mut reversed = serde_json::Map::new();
+        reversed.insert("p".into(), json!(null));
+        reversed.insert("q".into(), Value::Object(reversed_inner));
+        let key = default_cache_key(&Value::Object(outer));
+        assert_eq!(key, default_cache_key(&Value::Object(reversed)));
+        // The key of the compact JSON with sorted keys, as before objects
+        // kept their insertion order, so that stored entries still match.
+        let sorted = r#"{"p":null,"q":{"a":[{"y":2,"z":1}],"b":1}}"#;
+        assert_eq!(key, hash_key(sorted));
     }
 
     #[tokio::test]

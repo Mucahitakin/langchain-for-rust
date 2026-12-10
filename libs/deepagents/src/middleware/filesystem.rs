@@ -20,13 +20,6 @@ use super::files::{Delete, EditFile, GlobFiles, Grep, IMAGES, Ls, ReadFile, Writ
 use crate::backends::{Backend, Run};
 use crate::{Access, Operation, Permissions, VirtualPath};
 
-const PROMPT: &str = "You have a file system. Paths are absolute and start with `/`. Read a file \
-    before you edit it, and prefer editing to rewriting. Keep notes and long intermediate results \
-    in files instead of repeating them.";
-
-const EXECUTE_PROMPT: &str = "`execute` runs shell commands. Its paths are those of the machine it \
-    runs on, which can differ from the paths of the file tools.";
-
 /// Longest time limit the model may ask for, in seconds.
 const MAX_TIMEOUT: u64 = 3600;
 
@@ -54,7 +47,8 @@ impl FileTools {
     }
 
     /// Keeps media that `read_file` shows, and media in user messages, in
-    /// files under `/blobs/<sha256>` instead of in the saved conversation. The
+    /// files under `/blobs/<sha256>` (below the backend's artifacts root)
+    /// instead of in the saved conversation. The
     /// model still gets the content: it is put back before each model call.
     ///
     /// It has no effect when `/blobs` is kept in the agent's state, as with a
@@ -71,27 +65,150 @@ impl FileTools {
         self.backend.as_sandbox().is_some()
     }
 
+    /// Python's `_candidate_paths`: the path and the name it resolves to,
+    /// or nothing when it cannot be resolved.
+    fn candidate_paths(&self, path: &VirtualPath) -> Vec<VirtualPath> {
+        match self.backend.real_path(path) {
+            Ok(real) => vec![path.clone(), real],
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Python's `_FS_TOOL_PATH_ARGS` with the `when` predicates of
+    /// `_build_interrupt_on_from_permissions`.
     fn needs_approval(&self, kind: Kind, args: &Value) -> bool {
-        let operations: &[Operation] = match kind {
+        let (operation, scope) = match kind {
             Kind::Execute => {
                 let sandbox = self.backend.as_sandbox();
                 return sandbox.is_none_or(|sandbox| sandbox.commands_need_approval());
             }
-            Kind::Ls | Kind::Glob | Kind::Grep => return false,
-            Kind::ReadFile => &[Operation::Read],
-            Kind::WriteFile | Kind::Delete => &[Operation::Write],
-            Kind::EditFile => &[Operation::Read, Operation::Write],
+            Kind::Ls | Kind::Grep => (Operation::Read, Scope::Bulk { pattern: None }),
+            Kind::Glob => (Operation::Read, Scope::Bulk { pattern: Some("pattern") }),
+            Kind::Delete => (Operation::Write, Scope::Bulk { pattern: None }),
+            Kind::ReadFile => (Operation::Read, Scope::Exact),
+            Kind::WriteFile | Kind::EditFile => (Operation::Write, Scope::Exact),
         };
-        // Calls with an unusable path fail later, without doing anything.
-        path_argument(args).is_some_and(|path| {
-            let access = |operation: &Operation| self.permissions.check(*operation, &path);
-            operations.iter().any(|operation| access(operation) == Access::Ask)
+        let path_arg = match kind {
+            Kind::Ls | Kind::Glob | Kind::Grep => "path",
+            _ => "file_path",
+        };
+        match scope {
+            // Python's `_make_exact_when_predicate`: the first rule that
+            // matches asks. Calls with an unusable path fail later, without
+            // doing anything.
+            // Both the path and the name it resolves to count.
+            Scope::Exact => {
+                let Some(path) = args
+                    .get(path_arg)
+                    .and_then(Value::as_str)
+                    .and_then(|p| VirtualPath::parse(p).ok())
+                else {
+                    return false;
+                };
+                let decisions: Vec<Access> = self
+                    .candidate_paths(&path)
+                    .iter()
+                    .map(|path| self.permissions.check(operation, path))
+                    .collect();
+                decisions.contains(&Access::Ask) && !decisions.contains(&Access::Deny)
+            }
+            // Python's `_make_bulk_when_predicate`: the call may reach
+            // anything below its path, so it asks when that subtree and an
+            // asking rule's overlap. Without a path it cannot be localized
+            // and asks whenever a rule may; another value is malformed.
+            Scope::Bulk { pattern } => {
+                if !self.permissions.may_ask(operation) {
+                    return false;
+                }
+                let path = match args.get(path_arg) {
+                    None | Some(Value::Null) => return true,
+                    Some(Value::String(path)) => path,
+                    Some(_) => return false,
+                };
+                let Ok(path) = VirtualPath::parse(path) else { return false };
+                let candidates = self.candidate_paths(&path);
+                if candidates.iter().any(|path| self.permissions.asks_within(operation, path)) {
+                    return true;
+                }
+                // `glob`'s pattern can lead away from the path.
+                pattern
+                    .and_then(|name| args.get(name))
+                    .and_then(Value::as_str)
+                    .is_some_and(|pattern| self.permissions.pattern_may_ask(operation, pattern))
+            }
+        }
+    }
+}
+
+impl FileTools {
+    /// Python's `execute` tool: the result is a success whatever the exit code,
+    /// with the status and truncation notes of `_format_execute_output`.
+    async fn execute(&self, args: Execute) -> Result<ToolOutput> {
+        if let Some(timeout) = args.timeout {
+            if timeout < 0 {
+                return Ok(ToolOutput::error(format!(
+                    "Error: timeout must be non-negative, got {timeout}."
+                )));
+            }
+            if timeout.unsigned_abs() > MAX_TIMEOUT {
+                return Ok(ToolOutput::error(format!(
+                    "Error: timeout {timeout}s exceeds maximum allowed ({MAX_TIMEOUT}s)."
+                )));
+            }
+        }
+        let Some(sandbox) = self.backend.as_sandbox() else {
+            return Ok(ToolOutput::error(
+                "Error: Execution not available. This agent's backend does not support command \
+                 execution (SandboxBackendProtocol). To use the execute tool, provide a backend \
+                 that implements SandboxBackendProtocol.",
+            ));
+        };
+        let timeout = args.timeout.map(|secs| Duration::from_secs(secs.unsigned_abs()));
+        let response = match sandbox.execute(&args.command, timeout).await {
+            Ok(response) => response,
+            Err(Error::InvalidInput(message)) => {
+                return Ok(ToolOutput::error(format!("Error: Invalid parameter. {message}")));
+            }
+            Err(error) => return Err(error),
+        };
+        let mut artifact = serde_json::Map::new();
+        artifact.insert("truncated".into(), Value::Bool(response.truncated));
+        if let Some(code) = response.exit_code {
+            artifact.insert("exit_code".into(), code.into());
+        }
+        Ok(ToolOutput {
+            content: format_execute_output(&response),
+            artifact: Some(Value::Object(artifact)),
+            ..ToolOutput::default()
         })
     }
 }
 
+/// Python's `FilesystemMiddleware._format_execute_output`.
+fn format_execute_output(response: &crate::execute::ExecuteResponse) -> String {
+    let mut content = response.output.clone();
+    if let Some(code) = response.exit_code {
+        let status = if code == 0 { "succeeded" } else { "failed" };
+        content.push_str(&format!("\n[Command {status} with exit code {code}]"));
+    }
+    if response.truncated {
+        content.push_str("\n[Output was truncated due to size limits]");
+    }
+    content
+}
+
 fn path_argument(args: &Value) -> Option<VirtualPath> {
     VirtualPath::parse(args.get("file_path")?.as_str()?).ok()
+}
+
+/// Python's `ToolScope`.
+#[derive(Debug, Clone, Copy)]
+enum Scope {
+    /// The call works on the path it names.
+    Exact,
+    /// The call may reach anything below the path it names; `pattern` names
+    /// an argument that can lead elsewhere.
+    Bulk { pattern: Option<&'static str> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,9 +228,9 @@ enum Kind {
 struct Execute {
     /// Shell command.
     command: String,
-    /// Longest time the command may take, in seconds. The sandbox has a default.
+    /// Optional timeout in seconds for this command. Overrides the default timeout.
     #[serde(default)]
-    timeout: Option<u64>,
+    timeout: Option<i64>,
 }
 
 struct FileTool {
@@ -144,7 +261,8 @@ impl AgentTool for FileTool {
     async fn call(&self, args: Value, runtime: ToolRuntime) -> Result<ToolOutput> {
         let run = Run { state: &runtime.state, context: &runtime.context };
         let tools = &self.tools;
-        match self.kind {
+        // Python's file tools answer the model with error text.
+        ToolOutput::answer_tool_errors(match self.kind {
             Kind::Ls => tools.ls(parse::<Ls>(args)?, run).await,
             Kind::ReadFile => tools.read_file(parse::<ReadFile>(args)?, run).await,
             Kind::WriteFile => tools.write_file(parse::<WriteFile>(args)?, run).await,
@@ -152,23 +270,8 @@ impl AgentTool for FileTool {
             Kind::Delete => tools.delete(parse::<Delete>(args)?, run).await,
             Kind::Glob => tools.glob_files(parse::<GlobFiles>(args)?, run).await,
             Kind::Grep => tools.grep(parse::<Grep>(args)?, run).await,
-            Kind::Execute => {
-                let args: Execute = parse(args)?;
-                let sandbox = tools.backend.as_sandbox();
-                let sandbox = sandbox.ok_or_else(|| Error::Tool("not available".into()))?;
-                let timeout =
-                    args.timeout.map(|secs| Duration::from_secs(secs.clamp(1, MAX_TIMEOUT)));
-                let result = sandbox.execute(&args.command, timeout).await?;
-                let code = result.exit_code.map_or("none".into(), |code| code.to_string());
-                let mut content = result.output.trim_end().to_owned();
-                if result.truncated {
-                    content.push_str("\n[output truncated]");
-                }
-                content.push_str(&format!("\n[exit code: {code}]"));
-                let is_error = result.exit_code != Some(0);
-                Ok(ToolOutput { content, is_error, ..Default::default() })
-            }
-        }
+            Kind::Execute => tools.execute(parse(args)?).await,
+        })
     }
 }
 
@@ -212,7 +315,8 @@ impl Middleware for Filesystem {
                 Kind::WriteFile,
                 ToolDefinition::of::<WriteFile>(
                     "write_file",
-                    "Creates a file. Fails if it exists; use `edit_file` then.",
+                    "Writes content to a file. Creates the file if it does not exist; replaces \
+                     it entirely if it does.",
                 )?,
             ),
             (
@@ -278,12 +382,13 @@ impl Middleware for Filesystem {
         let calls = state.last_reply().into_iter().flat_map(|reply| reply.tool_calls());
         for call in calls {
             let writes = matches!(&*call.name, "write_file" | "edit_file" | "delete");
-            // Compared without case, because some file systems ignore it.
-            let path = path_argument(&call.args).map(|path| path.as_str().to_lowercase());
+            // Compared as Python's `validate_path` results are.
+            let path = path_argument(&call.args).map(|path| path.as_str().to_owned());
             if let Some(path) = path.filter(|_| writes)
                 && !changed.insert(path)
             {
-                let reason = "not run: only one change per file is possible at a time";
+                // Python's `_parallel_file_mutation_error`.
+                let reason = "Error: parallel file mutations to the same path are not allowed.";
                 deny.insert(call.id.clone(), reason.to_owned());
             }
         }
@@ -295,10 +400,7 @@ impl Middleware for Filesystem {
         mut request: ModelRequest,
         next: NextModel<'_>,
     ) -> Result<AiMessage> {
-        request.system.push(PROMPT.into());
-        if self.tools.has_execute() {
-            request.system.push(EXECUTE_PROMPT.into());
-        }
+        // Like Python, no tool-usage prose: the tools describe themselves.
         let state = Arc::clone(&request.state);
         let run = Run { state: &state, context: &request.context };
         self.cache.restore(&*self.tools.backend, &mut request.chat.messages, run).await;

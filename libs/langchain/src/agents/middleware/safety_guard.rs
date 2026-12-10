@@ -1,5 +1,6 @@
 //! Letting a model judge input and answers against a policy.
 
+use langchain_core::language_models::invoke_chat_model;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -127,7 +128,7 @@ impl SafetyGuard {
         let chat = ChatRequest::new(vec![Message::system(INSTRUCTIONS), Message::human(prompt)])
             .with_output_schema(OutputSchema::of::<Verdict>("safety_verdict")?);
         // Called directly so that the verdict is not streamed as the answer.
-        let reply = self.judge.generate(&chat).await?;
+        let reply = invoke_chat_model(&*self.judge, &chat).await?;
         JsonOutputParser::new().parse_lenient(&reply.text())
     }
 
@@ -149,6 +150,10 @@ impl SafetyGuard {
 impl Middleware for SafetyGuard {
     fn hooks(&self) -> crate::agents::middleware::Hooks {
         crate::agents::middleware::Hooks::NONE.with_before_agent().with_after_model()
+    }
+
+    fn can_jump_to(&self, _: super::HookKind) -> Vec<super::Jump> {
+        vec![super::Jump::End]
     }
 
     async fn before_agent(&self, state: &AgentState, _: &Context) -> Result<Hook> {

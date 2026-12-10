@@ -66,6 +66,7 @@ pub fn get_buffer_string(messages: &[Message], human_prefix: &str, ai_prefix: &s
                 Message::Human { .. } => human_prefix,
                 Message::Ai(_) => ai_prefix,
                 Message::Tool(_) => "Tool",
+                Message::Remove(_) => "Remove",
             };
             format!("{role}: {}", message.text())
         })

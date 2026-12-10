@@ -5,6 +5,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use langchain_core::{Embeddings, Error, Result, SecretString};
 use langchain_http::{HttpClient, HttpConfig};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::{API_KEY_VARIABLE, BASE_URL, Compatibility, client};
 
@@ -19,9 +20,14 @@ pub struct OpenAiEmbeddings {
     http: HttpClient,
     model: String,
     dimensions: Option<u32>,
+    /// More body fields, LangChain's `model_kwargs`.
+    extra: Map<String, Value>,
     /// Path after the base URL, with any query.
     path: String,
 }
+
+/// The body fields set by [`OpenAiEmbeddings`] itself.
+const OWN_FIELDS: [&str; 4] = ["model", "input", "encoding_format", "dimensions"];
 
 #[derive(Serialize)]
 struct WireRequest<'a> {
@@ -30,6 +36,8 @@ struct WireRequest<'a> {
     encoding_format: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     dimensions: Option<u32>,
+    #[serde(flatten)]
+    extra: &'a Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -76,7 +84,7 @@ impl OpenAiEmbeddings {
     }
 
     pub(crate) fn from_parts(http: HttpClient, model: String, path: String) -> Self {
-        Self { http, model, dimensions: None, path }
+        Self { http, model, dimensions: None, extra: Map::new(), path }
     }
 
     /// Asks for shorter vectors, if the model supports it.
@@ -86,12 +94,27 @@ impl OpenAiEmbeddings {
         self
     }
 
+    /// Adds a field to every request body, as LangChain's `model_kwargs`
+    /// does, such as `user`. Fields set here are refused, as are
+    /// `dimensions` (use [`with_dimensions`](Self::with_dimensions)).
+    pub fn with_body_field(mut self, name: impl Into<String>, value: Value) -> Result<Self> {
+        let name = name.into();
+        if OWN_FIELDS.contains(&name.as_str()) {
+            return Err(Error::InvalidInput(format!(
+                "Parameters {{'{name}'}} should be specified explicitly. Instead they were passed in as part of `model_kwargs` parameter."
+            )));
+        }
+        self.extra.insert(name, value);
+        Ok(self)
+    }
+
     async fn embed_batch(&self, input: &[String]) -> Result<Vec<Vec<f32>>> {
         let body = WireRequest {
             model: &self.model,
             input,
             encoding_format: "float",
             dimensions: self.dimensions,
+            extra: &self.extra,
         };
         let mut response: WireResponse = self.http.post_json(&self.path, &body).await?;
         response.data.sort_by_key(|item| item.index);

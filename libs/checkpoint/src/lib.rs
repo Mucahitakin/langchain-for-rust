@@ -17,8 +17,8 @@ pub use cache::{
 pub use checkpoint::{
     CHECKPOINT_VERSION, ChannelVersions, Checkpoint, CheckpointConfig, CheckpointMetadata,
     CheckpointSaver, CheckpointTuple, ERROR, INTERRUPT, InMemorySaver, Interrupt, ListOptions,
-    NO_WRITES, PendingWrite, PruneStrategy, RESUME, SCHEDULED, Source, TASKS, Task, TaskProgress,
-    ThreadKey, get_checkpoint_metadata, iso_now, next_version, uuid6, write_index,
+    NO_WRITES, NULL_TASK_ID, PendingWrite, PruneStrategy, RESUME, SCHEDULED, Source, TASKS, Task,
+    TaskProgress, ThreadKey, get_checkpoint_metadata, iso_now, next_version, uuid6, write_index,
 };
 pub use serializer::{JsonPlusSerializer, JsonSerializer, Serializer};
 pub use store::{

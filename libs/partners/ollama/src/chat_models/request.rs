@@ -15,7 +15,7 @@ pub(super) struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<WireTool<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    format: Option<&'a Value>,
+    format: Option<Cow<'a, Value>>,
     options: Options<'a>,
     stream: bool,
 }
@@ -61,18 +61,22 @@ struct WireCall<'a> {
 
 impl<'a> WireRequest<'a> {
     pub fn new(model: &'a str, request: &'a ChatRequest, stream: bool) -> Result<Self> {
+        // Ollama cannot force a tool call: like `ChatOllama.bind_tools`, a
+        // forced choice is ignored and the tools are sent.
         let tools: &[ToolDefinition] = match &request.tool_choice {
-            None | Some(ToolChoice::Auto) => &request.tools,
             Some(ToolChoice::None) => &[],
-            Some(_) => {
-                return Err(Error::InvalidInput("Ollama cannot force a tool call".into()));
-            }
+            _ => &request.tools,
         };
         Ok(Self {
             model,
             messages: request.messages.iter().map(wire_message).collect::<Result<_>>()?,
             tools: tools.iter().map(|function| WireTool { r#type: "function", function }).collect(),
-            format: request.output_schema.as_ref().map(|s| &s.schema),
+            // `format="json"` for JSON mode, else the schema.
+            format: match &request.output_schema {
+                Some(schema) => Some(Cow::Borrowed(&schema.schema)),
+                None if request.json_mode => Some(Cow::Owned(Value::String("json".into()))),
+                None => None,
+            },
             options: Options {
                 num_predict: request.max_tokens,
                 temperature: request.temperature,
@@ -116,13 +120,21 @@ fn wire_message(message: &Message) -> Result<WireMessage<'_>> {
             let text = if result.is_error { format!("Error: {text}").into() } else { text };
             WireMessage { tool_name: Some(&result.name), images, ..plain("tool", text) }
         }
+        Message::Remove(_) => {
+            return Err(Error::InvalidInput(
+                "a RemoveMessage cannot be sent to a chat model".into(),
+            ));
+        }
     })
 }
 
 /// The text blocks joined by line breaks.
 fn joined_text(blocks: &[ContentBlock]) -> Cow<'_, str> {
     let mut texts = blocks.iter().filter_map(|block| match block {
-        ContentBlock::Text { text } => Some(text.as_str()),
+        ContentBlock::Text { text, .. } => Some(text.as_str()),
+        // A refusal is model output with no Ollama input form; it is left out
+        // (LangChain v1 content keeps refusals out of `message.content`).
+        ContentBlock::Refusal(_) => None,
         _ => None,
     });
     match (texts.next(), texts.next()) {

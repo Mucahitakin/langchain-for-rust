@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::FileTools;
-use crate::backends::Run;
+use crate::backends::{FileOperationError, Run};
 use crate::permissions::glob;
 use crate::{Access, Operation, VirtualPath};
 
@@ -148,21 +148,47 @@ fn shorten(line: &str) -> String {
 }
 
 impl FileTools {
+    /// Python's `_filter_paths_by_permission` with `_is_denied`: only paths
+    /// denied by name or by the name they resolve to are left out, and those
+    /// that cannot be resolved. Calls reaching what a rule asks about were
+    /// approved before they got here.
     fn allowed(&self, operation: Operation, path: &VirtualPath) -> bool {
-        self.permissions.check(operation, path) == Access::Allow
+        if self.permissions.is_empty() {
+            return true;
+        }
+        let denied = |path: &VirtualPath| self.permissions.check(operation, path) == Access::Deny;
+        !denied(path) && self.backend.real_path(path).is_ok_and(|real| !denied(&real))
     }
 
-    /// Calls that need approval were approved before they got here.
+    /// Python's `_permission_error`: the path and the name it resolves to
+    /// must not be denied. Calls that need approval were approved before
+    /// they got here.
     fn refuse_denied(&self, operation: Operation, path: &VirtualPath) -> Result<()> {
-        match self.permissions.check(operation, path) {
-            Access::Deny => Err(Error::Tool(format!("access to {path} is not permitted"))),
-            Access::Allow | Access::Ask => Ok(()),
+        let name = match operation {
+            Operation::Read => "read",
+            Operation::Write => "write",
+        };
+        if self.permissions.check(operation, path) == Access::Deny {
+            return Err(Error::Tool(format!("Error: permission denied for {name} on {path}")));
         }
+        if self.permissions.is_empty() {
+            return Ok(());
+        }
+        // Python's `_resolved_permission_error`.
+        let Ok(real) = self.backend.real_path(path) else {
+            return Err(Error::Tool(format!("Error: cannot resolve {path}")));
+        };
+        if real != *path && self.permissions.check(operation, &real) == Access::Deny {
+            return Err(Error::Tool(format!(
+                "Error: permission denied for {name} on {path} (resolves to {real})"
+            )));
+        }
+        Ok(())
     }
 
     async fn existing(&self, path: &VirtualPath, run: Run<'_>) -> Result<String> {
         let content = self.backend.read(path, run).await?;
-        content.ok_or_else(|| Error::Tool(format!("there is no file {path}")))
+        content.ok_or_else(|| not_found(path))
     }
 
     pub(super) async fn ls(&self, args: Ls, run: Run<'_>) -> Result<ToolOutput> {
@@ -193,11 +219,16 @@ impl FileTools {
         #[cfg(not(feature = "pdf"))]
         let content = self.existing(&path, run).await?;
         if content.is_empty() {
-            return Ok("the file is empty".to_owned().into());
+            // Python's `EMPTY_CONTENT_WARNING`.
+            return Ok("System reminder: File exists but has empty contents".to_owned().into());
         }
         let mut lines = content.lines().enumerate().skip(args.offset).peekable();
         if lines.peek().is_none() {
-            return Err(Error::Tool("the file has fewer lines than `offset`".into()));
+            let total = content.lines().count();
+            return Err(Error::Tool(format!(
+                "Error: Line offset {} exceeds file length ({total} lines)",
+                args.offset
+            )));
         }
         let mut page = Page::default();
         for _ in 0..args.limit {
@@ -219,7 +250,7 @@ impl FileTools {
     async fn read_pdf(&self, path: &VirtualPath, run: Run<'_>) -> Result<String> {
         use langchain_document_loaders::{PdfLoader, load_async};
         let bytes = self.backend.read_bytes(path, run).await?;
-        let bytes = bytes.ok_or_else(|| Error::Tool(format!("there is no file {path}")))?;
+        let bytes = bytes.ok_or_else(|| not_found(path))?;
         let pages = load_async(PdfLoader::from_bytes(bytes))
             .await
             .map_err(|e| Error::Tool(format!("the PDF could not be read: {e}")))?;
@@ -241,7 +272,7 @@ impl FileTools {
     ) -> Result<ToolOutput> {
         let task_id = run.context.task_id().to_owned();
         let bytes = self.backend.read_bytes(path, run).await?;
-        let bytes = bytes.ok_or_else(|| Error::Tool(format!("there is no file {path}")))?;
+        let bytes = bytes.ok_or_else(|| not_found(path))?;
         let image = sniffed(media_type);
         let max = if image { MAX_IMAGE_BYTES } else { MAX_MEDIA_BYTES };
         if bytes.len() > max {
@@ -278,47 +309,62 @@ impl FileTools {
     pub(super) async fn write_file(&self, args: WriteFile, run: Run<'_>) -> Result<ToolOutput> {
         let path = file(&args.file_path)?;
         self.refuse_denied(Operation::Write, &path)?;
-        let update = self.backend.write(&path, args.content, false, run).await?;
-        Ok(ToolOutput::from(format!("created {path}")).with_update(update))
+        // As in Python, an existing file is replaced.
+        let update = self.backend.write(&path, args.content, true, run).await?;
+        Ok(ToolOutput::from(format!("Updated file {path}")).with_update(update))
     }
 
     pub(super) async fn edit_file(&self, args: EditFile, run: Run<'_>) -> Result<ToolOutput> {
         let path = file(&args.file_path)?;
-        // The outcome of an edit reveals content.
-        self.refuse_denied(Operation::Read, &path)?;
+        // As in Python, only writing is checked.
         self.refuse_denied(Operation::Write, &path)?;
-        if args.old_string.is_empty() || args.old_string == args.new_string {
-            return Err(Error::Tool("`old_string` is empty or the same as `new_string`".into()));
-        }
         let content = self.existing(&path, run).await?;
-        let count = content.matches(&args.old_string).count();
-        match count {
-            0 => return Err(Error::Tool("`old_string` does not occur in the file".into())),
-            2.. if !args.replace_all => {
-                return Err(Error::Tool(format!(
-                    "`old_string` occurs {count} times; include more text or set `replace_all`"
-                )));
-            }
-            _ => {}
-        }
-        let content = content.replace(&args.old_string, &args.new_string);
+        let (content, count) =
+            replace_string(&content, &args.old_string, &args.new_string, args.replace_all)
+                .map_err(Error::Tool)?;
         let update = self.backend.write(&path, content, true, run).await?;
-        Ok(ToolOutput::from(format!("replaced {count} in {path}")).with_update(update))
+        Ok(ToolOutput::from(format!(
+            "Successfully replaced {count} instance(s) of the string in '{path}'"
+        ))
+        .with_update(update))
     }
 
     pub(super) async fn delete(&self, args: Delete, run: Run<'_>) -> Result<ToolOutput> {
         let path = file(&args.file_path)?;
-        self.refuse_denied(Operation::Write, &path)?;
-        // Approval covers the path that was shown, not everything below it.
-        let files = self.backend.files(&path, MAX_FILES, run).await?;
-        let below = files.iter().filter(|file| **file != path);
-        if files.len() >= MAX_FILES
-            || below.into_iter().any(|file| !self.allowed(Operation::Write, file))
-        {
-            return Err(Error::Tool("the directory is too large or has protected files".into()));
+        // Python's `_delete_target_may_have_descendants`: only a path the
+        // backend confirms to be a plain file has nothing below it. Its
+        // listing of a file is the file alone, never so for a directory.
+        let has_descendants = !self.permissions.is_empty()
+            && self.backend.files(&path, 1, run).await? != std::slice::from_ref(&path);
+        // Python's `_delete_permission_error`. Rules asking for approval were
+        // checked before the call, for the whole subtree.
+        let patterns = self.permissions.delete_deny_patterns(&path, has_descendants);
+        if !patterns.is_empty() {
+            return Err(Error::Tool(format!(
+                "Error: permission denied for write on {path} (matches deny rule(s): {})",
+                patterns.join(", ")
+            )));
         }
-        let update = self.backend.delete(&path, run).await?;
-        Ok(ToolOutput::from(format!("deleted {path}")).with_update(update))
+        // The name it resolves to, a link itself included.
+        if !self.permissions.is_empty() {
+            let Ok(real) = self.backend.real_path(&path) else {
+                return Err(Error::Tool(format!("Error: cannot resolve {path}")));
+            };
+            if real != path
+                && !self.permissions.delete_deny_patterns(&real, has_descendants).is_empty()
+            {
+                return Err(Error::Tool(format!(
+                    "Error: permission denied for write on {path} (resolves to {real})"
+                )));
+            }
+        }
+        let update = match self.backend.delete(&path, run).await {
+            Err(error) if FileOperationError::of(&error) == FileOperationError::FileNotFound => {
+                return Err(Error::Tool(format!("Error: File '{path}' not found")));
+            }
+            other => other?,
+        };
+        Ok(ToolOutput::from(format!("Deleted {path}")).with_update(update))
     }
 
     /// Readable files below a directory, filtered by a pattern.
@@ -387,6 +433,58 @@ impl FileTools {
         }
         Ok(page.finish(complete, "no matches").into())
     }
+}
+
+/// Python's error for a missing file, `Error: File '...' not found`.
+fn not_found(path: &VirtualPath) -> Error {
+    Error::Tool(format!("Error: File '{path}' not found"))
+}
+
+/// Python's `EMPTY_OLD_STRING_ERROR`.
+const EMPTY_OLD_STRING_ERROR: &str =
+    "Error: old_string cannot be empty. Provide the exact text to replace.";
+
+/// Python's `perform_string_replacement`: the new content and the number of
+/// replacements, or the error text for the model.
+fn replace_string(
+    content: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> std::result::Result<(String, usize), String> {
+    if old.is_empty() {
+        return Err(EMPTY_OLD_STRING_ERROR.to_owned());
+    }
+    let occurrences = content.matches(old).count();
+    if occurrences == 0 {
+        // A trailing newline the file lacks at its end.
+        if let Some(stripped) = old.strip_suffix('\n')
+            && !stripped.is_empty()
+            && content.ends_with(stripped)
+        {
+            let count = content.matches(stripped).count();
+            if count == 1 {
+                return Err("Error: old_string ends with a newline, but the file does not end \
+                            with a newline. Retry with the trailing newline removed from \
+                            old_string (and from new_string if it also ends with a newline)."
+                    .to_owned());
+            }
+            return Err(format!(
+                "Error: old_string ends with a newline, but the file does not end with a \
+                 newline. With the trailing newline removed, old_string would appear {count} \
+                 times in the file. Retry with the trailing newline removed and add surrounding \
+                 context so the match is unique."
+            ));
+        }
+        return Err(format!("Error: String not found in file: '{old}'"));
+    }
+    if occurrences > 1 && !replace_all {
+        return Err(format!(
+            "Error: String '{old}' appears {occurrences} times in file. Use replace_all=True to \
+             replace all instances, or provide a more specific string with surrounding context."
+        ));
+    }
+    Ok((content.replace(old, new), occurrences))
 }
 
 /// A path that can be a file.

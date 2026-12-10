@@ -39,6 +39,7 @@ langchain-cohere = { workspace = true, optional = true }
 langchain-community = { workspace = true, optional = true }
 langchain-core.workspace = true
 langchain-deepseek = { workspace = true, optional = true }
+langchain-http.workspace = true
 langchain-document-loaders = { workspace = true, optional = true }
 langchain-google-genai = { workspace = true, optional = true }
 langchain-google-vertexai = { workspace = true, optional = true }

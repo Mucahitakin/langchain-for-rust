@@ -4,6 +4,9 @@ mod request;
 mod response;
 
 use async_trait::async_trait;
+use langchain_core::language_models::{
+    StructuredOutputMethod, StructuredOutputStyle, StructuredToolChoice,
+};
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Result};
 use langchain_http::{HttpClient, HttpConfig, chunk_stream, decode_lines};
 
@@ -36,6 +39,19 @@ impl ChatOllama {
 impl ChatModel for ChatOllama {
     fn provider(&self) -> &str {
         PROVIDER
+    }
+
+    /// `ChatOllama.with_structured_output`: JSON schema by default (the
+    /// `format` field), function calling with the schema's tool named (which
+    /// Ollama does not force), JSON mode as `format="json"`; `strict` dropped.
+    fn structured_output_style(&self, _request: &ChatRequest) -> StructuredOutputStyle {
+        StructuredOutputStyle {
+            default_method: StructuredOutputMethod::JsonSchema,
+            tool_choice: StructuredToolChoice::Named,
+            json_mode: Some(StructuredOutputMethod::JsonMode),
+            json_schema: Some(StructuredOutputMethod::JsonSchema),
+            ..StructuredOutputStyle::LANGCHAIN_CORE
+        }
     }
 
     fn model_name(&self) -> &str {

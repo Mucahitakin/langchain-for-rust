@@ -16,6 +16,7 @@
 //! [`ChatModel::supports_native_structured_output`]: langchain_core::ChatModel::supports_native_structured_output
 
 mod chat_models;
+mod profiles;
 
 pub use chat_models::{ChatGroq, ReasoningFormat};
 pub use langchain_openai::{HttpConfig, reasoning_text};
@@ -37,5 +38,22 @@ const COMPAT: Compatibility = Compatibility {
     media_types: langchain_openai::IMAGE_MEDIA_TYPES,
     // Its LangChain integration does not copy prompt cache breakpoints.
     prompt_cache_breakpoints: false,
+    // `ChatGroq.with_structured_output`: the tool named in `tool_choice`, no
+    // `parallel_tool_calls`, and `strict` only for JSON schema, where
+    // `strict=true` counts only on the models that take it (see `ChatGroq`).
+    structured_output: langchain_core::language_models::StructuredOutputStyle {
+        default_method: langchain_core::language_models::StructuredOutputMethod::FunctionCalling,
+        parallel_tool_calls: None,
+        strict_tools: false,
+        strict_schema: true,
+        openai_response_format: false,
+        strict_rejected_with_json_mode: false,
+        openai_refusals: false,
+        ..langchain_core::language_models::StructuredOutputStyle::OPENAI
+    },
+    schema_strict: None,
+    // Its LangChain integration converts v1 content itself and sends no
+    // refusal parts.
+    refusal_parts: false,
     ..Compatibility::openai()
 };

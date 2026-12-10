@@ -9,7 +9,7 @@ use langchain::agents::middleware::{Middleware, ModelRequest, NextModel, NextToo
 use langchain::{AiMessage, ChatModel, Error, Result};
 
 /// Built-in middleware that a profile can leave out, by name.
-pub const MIDDLEWARE_NAMES: [&str; 10] = [
+pub const MIDDLEWARE_NAMES: [&str; 11] = [
     "filesystem",
     "subagents",
     "summarization",
@@ -20,6 +20,7 @@ pub const MIDDLEWARE_NAMES: [&str; 10] = [
     "todo_list",
     "anthropic_prompt_caching",
     "unsupported_content",
+    "model_refusal",
 ];
 
 /// Settings of the built-in `general-purpose` subagent. Unset fields keep the
@@ -39,10 +40,10 @@ pub struct GeneralPurposeSubAgent {
 /// matches. Register one with [`register_harness_profile`].
 #[derive(Clone, Default)]
 pub struct HarnessProfile {
-    /// Replaces the built-in instructions. Your own instructions still come
-    /// first.
+    /// Comes after your own instructions in the main agent and replaces the
+    /// prompt of subagents, like Python's `base_system_prompt`.
     pub base_system_prompt: Option<String>,
-    /// Comes at the end of the instructions of every agent.
+    /// Comes after the base prompt of every agent, after a blank line.
     pub system_prompt_suffix: Option<String>,
     /// Tools the model is not offered, whoever adds them.
     pub excluded_tools: BTreeSet<String>,
@@ -96,6 +97,17 @@ impl HarnessProfile {
         Ok(())
     }
 
+    /// Python's `_apply_profile_prompt`: `base_system_prompt` replaces
+    /// `base`, and `system_prompt_suffix` follows after a blank line.
+    pub(crate) fn apply_prompt(&self, base: &str) -> String {
+        let prompt = self.base_system_prompt.as_deref().unwrap_or(base);
+        match &self.system_prompt_suffix {
+            Some(suffix) if prompt.is_empty() => suffix.clone(),
+            Some(suffix) => format!("{prompt}\n\n{suffix}"),
+            None => prompt.to_owned(),
+        }
+    }
+
     /// Whether a built-in middleware is left out.
     pub(crate) fn excludes(&self, name: &str) -> bool {
         self.excluded_middleware.iter().any(|excluded| normalize(excluded) == name)
@@ -142,32 +154,13 @@ pub fn harness_profile_for(model: &dyn ChatModel) -> HarnessProfile {
     profile
 }
 
-/// Puts text at the very end of the system prompt.
-pub(crate) struct SystemSuffix(pub(crate) String);
-
-#[async_trait]
-impl Middleware for SystemSuffix {
-    fn hooks(&self) -> langchain::agents::middleware::Hooks {
-        langchain::agents::middleware::Hooks::NONE
-    }
-
-    async fn wrap_model_call(
-        &self,
-        mut request: ModelRequest,
-        next: NextModel<'_>,
-    ) -> Result<AiMessage> {
-        request.system.push(self.0.clone());
-        next.run(request).await
-    }
-}
-
 /// Hides tools from the model and refuses calls of them.
 pub(crate) struct ExcludedTools(pub(crate) BTreeSet<String>);
 
 #[async_trait]
 impl Middleware for ExcludedTools {
     fn hooks(&self) -> langchain::agents::middleware::Hooks {
-        langchain::agents::middleware::Hooks::NONE
+        langchain::agents::middleware::Hooks::NONE.with_wrap_tool_call()
     }
 
     async fn wrap_model_call(

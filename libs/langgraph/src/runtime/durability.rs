@@ -21,11 +21,12 @@ use tokio::sync::{Notify, watch};
 pub enum Durability {
     /// Each write finishes before the run goes on. A crash loses at most the
     /// step that was running.
-    #[default]
     Sync,
     /// Writes happen in the background, in order, while the next step runs.
     /// The run waits for them before it returns, and fails if one fails. A
-    /// crash can lose the last few steps.
+    /// crash can lose the last few steps. The default, as in Python
+    /// (`durability="async"`).
+    #[default]
     Async,
     /// Only the last checkpoint of the run is written, together with the
     /// progress of its tasks, when the run ends: finished, interrupted,
@@ -73,6 +74,9 @@ fn same_graph(a: &CheckpointConfig, b: &CheckpointConfig) -> bool {
 #[derive(Default)]
 struct Queue {
     writes: VecDeque<Write>,
+    /// Taken from `writes` and being written. Kept here so that a drain
+    /// that was dropped halfway leaves it to the next one.
+    in_flight: Option<Arc<Write>>,
     /// Writes ever queued, compared with those done when flushing.
     queued: u64,
     closed: bool,
@@ -193,29 +197,61 @@ impl Writer {
     }
 
     /// Does the writes until the run is closed. Runs next to the run itself.
+    ///
+    /// Dropping it halfway loses nothing: a write it had started is done
+    /// again by the next drain, as are the ones still queued.
     pub async fn drain(&self) -> Result<()> {
         loop {
             let (next, closed) = {
                 let mut queue = self.lock();
                 let ready = queue.closed || self.mode == Durability::Async;
-                (if ready { queue.writes.pop_front() } else { None }, queue.closed)
+                let next = match queue.in_flight.clone() {
+                    Some(write) => Some(write),
+                    None if ready => queue.writes.pop_front().map(Arc::new),
+                    None => None,
+                };
+                queue.in_flight.clone_from(&next);
+                (next, queue.closed)
             };
             match next {
                 Some(write) => {
                     let mut done = 1;
-                    if let Err(error) = write.apply(&*self.saver).await {
-                        let mut queue = self.lock();
+                    let result = write.apply(&*self.saver).await;
+                    let mut queue = self.lock();
+                    queue.in_flight = None;
+                    if let Err(error) = result {
                         queue.failed = true;
                         queue.error.get_or_insert(error);
                         // Later writes may depend on this one; drop them.
                         done += queue.writes.len() as u64;
                         queue.writes.clear();
                     }
+                    drop(queue);
                     self.written.send_modify(|written| *written += done);
                 }
                 None if closed => return self.check(),
                 None => self.wake.notified().await,
             }
         }
+    }
+
+    /// Writes what is left in the background, for a run that was dropped
+    /// before it ended: Python's loop waits for its checkpointer writes on
+    /// exit, also when the run is cancelled. Needs a Tokio runtime; without
+    /// one the writes are lost.
+    pub fn finish_in_background(self: &Arc<Self>) {
+        self.close();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(
+                "a dropped run could not finish its checkpoint writes: no Tokio runtime"
+            );
+            return;
+        };
+        let writer = Arc::clone(self);
+        runtime.spawn(async move {
+            if let Err(error) = writer.drain().await {
+                tracing::warn!(%error, "a dropped run failed to finish its checkpoint writes");
+            }
+        });
     }
 }

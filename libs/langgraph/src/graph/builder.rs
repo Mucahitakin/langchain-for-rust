@@ -2,16 +2,15 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use langchain_core::utils::RetryPolicy;
 use langchain_core::{Error, Result};
 use langgraph_checkpoint::{Cache, CheckpointSaver, Store};
 
-use super::{END, Graph, Inner, START, State};
+use super::{END, Graph, Inner, RetryPolicy, START, State};
 use crate::runtime::{Command, Context, Route, StreamTransformerFactory};
 
 type NodeFn<S> = dyn Fn(Arc<S>, Context) -> BoxFuture<'static, Result<Command<<S as State>::Update>>>
@@ -19,11 +18,12 @@ type NodeFn<S> = dyn Fn(Arc<S>, Context) -> BoxFuture<'static, Result<Command<<S
     + Sync;
 
 /// How a node runs. Build it with the methods below.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct NodeOptions {
-    /// Retries of retryable errors. Off by default.
-    pub retry: RetryPolicy,
+    /// Retry policies, Python `retry_policy`: the first one whose `retry_on`
+    /// accepts an error decides. Empty by default: one attempt.
+    pub retry: Vec<RetryPolicy>,
     /// Longest one attempt may take.
     pub timeout: Option<Duration>,
     /// Wait until no other node is scheduled, as the last step of a fan-out.
@@ -32,22 +32,27 @@ pub struct NodeOptions {
     pub cache: Option<CachePolicy>,
 }
 
-impl Default for NodeOptions {
-    fn default() -> Self {
-        Self { retry: RetryPolicy::none(), timeout: None, defer: false, cache: None }
-    }
-}
-
 impl NodeOptions {
     /// Default options: one attempt, no time limit, no cache.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Retries retryable errors.
+    /// Retries failures with `retry`, Python `retry_policy=RetryPolicy(...)`.
+    /// A policy of LangChain's core
+    /// ([`langchain_core::utils::RetryPolicy`]) is converted; see
+    /// [`RetryPolicy`]'s `From` implementation.
     #[must_use]
-    pub fn retry(mut self, retry: RetryPolicy) -> Self {
-        self.retry = retry;
+    pub fn retry(mut self, retry: impl Into<RetryPolicy>) -> Self {
+        self.retry = vec![retry.into()];
+        self
+    }
+
+    /// Retries failures with the first of `policies` whose `retry_on`
+    /// accepts the error, Python `retry_policy=[...]`.
+    #[must_use]
+    pub fn retry_policies(mut self, policies: impl IntoIterator<Item = RetryPolicy>) -> Self {
+        self.retry = policies.into_iter().collect();
         self
     }
 
@@ -65,8 +70,9 @@ impl NodeOptions {
         self
     }
 
-    /// Caches results in the graph's [`CompileOptions::cache`], or in memory
-    /// for the life of the compiled graph when it has none.
+    /// Caches results in the graph's [`CompileOptions::cache`] (for a task,
+    /// in that of its entrypoint). Like Python, nothing is cached when the
+    /// graph was compiled without a cache.
     #[must_use]
     pub fn cache(mut self, policy: CachePolicy) -> Self {
         self.cache = Some(policy);
@@ -166,8 +172,9 @@ pub struct CompileOptions {
     /// Long-term memory offered to nodes.
     pub store: Option<Arc<dyn Store>>,
     /// Keeps results of nodes with a [`CachePolicy`], Python
-    /// `compile(cache=...)`. Without it they are kept in memory for the life
-    /// of the compiled graph, at most 1024 entries.
+    /// `compile(cache=...)`. Without it nothing is cached, as in Python. Nested
+    /// graphs use their own cache; [tasks](crate::func::Task) use that of the
+    /// graph or entrypoint that calls them.
     pub cache: Option<Arc<dyn Cache>>,
     /// Pause before these nodes. Ignored when the graph runs inside another.
     pub interrupt_before: Vec<String>,
@@ -318,9 +325,8 @@ impl<S: State> StateGraph<S> {
                 edges: self.edges,
                 joins: self.joins,
                 handlers: self.handlers,
-                cache: options.cache.clone().unwrap_or_else(super::memory_cache),
+                cache: options.cache.clone(),
                 options,
-                running: Mutex::default(),
                 input_values: true,
             }))),
         }

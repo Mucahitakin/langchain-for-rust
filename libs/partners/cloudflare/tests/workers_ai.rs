@@ -514,3 +514,22 @@ async fn ai_search_sends_options_and_maps_chunks() {
         }})
     );
 }
+
+#[tokio::test]
+async fn repeated_stream_usage_is_counted_once() {
+    let server = MockServer::start().await;
+    let sse = concat!(
+        "data: {\"response\": \"a\", \"usage\": {\"prompt_tokens\": 3, \"completion_tokens\": 1}}\n\n",
+        "data: {\"response\": \"b\", \"usage\": {\"prompt_tokens\": 3, \"completion_tokens\": 2}}\n\n",
+        "data: {\"response\": \"\", \"usage\": {\"prompt_tokens\": 3, \"completion_tokens\": 2}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let message =
+        collect(&chat(&server, LLAMA), &ChatRequest::new(vec![Message::human("q")])).await;
+    let usage = message.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens, usage.total_tokens), (3, 2, 5));
+}

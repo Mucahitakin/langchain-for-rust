@@ -108,6 +108,7 @@ async fn calls_tools_and_sends_the_raw_parts_back() {
             content_blocks: Vec::new(),
             is_error: false,
             artifact: None,
+            ..ToolMessage::default()
         }),
     ])
     .with_tools(vec![tool]);

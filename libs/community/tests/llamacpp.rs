@@ -86,3 +86,37 @@ async fn embeds() {
     let embeddings = LlamaCppEmbeddings::with_config("local", None, config(&server)).unwrap();
     check_embeddings(&embeddings, &server, "local").await;
 }
+
+#[tokio::test]
+async fn structured_output_matches_chat_llama_cpp() {
+    use langchain_core::language_models::StructuredOutputMethod as M;
+    let server = serve("/v1/chat/completions", None, structured_reply()).await;
+    let model: std::sync::Arc<dyn ChatModel> = std::sync::Arc::new(model(&server));
+    // Only function calling, with the tool named in `tool_choice`.
+    let (parsed, body) = structured_call(model.clone(), &server, None, None).await.unwrap();
+    assert_eq!(parsed, json!({"a": 1}));
+    assert_eq!(body["tool_choice"], json!({"type": "function", "function": {"name": "A"}}));
+    assert!(body.get("parallel_tool_calls").is_none());
+    // `with_structured_output` takes no `method` or `strict`: any is an
+    // unsupported argument, checked before sending.
+    let sent_before = server.received_requests().await.unwrap().len();
+    let unsupported = |error: Error| match error {
+        Error::InvalidInput(message) => message,
+        other => panic!("{other:?}"),
+    };
+    for method in [M::FunctionCalling, M::JsonMode, M::JsonSchema] {
+        let error = structured_call(model.clone(), &server, Some(method), None).await.unwrap_err();
+        assert_eq!(
+            unsupported(error),
+            format!("Received unsupported arguments {{'method': '{}'}}", method.as_str())
+        );
+    }
+    let error = structured_call(model.clone(), &server, None, Some(true)).await.unwrap_err();
+    assert_eq!(unsupported(error), "Received unsupported arguments {'strict': True}");
+    let error = structured_call(model, &server, Some(M::JsonMode), Some(false)).await.unwrap_err();
+    assert_eq!(
+        unsupported(error),
+        "Received unsupported arguments {'method': 'json_mode', 'strict': False}"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), sent_before);
+}

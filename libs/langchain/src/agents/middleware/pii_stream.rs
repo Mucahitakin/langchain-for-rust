@@ -154,7 +154,7 @@ impl PiiStreamTransformer {
     /// A complete block: its text and tool call arguments.
     fn block(&self, block: &mut ContentBlock) -> Result<()> {
         match block {
-            ContentBlock::Text { text } => self.redact(text),
+            ContentBlock::Text { text, .. } => self.redact(text),
             ContentBlock::ToolCall(call) => self.value(&mut call.args),
             ContentBlock::InvalidToolCall { args, .. } => self.redact(args),
             ContentBlock::Provider { data, .. } => self.value(data),
@@ -170,6 +170,7 @@ impl PiiStreamTransformer {
             Message::Human { content, .. } => content.iter_mut().try_for_each(|b| self.block(b)),
             Message::Ai(reply) => reply.content.iter_mut().try_for_each(|b| self.block(b)),
             Message::Tool(result) => self.tool_result(result),
+            Message::Remove(_) => Ok(()),
         }
     }
 

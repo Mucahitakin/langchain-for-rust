@@ -1,0 +1,268 @@
+//! The messages reducer, LangGraph's `langgraph.graph.message`.
+
+use std::collections::{HashMap, HashSet};
+
+use langchain_core::utils::uuid4;
+use langchain_core::{Error, Message, RemoveMessage, Result};
+
+/// Id of a [`RemoveMessage`] that removes every message before it,
+/// LangGraph's `REMOVE_ALL_MESSAGES`.
+pub const REMOVE_ALL_MESSAGES: &str = "__remove_all__";
+
+/// A [`Message::Remove`] that clears the conversation: in an update, every
+/// message before it (in state and earlier in the update) is dropped, and
+/// the messages after it are what remains.
+pub fn remove_all_messages() -> Message {
+    Message::Remove(RemoveMessage::new(REMOVE_ALL_MESSAGES))
+}
+
+/// Merges two lists of messages, updating existing messages by id: LangGraph's
+/// `add_messages` reducer.
+///
+/// - Messages without an id, in `left` and in `right`, get a random UUID
+///   (Python's `str(uuid.uuid4())`); an empty id is kept, as in Python.
+/// - If `right` holds a [`RemoveMessage`] whose id is [`REMOVE_ALL_MESSAGES`],
+///   the result is the messages of `right` after the last such one; nothing
+///   else is merged.
+/// - Otherwise a message of `right` whose id is already in the list replaces
+///   that message in place, and any other is appended.
+/// - A [`RemoveMessage`] removes the message with its id. Removing an id
+///   that is in neither list is an [`Error::InvalidInput`], like Python's
+///   `ValueError`. A message added again after its removal in the same
+///   `right` is kept.
+///
+/// The result never contains a [`Message::Remove`].
+pub fn add_messages(left: Vec<Message>, right: Vec<Message>) -> Result<Vec<Message>> {
+    let mut left = left;
+    add_messages_into(&mut left, right)?;
+    Ok(left)
+}
+
+/// [`add_messages`] that changes `left` in place, for [`State::apply`]
+/// implementations. On error `left` keeps its messages (with ids assigned).
+///
+/// [`State::apply`]: crate::State::apply
+pub fn add_messages_into(left: &mut Vec<Message>, right: Vec<Message>) -> Result<()> {
+    let mut right = right;
+    for message in left.iter_mut() {
+        ensure_id(message);
+    }
+    let mut remove_all = None;
+    for (index, message) in right.iter_mut().enumerate() {
+        ensure_id(message);
+        if matches!(message, Message::Remove(m) if m.id == REMOVE_ALL_MESSAGES) {
+            remove_all = Some(index);
+        }
+    }
+    if let Some(index) = remove_all {
+        *left = right.split_off(index + 1);
+        return Ok(());
+    }
+
+    // Check removals first, so that an error leaves `left` as it was.
+    let mut known: HashSet<&str> = left.iter().filter_map(Message::id).collect();
+    for message in &right {
+        let id = message.id().unwrap_or_default();
+        if matches!(message, Message::Remove(_)) {
+            if !known.contains(id) {
+                return Err(Error::InvalidInput(format!(
+                    "Attempting to delete a message with an ID that doesn't exist ('{id}')"
+                )));
+            }
+        } else {
+            known.insert(id);
+        }
+    }
+
+    let mut by_id: HashMap<String, usize> = left
+        .iter()
+        .enumerate()
+        .filter_map(|(index, m)| m.id().map(|id| (id.to_owned(), index)))
+        .collect();
+    let mut to_remove: HashSet<String> = HashSet::new();
+    for message in right {
+        let id = message.id().unwrap_or_default().to_owned();
+        let is_removal = matches!(message, Message::Remove(_));
+        match by_id.get(&id) {
+            Some(_) if is_removal => {
+                to_remove.insert(id);
+            }
+            Some(&index) => {
+                to_remove.remove(&id);
+                left[index] = message;
+            }
+            None => {
+                by_id.insert(id, left.len());
+                left.push(message);
+            }
+        }
+    }
+    if !to_remove.is_empty() {
+        left.retain(|m| m.id().is_none_or(|id| !to_remove.contains(id)));
+    }
+    Ok(())
+}
+
+/// Python's `if m.id is None: m.id = str(uuid.uuid4())`: only a missing id
+/// is replaced; an empty one is kept, as is the id of a [`RemoveMessage`],
+/// which always has one.
+fn ensure_id(message: &mut Message) {
+    if message.id().is_none() {
+        message.set_id(Some(uuid4()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use langchain_core::AiMessage;
+
+    use super::*;
+
+    fn human(text: &str, id: &str) -> Message {
+        Message::human(text).with_id(id)
+    }
+
+    fn ai(text: &str, id: &str) -> Message {
+        Message::ai(text).with_id(id)
+    }
+
+    // The cases of LangGraph's tests/test_messages.py.
+
+    #[test]
+    fn add_single_message() {
+        let left = vec![human("Hello", "1")];
+        let right = vec![ai("Hi there!", "2")];
+        assert_eq!(
+            add_messages(left, right).unwrap(),
+            vec![human("Hello", "1"), ai("Hi there!", "2")]
+        );
+    }
+
+    #[test]
+    fn add_multiple_messages() {
+        let left = vec![human("Hello", "1")];
+        let right = vec![ai("Hi there!", "2"), Message::system("System message").with_id("3")];
+        assert_eq!(
+            add_messages(left, right).unwrap(),
+            vec![
+                human("Hello", "1"),
+                ai("Hi there!", "2"),
+                Message::system("System message").with_id("3")
+            ]
+        );
+    }
+
+    #[test]
+    fn update_existing_message() {
+        let left = vec![human("Hello", "1")];
+        let right = vec![human("Hello again", "1")];
+        assert_eq!(add_messages(left, right).unwrap(), vec![human("Hello again", "1")]);
+    }
+
+    #[test]
+    fn missing_ids_are_assigned() {
+        let left = vec![Message::human("Hello")];
+        let right = vec![Message::ai("Hi there!")];
+        let result = add_messages(left, right).unwrap();
+        assert_eq!(result.len(), 2);
+        assert!(result.iter().all(|m| m.id().is_some_and(|id| id.len() == 36)));
+        assert_ne!(result[0].id(), result[1].id());
+    }
+
+    #[test]
+    fn empty_ids_are_kept() {
+        // Python assigns an id only when it is `None`; `""` is an id, so a
+        // later message with it replaces the earlier one.
+        let merged = add_messages(vec![human("a", "")], vec![ai("b", "")]).unwrap();
+        assert_eq!(merged, vec![ai("b", "")]);
+        let mut fresh = Message::human("c");
+        fresh.set_id(None);
+        let merged = add_messages(vec![], vec![fresh]).unwrap();
+        assert!(merged[0].id().is_some_and(|id| !id.is_empty()));
+    }
+
+    #[test]
+    fn remove_message() {
+        let left = vec![human("Hello", "1"), ai("Hi there!", "2")];
+        let right = vec![Message::remove("2")];
+        assert_eq!(add_messages(left, right).unwrap(), vec![human("Hello", "1")]);
+    }
+
+    #[test]
+    fn duplicate_remove_message() {
+        let left = vec![human("Hello", "1"), ai("Hi there!", "2")];
+        let right = vec![Message::remove("2"), Message::remove("2")];
+        assert_eq!(add_messages(left, right).unwrap(), vec![human("Hello", "1")]);
+    }
+
+    #[test]
+    fn remove_nonexistent_message() {
+        let left = vec![human("Hello", "1")];
+        let error = add_messages(left, vec![Message::remove("2")]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Attempting to delete a message with an ID that doesn't exist"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn mixed_operations() {
+        let left = vec![human("Hello", "1"), ai("Hi there!", "2")];
+        let right = vec![human("Updated hello", "1"), Message::remove("2"), ai("New message", "3")];
+        assert_eq!(
+            add_messages(left, right).unwrap(),
+            vec![human("Updated hello", "1"), ai("New message", "3")]
+        );
+    }
+
+    #[test]
+    fn empty_inputs() {
+        assert_eq!(add_messages(vec![], vec![]).unwrap(), vec![]);
+        let result = add_messages(vec![], vec![human("Hello", "1")]).unwrap();
+        assert_eq!(result, vec![human("Hello", "1")]);
+        let result = add_messages(vec![human("Hello", "1")], vec![]).unwrap();
+        assert_eq!(result, vec![human("Hello", "1")]);
+    }
+
+    #[test]
+    fn non_list_input_and_removal_then_re_add() {
+        let left = vec![human("Hello", "1")];
+        let right = vec![Message::remove("1"), human("Back", "1")];
+        assert_eq!(add_messages(left, right).unwrap(), vec![human("Back", "1")]);
+        // A message added and removed in the same update.
+        let right = vec![ai("tmp", "9"), Message::remove("9")];
+        assert_eq!(add_messages(vec![human("a", "1")], right).unwrap(), vec![human("a", "1")]);
+    }
+
+    #[test]
+    fn remove_all() {
+        let left = vec![human("Hello", "1"), ai("Hi there!", "2")];
+        let right = vec![remove_all_messages()];
+        assert_eq!(add_messages(left.clone(), right).unwrap(), vec![]);
+
+        let right = vec![ai("Lost", "3"), remove_all_messages(), human("Kept", "4")];
+        assert_eq!(add_messages(left.clone(), right).unwrap(), vec![human("Kept", "4")]);
+
+        // Python uses the last REMOVE_ALL_MESSAGES of the update.
+        let right = vec![
+            remove_all_messages(),
+            human("Lost", "5"),
+            remove_all_messages(),
+            human("Kept", "6"),
+        ];
+        assert_eq!(add_messages(left, right).unwrap(), vec![human("Kept", "6")]);
+    }
+
+    #[test]
+    fn replacement_keeps_position_and_type_can_change() {
+        let left = vec![human("a", "1"), ai("b", "2"), human("c", "3")];
+        let right = vec![Message::Ai(AiMessage { id: Some("1".into()), ..AiMessage::new("x") })];
+        let result = add_messages(left, right).unwrap();
+        assert_eq!(result.iter().map(Message::text).collect::<Vec<_>>(), ["x", "b", "c"]);
+        assert!(matches!(result[0], Message::Ai(_)));
+    }
+}

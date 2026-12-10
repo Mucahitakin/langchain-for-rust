@@ -10,7 +10,8 @@ use serde_json::Value;
 
 use super::{
     BoxRunnable, Dict, Join, ParallelMap, PickKeys, Pipe, RunnableAssign, RunnablePick,
-    RunnableWithFallbacks, RunnableWithListeners, WithFallback, WithRetry, WithTimeout,
+    RunnableRetry, RunnableWithFallbacks, RunnableWithListeners, WithFallback, WithRetry,
+    WithTimeout,
 };
 use crate::Result;
 use crate::utils::RetryPolicy;
@@ -50,8 +51,20 @@ pub trait RunnableExt: Runnable + Sized {
         Join::new(self, other)
     }
 
-    /// Retries retryable errors. Do not wrap steps with side effects.
-    fn with_retry(self, policy: RetryPolicy) -> WithRetry<Self> {
+    /// Retries every error up to three attempts in all, with tenacity's
+    /// exponential backoff and jitter: Python's `with_retry()` with its
+    /// defaults. Configure it with [`RunnableRetry`]'s builders
+    /// (`retry_if_exception_type`, `stop_after_attempt`, ...). Do not wrap
+    /// steps with side effects.
+    fn with_retry(self) -> RunnableRetry<Self> {
+        RunnableRetry::new(self)
+    }
+
+    /// Retries [retryable](crate::Error::is_retryable) errors with `policy`,
+    /// waiting what the provider asks for (`Retry-After`) as the HTTP
+    /// clients do. Not a Python API; see [`with_retry`](Self::with_retry)
+    /// for Python's. Do not wrap steps with side effects.
+    fn with_retry_policy(self, policy: RetryPolicy) -> WithRetry<Self> {
         WithRetry::new(self, policy)
     }
 
@@ -115,6 +128,23 @@ pub trait RunnableExt: Runnable + Sized {
         stream::iter(inputs.into_iter().map(|input| self.invoke(input)))
             .buffered(max_concurrency.max(1))
             .collect()
+    }
+
+    /// Runs many inputs with at most `max_concurrency` in flight and yields
+    /// each result as soon as it is ready, with the index of its input.
+    /// Python's `batch_as_completed(..., return_exceptions=True)`; stop at
+    /// the first error to get `return_exceptions=False`.
+    fn batch_as_completed(
+        &self,
+        inputs: Vec<Self::Input>,
+        max_concurrency: usize,
+    ) -> BoxStream<'_, (usize, Result<Self::Output>)> {
+        stream::iter(inputs.into_iter().enumerate().map(|(index, input)| {
+            let call = self.invoke(input);
+            async move { (index, call.await) }
+        }))
+        .buffer_unordered(max_concurrency.max(1))
+        .boxed()
     }
 
     /// Erases the concrete type.

@@ -23,22 +23,10 @@ use super::shell_policy::{ExecutionPolicy, Launch, Limits, SHELL_TEMP_PREFIX};
 use super::{Hook, Middleware};
 use crate::agents::{AgentState, AgentTool, ToolOutput, ToolRuntime};
 
-/// Enough to find and start programs, but no credentials.
-const ENVIRONMENT: [&str; 13] = [
-    "PATH",
-    "HOME",
-    "USER",
-    "LANG",
-    "TMPDIR",
-    "TEMP",
-    "TMP",
-    "SystemRoot",
-    "SystemDrive",
-    "ComSpec",
-    "PATHEXT",
-    "USERPROFILE",
-    "PSModulePath",
-];
+/// What Windows itself needs in the environment of a program: without
+/// `SystemRoot`, `cmd.exe` and PowerShell cannot load system libraries and
+/// fail to start. Elsewhere nothing is needed.
+const PLATFORM_ENVIRONMENT: &[&str] = if cfg!(windows) { &["SystemRoot"] } else { &[] };
 
 /// Python's `DEFAULT_TOOL_DESCRIPTION`.
 const DEFAULT_TOOL_DESCRIPTION: &str = "Execute a shell command inside a persistent session. \
@@ -90,12 +78,16 @@ const CARRY: usize = 128;
 /// start programs that outlive the run. Text the agent reads can steer it into
 /// running harmful commands.
 ///
-/// Therefore, unlike in Python, every command needs approval, through
-/// [`AgentBuilder::approver`](crate::agents::AgentBuilder::approver) or
-/// [`approve_by_interrupt`](crate::agents::AgentBuilder::approve_by_interrupt);
-/// without either, commands are denied. Only a few environment variables
-/// (enough to find programs, none with credentials) are passed on unless you
-/// ask for more. [`allowed_commands`](Self::allowed_commands) is a best-effort
+/// As in Python, commands run without approval; ask for it with
+/// [`with_approval`](Self::with_approval), or name the tool in
+/// [`AgentBuilder::approve_tools`](crate::agents::AgentBuilder::approve_tools)
+/// (LangChain's `HumanInTheLoopMiddleware`). As in Python, which passes
+/// `env=self._environment or {}`, the shell gets only the variables set with
+/// [`env`](Self::env): no `PATH`, `HOME`, or credentials of this process
+/// (shells such as `bash` then use a default `PATH` of their own). On
+/// Windows `SystemRoot` is passed on as well, since Windows programs cannot
+/// start without it. [`inherit_env`](Self::inherit_env) passes the whole
+/// environment instead. [`allowed_commands`](Self::allowed_commands) is a best-effort
 /// filter, not a security boundary, and redaction rules only change what the
 /// model sees, after the command has run.
 #[derive(Clone)]
@@ -134,7 +126,8 @@ impl Default for Shell {
 
 impl Shell {
     /// A shell on the host in a temporary directory, with Python's limits (30
-    /// seconds per command, 100 lines of output) and approval required.
+    /// seconds per command, 100 lines of output), running commands without
+    /// approval as Python does.
     pub fn new() -> Self {
         let config = Config {
             policy: ExecutionPolicy::default(),
@@ -149,7 +142,7 @@ impl Shell {
             inherit_env: false,
             env: BTreeMap::new(),
             allowed_commands: None,
-            approval: true,
+            approval: false,
             timeout: None,
             max_output_bytes: None,
         };
@@ -308,10 +301,19 @@ impl Shell {
         self.change(|config| config.max_output_bytes = Some(Some(bytes)))
     }
 
-    /// Runs commands without approval. Only for shells that cannot do harm.
+    /// Runs commands without approval, the default, as in Python.
     #[must_use]
     pub fn without_approval(self) -> Self {
         self.change(|config| config.approval = false)
+    }
+
+    /// Requires approval of every command, through
+    /// [`AgentBuilder::approver`](crate::agents::AgentBuilder::approver) or
+    /// [`approve_by_interrupt`](crate::agents::AgentBuilder::approve_by_interrupt);
+    /// without either, commands are denied. A bare restart needs none.
+    #[must_use]
+    pub fn with_approval(self) -> Self {
+        self.change(|config| config.approval = true)
     }
 
     /// The limits in force.
@@ -1202,7 +1204,7 @@ fn environment(config: &Config) -> Vec<(OsString, OsString)> {
     let mut all: Vec<(OsString, OsString)> = if config.inherit_env {
         std::env::vars_os().collect()
     } else {
-        ENVIRONMENT
+        PLATFORM_ENVIRONMENT
             .iter()
             .filter_map(|key| Some((OsString::from(key), std::env::var_os(key)?)))
             .collect()
@@ -1416,10 +1418,40 @@ mod tests {
         Spec {
             launch,
             workspace: workspace.to_owned(),
-            env: environment(&Shell::new().config),
+            // The shell gets no `PATH` unless given one, as in Python; PowerShell
+            // also needs `PATHEXT` to find `cmd`.
+            env: environment(&with_path(Shell::new()).config),
             dialect: dialect(&shell[0]),
             limits: Limits::default(),
         }
+    }
+
+    fn with_path(mut shell: Shell) -> Shell {
+        for name in ["PATH", "PATHEXT"] {
+            if let Ok(value) = std::env::var(name) {
+                shell = shell.env(name, value);
+            }
+        }
+        shell
+    }
+
+    #[test]
+    fn the_environment_is_empty_like_python_s_but_for_what_windows_needs() {
+        let keys: Vec<OsString> =
+            environment(&Shell::new().config).into_iter().map(|(key, _)| key).collect();
+        let expected: Vec<OsString> = PLATFORM_ENVIRONMENT
+            .iter()
+            .filter(|key| std::env::var_os(key).is_some())
+            .map(OsString::from)
+            .collect();
+        assert_eq!(keys, expected);
+        assert!(cfg!(windows) || keys.is_empty());
+        let keys: Vec<OsString> = environment(&Shell::new().env("A", "1").config)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        assert!(keys.contains(&OsString::from("A")));
+        assert!(!keys.contains(&OsString::from("PATH")));
     }
 
     #[tokio::test]

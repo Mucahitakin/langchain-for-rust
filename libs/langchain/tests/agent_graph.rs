@@ -59,6 +59,10 @@ impl Middleware for Probe {
         self.name.into()
     }
 
+    fn can_jump_to(&self, _: HookKind) -> Vec<Jump> {
+        if self.end_before_model { vec![Jump::End] } else { Vec::new() }
+    }
+
     fn hooks(&self) -> Hooks {
         self.hooks
     }
@@ -226,7 +230,7 @@ async fn without_middleware_or_tools_only_the_model_runs() {
 fn built_in_middleware_has_python_s_names() {
     let model: Arc<dyn ChatModel> = fake(vec![]);
     let pii = Pii::new(PiiKind::Email, PiiStrategy::Redact).unwrap();
-    let limit = ToolCallLimit { tool: Some("echo".into()), per_run: Some(1), per_thread: None };
+    let limit = ToolCallLimit { tool: Some("echo".into()), per_run: Some(1), ..Default::default() };
     assert_eq!(Summarization::new(Arc::clone(&model), 100).name(), "SummarizationMiddleware");
     assert_eq!(pii.name(), "PIIMiddleware[email]");
     assert_eq!(limit.name(), "ToolCallLimitMiddleware[echo]");

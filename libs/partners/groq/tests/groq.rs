@@ -86,6 +86,7 @@ async fn calls_tools_without_message_names() {
             content_blocks: Vec::new(),
             is_error: false,
             artifact: None,
+            ..ToolMessage::default()
         }),
     ])
     .with_tools(vec![ToolDefinition {
@@ -188,4 +189,47 @@ async fn media_blocks_go_as_openai_content_parts() {
     let (user, tool) = send_media(blocks).await;
     assert_eq!(user, expected);
     assert_eq!(tool, expected);
+}
+
+/// The `response_format` sent for JSON schema with `strict` on `model`.
+async fn json_schema_format(model: &str, strict: Option<bool>) -> Value {
+    use langchain_core::language_models::{
+        StructuredOutputMethod, StructuredOutputOptions, StructuredSchema, with_structured_output,
+    };
+    use langchain_core::runnables::Runnable;
+    let reply = json!({"id": "r", "model": model, "choices": [{"index": 0,
+        "message": {"role": "assistant", "content": "{\"a\": 1}"}, "finish_reason": "stop"}]});
+    let server = MockServer::start().await;
+    Mock::given(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+        .mount(&server)
+        .await;
+    let chat = ChatGroq::with_config(model, &KEY.into(), HttpConfig::new(server.uri())).unwrap();
+    let schema = json!({"title": "A", "type": "object",
+        "properties": {"a": {"type": "integer"}}, "required": ["a"]});
+    let options =
+        StructuredOutputOptions { method: Some(StructuredOutputMethod::JsonSchema), strict };
+    let structured = with_structured_output::<Value>(
+        std::sync::Arc::new(chat),
+        StructuredSchema::from_value(schema).unwrap(),
+        options,
+    )
+    .unwrap();
+    structured.invoke(vec![Message::human("h")]).await.unwrap();
+    sent(&server).await["response_format"].clone()
+}
+
+#[tokio::test]
+async fn json_schema_ignores_only_strict_true_on_other_models() {
+    // `strict=True` is ignored: no `strict`, and the schema is not closed.
+    let format = json_schema_format("llama-3.3-70b-versatile", Some(true)).await;
+    assert!(format["json_schema"].get("strict").is_none(), "{format}");
+    assert!(format["json_schema"]["schema"].get("additionalProperties").is_none());
+    // An explicit `false` is kept.
+    let format = json_schema_format("llama-3.3-70b-versatile", Some(false)).await;
+    assert_eq!(format["json_schema"]["strict"], false);
+    // The models that take it get `strict=True` and a closed schema.
+    let format = json_schema_format("openai/gpt-oss-20b", Some(true)).await;
+    assert_eq!(format["json_schema"]["strict"], true);
+    assert_eq!(format["json_schema"]["schema"]["additionalProperties"], false);
 }

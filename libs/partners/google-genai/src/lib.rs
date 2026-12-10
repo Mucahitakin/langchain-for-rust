@@ -16,6 +16,7 @@
 
 mod chat_models;
 mod embeddings;
+mod profiles;
 
 /// The Gemini wire format, for other endpoints that serve it, such as
 /// Vertex AI (`langchain-google-vertexai`).
@@ -41,7 +42,7 @@ pub mod gemini {
     }
 }
 
-pub use chat_models::ChatGoogleGenerativeAi;
+pub use chat_models::{ChatGoogleGenerativeAi, ThinkingLevel};
 pub use embeddings::{GoogleGenerativeAiEmbeddings, TaskType};
 pub use langchain_http::HttpConfig;
 

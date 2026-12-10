@@ -98,3 +98,34 @@ async fn token_embeddings_are_rejected_and_endpoints_work() {
     let error = embeddings.embed_query("x").await.unwrap_err();
     assert!(matches!(&error, Error::Parse(m) if m.contains("token embeddings")), "{error}");
 }
+
+#[tokio::test]
+async fn structured_output_matches_chat_hugging_face() {
+    use langchain_core::language_models::StructuredOutputMethod as M;
+    let server = serve("/chat/completions", Some(KEY), structured_reply()).await;
+    let model: std::sync::Arc<dyn ChatModel> = std::sync::Arc::new(model(&server));
+    // Function calling by default; `strict` is dropped and no
+    // `parallel_tool_calls` is sent.
+    let (parsed, body) = structured_call(model.clone(), &server, None, Some(true)).await.unwrap();
+    assert_eq!(parsed, json!({"a": 1}));
+    assert_eq!(body["tool_choice"], json!({"type": "function", "function": {"name": "A"}}));
+    assert!(body.get("parallel_tool_calls").is_none());
+    assert!(body["tools"][0]["function"].get("strict").is_none());
+    // JSON schema: `{"type": "json_object", "schema": convert_to_json_schema(schema)}`.
+    let (_, body) =
+        structured_call(model.clone(), &server, Some(M::JsonSchema), None).await.unwrap();
+    assert_eq!(body["response_format"], json!({"type": "json_object", "schema": schema_a()}));
+    let (_, body) = structured_call(model.clone(), &server, Some(M::JsonMode), None).await.unwrap();
+    assert_eq!(body["response_format"], json!({"type": "json_object"}));
+    // A typed schema is refused for function calling before sending, as
+    // Python raises `NotImplementedError`; JSON schema takes it.
+    let sent_before = server.received_requests().await.unwrap().len();
+    let error = structured_call_typed(model.clone(), &server, None, None).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        Error::InvalidInput("Pydantic schema is not supported for function calling".into())
+            .to_string()
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), sent_before);
+    structured_call_typed(model, &server, Some(M::JsonSchema), None).await.unwrap();
+}

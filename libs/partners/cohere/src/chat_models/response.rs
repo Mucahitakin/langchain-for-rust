@@ -57,11 +57,11 @@ impl WireUsage {
             let billed = self.billed_units.as_ref().and_then(pick);
             to_count(seen.or(billed))
         };
-        Usage {
-            input_tokens: count(|t| t.input_tokens),
-            output_tokens: count(|t| t.output_tokens),
-            cached_input_tokens: to_count(self.cached_tokens),
+        let mut usage = Usage::new(count(|t| t.input_tokens), count(|t| t.output_tokens));
+        if self.cached_tokens.is_some() {
+            usage.input_token_details.cache_read = Some(to_count(self.cached_tokens));
         }
+        usage
     }
 }
 
@@ -129,6 +129,7 @@ impl WireResponse {
             stop_reason: self.finish_reason.map(stop_reason),
             usage: self.usage.map(|u| u.total()),
             name: None,
+            ..AiMessage::default()
         }
     }
 }

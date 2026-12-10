@@ -12,7 +12,7 @@ enum Part {
     Human(PromptTemplate),
     Ai(PromptTemplate),
     Placeholder { name: String, optional: bool },
-    Fixed(Message),
+    Fixed(Box<Message>),
     FewShot(Box<FewShotChatMessagePromptTemplate>),
 }
 
@@ -56,7 +56,7 @@ impl ChatPromptTemplate {
     /// Adds a message used exactly as given.
     #[must_use]
     pub fn message(self, message: Message) -> Self {
-        self.with(Part::Fixed(message))
+        self.with(Part::Fixed(Box::new(message)))
     }
 
     /// Inserts example conversations. Python puts a
@@ -122,11 +122,18 @@ fn format_part(part: &Part, args: &PromptArgs, out: &mut Vec<Message>) -> Result
         Part::System(t) => out.push(Message::system(t.format(args)?)),
         Part::Human(t) => out.push(Message::human(t.format(args)?)),
         Part::Ai(t) => out.push(Message::ai(t.format(args)?)),
-        Part::Fixed(message) => out.push(message.clone()),
+        Part::Fixed(message) => out.push((**message).clone()),
         Part::Placeholder { name, optional } => match args.messages.get(name) {
             Some(messages) => out.extend_from_slice(messages),
             None if *optional => {}
-            None => return Err(Error::Template(format!("missing messages `{name}`"))),
+            None => {
+                // Python's `_validate_input` raises this with
+                // `INVALID_PROMPT_INPUT`.
+                return Err(Error::Template(crate::error::create_message(
+                    &format!("missing messages `{name}`"),
+                    crate::ErrorCode::InvalidPromptInput,
+                )));
+            }
         },
         Part::FewShot(examples) => out.extend(examples.format_messages(args)?),
     }

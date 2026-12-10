@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::content::{ContentBlock, join_text};
 
@@ -46,6 +46,13 @@ pub struct ToolMessage {
     /// Data kept with the result but never sent to the model, LangChain's
     /// `artifact` (from tools with `response_format="content_and_artifact"`).
     pub artifact: Option<Value>,
+    /// Identifier of the message itself, LangChain's `id` (not the tool
+    /// call's).
+    pub id: Option<String>,
+    /// Extra provider payload, LangChain's `additional_kwargs`.
+    pub additional_kwargs: Map<String, Value>,
+    /// Response metadata, LangChain's `response_metadata`.
+    pub response_metadata: Map<String, Value>,
 }
 
 impl ToolMessage {
@@ -130,7 +137,7 @@ impl ToolMessage {
         }
         let mut changed = false;
         for block in &mut self.content_blocks {
-            if let ContentBlock::Text { text } = block
+            if let ContentBlock::Text { text, .. } = block
                 && let Some(new) = edit(text)?
             {
                 *text = new;
@@ -161,6 +168,12 @@ struct WireToolMessage {
     is_error: bool,
     #[serde(default)]
     artifact: Option<Value>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    additional_kwargs: Map<String, Value>,
+    #[serde(default)]
+    response_metadata: Map<String, Value>,
 }
 
 impl From<WireToolMessage> for ToolMessage {
@@ -170,6 +183,9 @@ impl From<WireToolMessage> for ToolMessage {
             name: wire.name,
             is_error: wire.is_error,
             artifact: wire.artifact,
+            id: wire.id,
+            additional_kwargs: wire.additional_kwargs,
+            response_metadata: wire.response_metadata,
             ..Self::default()
         };
         match wire.content {
@@ -187,6 +203,12 @@ struct WireToolMessageRef<'a> {
     is_error: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     artifact: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    additional_kwargs: &'a Map<String, Value>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    response_metadata: &'a Map<String, Value>,
 }
 
 impl Serialize for ToolMessage {
@@ -202,6 +224,9 @@ impl Serialize for ToolMessage {
             content,
             is_error: self.is_error,
             artifact: self.artifact.as_ref(),
+            id: self.id.as_deref(),
+            additional_kwargs: &self.additional_kwargs,
+            response_metadata: &self.response_metadata,
         }
         .serialize(serializer)
     }

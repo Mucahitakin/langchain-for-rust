@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use langchain_core::tools::{ToolDefinition, ToolLimits, visible_error};
+use langchain_core::tools::{ToolDefinition, ToolLimits};
 use langchain_core::{
     ChatModel, ChatRequest, ContentBlock, Message, Result, StopReason, ToolCall, ToolMessage,
 };
@@ -13,41 +13,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::Instrument;
 
-use super::approval::{self, ApprovalMode, DecisionKind};
-use super::middleware::{Hook, Jump, Middleware, ModelRequest, NextModel, NextTool, ToolRequest};
-use super::structured::{Judgement, RESPONSE_KEY, RETRIES_KEY, Structured, stored};
+use super::approval::{Approval, ApprovalMode, DecisionKind};
+use super::middleware::{
+    Executed, HookKind as Kind, Invalid, Jump, Middleware, ModelRequest, NextModel, NextTool,
+    ToolRequest,
+};
+use super::structured::{RESPONSE_KEY, StructuredSetup, stored};
 use super::{
-    AgentLimits, AgentState, AgentTool, AgentUpdate, Counters, Decision, Finish, ToolOutput,
-    ToolRuntime,
+    AgentLimits, AgentState, AgentTool, AgentUpdate, Counters, Finish, ToolOutput, ToolRuntime,
 };
 
 const MODEL: &str = "model";
 const TOOLS: &str = "tools";
-/// Data key a tool sets to end the run after its step, Python's `jump_to`.
+/// Data key of Python's ephemeral `jump_to`: written by the step that jumps,
+/// seen by that step's edge and by the next step, then cleared.
 pub(crate) const JUMP_KEY: &str = "jump_to";
-/// Name of the node that asks people to approve tool calls, after Python's
-/// `HumanInTheLoopMiddleware`, which does it there.
-pub(crate) const APPROVAL: &str = "HumanInTheLoopMiddleware";
-
-/// Which hook a middleware node runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    BeforeAgent,
-    BeforeModel,
-    AfterModel,
-    AfterAgent,
-}
-
-impl Kind {
-    fn suffix(self) -> &'static str {
-        match self {
-            Self::BeforeAgent => "before_agent",
-            Self::BeforeModel => "before_model",
-            Self::AfterModel => "after_model",
-            Self::AfterAgent => "after_agent",
-        }
-    }
-}
+/// Data key a tool sets to end the run after its step (see
+/// [`ToolOutput::goto`](super::ToolOutput::goto)); cleared by the next step.
+pub(crate) const TOOL_END_KEY: &str = "__tool_end";
 
 /// The nodes of an agent, laid out as Python's `create_agent` does: a node
 /// `"{name}.{hook}"` for each hook of each middleware that has it (see
@@ -59,35 +42,54 @@ pub(crate) struct Layout {
     /// Middleware with each hook, by index, in the order they were added.
     before_agent: Vec<usize>,
     before_model: Vec<usize>,
-    /// `None` is the approval node, the outermost.
-    after_model: Vec<Option<usize>>,
+    after_model: Vec<usize>,
     after_agent: Vec<usize>,
     tools: bool,
 }
 
 impl Layout {
-    /// Fails, as Python does, when two middleware share a name.
+    /// Fails, as Python does, when two middleware share a name, and, as
+    /// Python's graph fails to compile, when the edge of a hook may lead to
+    /// the tools of an agent without a tools node. The last `after_model`
+    /// hook to run has such an edge only without tools and without
+    /// structured-output tools (Python's `model_to_model` edge has none).
     pub fn new(
         middleware: &[Arc<dyn Middleware>],
-        approval: &ApprovalMode,
         tools: bool,
+        structured_tools: bool,
     ) -> Result<Self> {
         let mut layout = Self { tools, ..Self::default() };
-        if matches!(approval, ApprovalMode::Interrupt(_)) {
-            layout.after_model.push(None);
-        }
         let mut seen = std::collections::BTreeSet::new();
-        if !layout.after_model.is_empty() {
-            seen.insert(APPROVAL.to_owned());
-        }
         for (index, middleware) in middleware.iter().enumerate() {
             let name = middleware.name();
             if !seen.insert(name.clone()) {
-                return Err(langchain_core::Error::Config(format!(
-                    "Please remove duplicate middleware instances: two are named `{name}`."
-                )));
+                return Err(langchain_core::Error::Config(
+                    "Please remove duplicate middleware instances.".into(),
+                ));
             }
             let hooks = middleware.hooks();
+            let has = [
+                (Kind::BeforeAgent, hooks.before_agent),
+                (Kind::BeforeModel, hooks.before_model),
+                (Kind::AfterModel, hooks.after_model),
+                (Kind::AfterAgent, hooks.after_agent),
+            ];
+            // The first middleware with `after_model` has the loop's exit
+            // edge, which is not a middleware edge with tools or structured
+            // tools.
+            let loop_exit = |kind: Kind| {
+                kind == Kind::AfterModel && layout.after_model.is_empty() && structured_tools
+            };
+            if !tools
+                && has.iter().any(|(kind, has)| {
+                    *has && !loop_exit(*kind)
+                        && middleware.can_jump_to(*kind).contains(&Jump::Tools)
+                })
+            {
+                return Err(langchain_core::Error::Config(
+                    "Found edge ending at unknown node `tools`".into(),
+                ));
+            }
             if hooks.before_agent {
                 layout.before_agent.push(index);
             }
@@ -95,7 +97,7 @@ impl Layout {
                 layout.before_model.push(index);
             }
             if hooks.after_model {
-                layout.after_model.push(Some(index));
+                layout.after_model.push(index);
             }
             if hooks.after_agent {
                 layout.after_agent.push(index);
@@ -105,30 +107,30 @@ impl Layout {
         Ok(layout)
     }
 
-    fn node(&self, kind: Kind, index: Option<usize>) -> String {
-        let name = index.and_then(|index| self.names.get(index)).map_or(APPROVAL, String::as_str);
-        format!("{name}.{}", kind.suffix())
+    fn node(&self, kind: Kind, index: usize) -> String {
+        let name = self.names.get(index).map_or("", String::as_str);
+        format!("{name}.{}", kind.as_str())
     }
 
     /// Every node, for interrupts before and after them.
     pub fn nodes(&self) -> Vec<String> {
         let mut nodes: Vec<String> = Vec::new();
-        nodes.extend(self.before_agent.iter().map(|i| self.node(Kind::BeforeAgent, Some(*i))));
-        nodes.extend(self.before_model.iter().map(|i| self.node(Kind::BeforeModel, Some(*i))));
+        nodes.extend(self.before_agent.iter().map(|i| self.node(Kind::BeforeAgent, *i)));
+        nodes.extend(self.before_model.iter().map(|i| self.node(Kind::BeforeModel, *i)));
         nodes.push(MODEL.to_owned());
         nodes.extend(self.after_model.iter().rev().map(|i| self.node(Kind::AfterModel, *i)));
         if self.tools {
             nodes.push(TOOLS.to_owned());
         }
-        nodes.extend(self.after_agent.iter().rev().map(|i| self.node(Kind::AfterAgent, Some(*i))));
+        nodes.extend(self.after_agent.iter().rev().map(|i| self.node(Kind::AfterAgent, *i)));
         nodes
     }
 
     /// Where a run starts: the first `before_agent`, `before_model`, or the model.
     fn entry(&self) -> String {
         match (self.before_agent.first(), self.before_model.first()) {
-            (Some(first), _) => self.node(Kind::BeforeAgent, Some(*first)),
-            (None, Some(first)) => self.node(Kind::BeforeModel, Some(*first)),
+            (Some(first), _) => self.node(Kind::BeforeAgent, *first),
+            (None, Some(first)) => self.node(Kind::BeforeModel, *first),
             (None, None) => MODEL.to_owned(),
         }
     }
@@ -137,7 +139,7 @@ impl Layout {
     /// to the model goes.
     fn loop_entry(&self) -> String {
         match self.before_model.first() {
-            Some(first) => self.node(Kind::BeforeModel, Some(*first)),
+            Some(first) => self.node(Kind::BeforeModel, *first),
             None => MODEL.to_owned(),
         }
     }
@@ -146,7 +148,7 @@ impl Layout {
     /// middleware that has one, which runs first, or the end.
     fn exit(&self) -> String {
         match self.after_agent.last() {
-            Some(last) => self.node(Kind::AfterAgent, Some(*last)),
+            Some(last) => self.node(Kind::AfterAgent, *last),
             None => END.to_owned(),
         }
     }
@@ -156,11 +158,11 @@ impl Layout {
     fn after(&self, kind: Kind, position: usize) -> String {
         match kind {
             Kind::BeforeAgent => match self.before_agent.get(position + 1) {
-                Some(next) => self.node(kind, Some(*next)),
+                Some(next) => self.node(kind, *next),
                 None => self.loop_entry(),
             },
             Kind::BeforeModel => match self.before_model.get(position + 1) {
-                Some(next) => self.node(kind, Some(*next)),
+                Some(next) => self.node(kind, *next),
                 None => MODEL.to_owned(),
             },
             // The first one, which runs last, routes itself.
@@ -169,7 +171,7 @@ impl Layout {
                 None => MODEL.to_owned(),
             },
             Kind::AfterAgent => match position.checked_sub(1) {
-                Some(next) => self.node(kind, Some(self.after_agent[next])),
+                Some(next) => self.node(kind, self.after_agent[next]),
                 None => END.to_owned(),
             },
         }
@@ -185,18 +187,22 @@ impl Layout {
 /// Everything the steps need.
 pub(crate) struct Parts {
     pub model: Arc<dyn ChatModel>,
-    pub system: Vec<String>,
+    /// The agent's system message, Python's `system_message`.
+    pub system: Option<Message>,
     pub tools: BTreeMap<String, Arc<dyn AgentTool>>,
+    /// Names of the tools in the order Python's `ToolNode.tools_by_name`
+    /// keeps: the middleware's, then the agent's own.
+    pub tool_order: Vec<String>,
     pub definitions: Vec<ToolDefinition>,
     pub tool_limits: ToolLimits,
     pub middleware: Vec<Arc<dyn Middleware>>,
+    /// Who approves the calls that need approval, unless middleware does.
     pub approval: ApprovalMode,
     /// Tools that always need approval, whatever they say themselves.
     pub approve_tools: BTreeMap<String, Vec<DecisionKind>>,
     pub limits: AgentLimits,
-    pub structured: Structured,
-    /// Tools that give the structured answer, if the strategy uses tools.
-    pub response_tools: Vec<ToolDefinition>,
+    /// The agent's structured output.
+    pub structured: StructuredSetup,
     /// The declared type of the run's context, with its name.
     pub context_schema: Option<(std::any::TypeId, &'static str)>,
     /// The agent's name, set on every reply of the model.
@@ -210,15 +216,11 @@ pub(crate) struct Parts {
 #[serde(rename_all = "snake_case")]
 enum ToolTask {
     /// Checked and approved.
-    Run {
-        call: ToolCall,
-        /// Told to the model together with the result.
-        note: Option<String>,
-    },
-    /// To be approved first, through a per-call interrupt.
-    Review { call: ToolCall, allowed: Vec<DecisionKind> },
+    Run { call: ToolCall },
     /// Not to be run.
-    Answer(ToolMessage),
+    Answer(Box<ToolMessage>),
+    /// Nothing to run: Python's `ToolNode` given a reply without calls.
+    Nothing,
 }
 
 type Step = Result<Command<AgentUpdate>>;
@@ -226,14 +228,15 @@ type Step = Result<Command<AgentUpdate>>;
 pub(super) fn build(parts: Parts, options: CompileOptions) -> Result<Graph<AgentState>> {
     let direct: BTreeMap<String, bool> =
         parts.tools.iter().map(|(name, tool)| (name.clone(), tool.return_direct())).collect();
+    let structured = parts.structured.clone();
     let layout = parts.layout.clone();
     let parts = Arc::new(parts);
     let mut graph = StateGraph::new();
     let hooks = [
-        (Kind::BeforeAgent, layout.before_agent.iter().copied().map(Some).collect::<Vec<_>>()),
-        (Kind::BeforeModel, layout.before_model.iter().copied().map(Some).collect()),
+        (Kind::BeforeAgent, layout.before_agent.clone()),
+        (Kind::BeforeModel, layout.before_model.clone()),
         (Kind::AfterModel, layout.after_model.clone()),
-        (Kind::AfterAgent, layout.after_agent.iter().copied().map(Some).collect()),
+        (Kind::AfterAgent, layout.after_agent.clone()),
     ];
     for (kind, slots) in hooks {
         for (position, index) in slots.into_iter().enumerate() {
@@ -270,7 +273,11 @@ pub(super) fn build(parts: Parts, options: CompileOptions) -> Result<Graph<Agent
             .add_conditional_edges(
                 TOOLS,
                 move |state: &AgentState| {
-                    if tools_end_run(state, &direct) { exit.clone() } else { loop_entry.clone() }
+                    if tools_end_run(state, &direct, &structured) {
+                        exit.clone()
+                    } else {
+                        loop_entry.clone()
+                    }
                 },
                 destinations,
             );
@@ -278,11 +285,17 @@ pub(super) fn build(parts: Parts, options: CompileOptions) -> Result<Graph<Agent
     graph.compile_with(options)
 }
 
-/// Whether the run ends after the tools step: a tool asked to end it, or
-/// every call of the last reply that was answered by a known tool went to a
-/// tool that answers directly (`return_direct`).
-fn tools_end_run(state: &AgentState, direct: &BTreeMap<String, bool>) -> bool {
-    if state.data.get(JUMP_KEY).is_some_and(|jump| !jump.is_null()) {
+/// Whether the run ends after the tools step, Python's `tools_to_model`
+/// edge: a tool asked to end it, every call of the last reply that was
+/// answered by a known tool went to a tool that answers directly
+/// (`return_direct`), or a structured-output tool has a result that is not
+/// an error.
+fn tools_end_run(
+    state: &AgentState,
+    direct: &BTreeMap<String, bool>,
+    structured: &StructuredSetup,
+) -> bool {
+    if state.data.get(TOOL_END_KEY).is_some_and(|end| !end.is_null()) {
         return true;
     }
     let Some(at) = state.messages.iter().rposition(|m| matches!(m, Message::Ai(_))) else {
@@ -307,7 +320,12 @@ fn tools_end_run(state: &AgentState, direct: &BTreeMap<String, bool>) -> bool {
         .map(|call| answered.get(call.id.as_str()).copied().unwrap_or(call.name.as_str()))
         .filter_map(|name| direct.get(name))
         .peekable();
-    executed.peek().is_some() && executed.all(|direct| *direct)
+    if executed.peek().is_some() && executed.all(|direct| *direct) {
+        return true;
+    }
+    state.messages[at + 1..].iter().any(|m| {
+        matches!(m, Message::Tool(result) if structured.offers(&result.name) && !result.is_error)
+    })
 }
 
 /// Identifiers of the calls of the last reply that already have a result.
@@ -333,6 +351,54 @@ fn applied(state: Arc<AgentState>, update: &AgentUpdate) -> Result<Arc<AgentStat
     Ok(Arc::new(next))
 }
 
+/// The jump a value names, Python's `JumpTo`.
+fn jump_of(value: Option<&Value>) -> Option<Jump> {
+    match value?.as_str()? {
+        "end" => Some(Jump::End),
+        "model" => Some(Jump::Model),
+        "tools" => Some(Jump::Tools),
+        _ => None,
+    }
+}
+
+/// The jump the previous step wrote, still visible to this one, as
+/// Python's `EphemeralValue` is for one step.
+fn inherited_jump(state: &AgentState) -> Option<Jump> {
+    jump_of(state.data.get(JUMP_KEY))
+}
+
+/// The jump an update writes as `jump_to`.
+fn written_jump(update: &AgentUpdate) -> Option<Jump> {
+    jump_of(update.replace_data.get(JUMP_KEY).or_else(|| update.data.get(JUMP_KEY)))
+}
+
+/// What every step writes: the ephemeral entries the previous step left are
+/// cleared, as Python's `EphemeralValue` is when nothing writes it again.
+fn clear_ephemeral(state: &AgentState) -> AgentUpdate {
+    let mut update = AgentUpdate::default();
+    for key in [JUMP_KEY, TOOL_END_KEY] {
+        if state.data.get(key).is_some_and(|value| !value.is_null()) {
+            update.replace_data.insert(key.to_owned(), Value::Null);
+        }
+    }
+    update
+}
+
+/// Writes this step's own jump, if any, as `jump_to`.
+fn write_jump(update: &mut AgentUpdate, jump: Option<Jump>) {
+    update.data.remove(JUMP_KEY);
+    match jump {
+        Some(jump) => {
+            update.replace_data.insert(JUMP_KEY.to_owned(), jump.as_str().into());
+        }
+        None => {
+            if update.replace_data.get(JUMP_KEY).is_some_and(|value| !value.is_null()) {
+                update.replace_data.insert(JUMP_KEY.to_owned(), Value::Null);
+            }
+        }
+    }
+}
+
 impl Parts {
     /// Fails a run whose context is not of the declared type.
     fn check_context(&self, context: &Context) -> Result<()> {
@@ -355,7 +421,7 @@ impl Parts {
     /// Why the run may not call the model again, if it may not: the limits
     /// are checked where each turn starts.
     fn limit(&self, state: &AgentState) -> Option<Finish> {
-        if state.run.model_calls >= self.limits.max_turns as u64 {
+        if u64::try_from(self.limits.max_turns).is_ok_and(|max| state.run.model_calls >= max) {
             Some(Finish::TurnLimit)
         } else if self.limits.max_total_tokens.is_some_and(|max| state.run.usage.total() >= max) {
             Some(Finish::TokenLimit)
@@ -364,44 +430,40 @@ impl Parts {
         }
     }
 
-    /// The node of one hook of one middleware (`None`: the approval node,
-    /// which has no hook of its own), Python's `"{name}.{hook}"` nodes.
+    /// The node of one hook of one middleware, Python's `"{name}.{hook}"`
+    /// nodes, with the edge out of it.
     async fn hook(
         &self,
         kind: Kind,
         position: usize,
-        index: Option<usize>,
+        index: usize,
         state: Arc<AgentState>,
         context: Context,
     ) -> Step {
         self.check_context(&context)?;
         let node = self.layout.node(kind, index);
+        let inherited = inherited_jump(&state);
+        let mut update = clear_ephemeral(&state);
         if kind == Kind::BeforeModel
             && position == 0
             && let Some(reason) = self.limit(&state)
         {
-            return Ok(self.end(AgentUpdate::default(), reason));
+            return Ok(self.end(update, reason));
         }
-        let mut update = AgentUpdate::default();
-        // A tool's request to end the run is used up where the run ends.
-        if kind == Kind::AfterAgent
-            && node == self.layout.exit()
-            && state.data.get(JUMP_KEY).is_some_and(|jump| !jump.is_null())
-        {
-            update = update.set(JUMP_KEY, Value::Null)?;
-        }
-        let state = applied(state, &update)?;
-        let hook = match index.and_then(|index| self.middleware.get(index)) {
-            None => Hook::default(),
-            Some(middleware) => match kind {
-                Kind::BeforeAgent => middleware.before_agent(&state, &context).await?,
-                Kind::BeforeModel => middleware.before_model(&state, &context).await?,
-                Kind::AfterModel => middleware.after_model(&state, &context).await?,
-                Kind::AfterAgent => middleware.after_agent(&state, &context).await?,
-            },
+        let Some(middleware) = self.middleware.get(index) else {
+            return Err(langchain_core::Error::Config(format!("no middleware for `{node}`")));
+        };
+        // The hook sees the `jump_to` of the previous step, as in Python.
+        let hook = match kind {
+            Kind::BeforeAgent => middleware.before_agent(&state, &context).await?,
+            Kind::BeforeModel => middleware.before_model(&state, &context).await?,
+            Kind::AfterModel => middleware.after_model(&state, &context).await?,
+            Kind::AfterAgent => middleware.after_agent(&state, &context).await?,
         };
         update.merge(hook.update.clone());
-        let mut state = applied(state, &hook.update)?;
+        let own = hook.jump.or_else(|| written_jump(&hook.update));
+        write_jump(&mut update, own);
+        let mut state = applied(state, &update)?;
         if !hook.deny.is_empty() {
             // Calls a hook denies are answered right away, like the rejections
             // of Python's `HumanInTheLoopMiddleware`.
@@ -409,41 +471,158 @@ impl Parts {
             state = applied(state, &denied)?;
             update.merge(denied);
         }
-        match hook.jump {
-            // Python's `jump_to="end"`; from `after_agent`, the end itself.
-            Some(Jump::End) if kind == Kind::AfterAgent => Ok(Command::update(update).then(END)),
-            Some(Jump::End) => Ok(self.end(update, Finish::Stopped)),
-            Some(Jump::Model) => Ok(Command::update(update).then(self.layout.loop_entry())),
-            // The last hook after the model, Python's `loop_exit_node`.
-            None if kind == Kind::AfterModel && position == 0 => {
-                self.route(state, update, &context).await
-            }
-            None => Ok(Command::update(update).then(self.layout.after(kind, position))),
+        // What the edge reads: this step's `jump_to`, else the previous one's.
+        let jump = own.or(inherited);
+        // The last hook after the model, Python's `loop_exit_node`: with
+        // tools, its edge is Python's `model_to_tools`, and with a tool
+        // strategy but no tools `model_to_model`, which follow every jump.
+        let loop_exit = kind == Kind::AfterModel && position == 0;
+        if loop_exit && (self.layout.tools || self.structured.has_tools()) {
+            return self.route(state, update, &context, jump).await;
         }
+        // Elsewhere, Python's `_add_middleware_edge`: only a hook that
+        // declares jumps has a conditional edge.
+        let declared = middleware.can_jump_to(kind);
+        if let Some(jump) = jump.filter(|_| !declared.is_empty()) {
+            let default =
+                if loop_exit { self.layout.exit() } else { self.layout.after(kind, position) };
+            let target = self.jump_target(jump);
+            let allowed = target == default
+                || declared.iter().any(|declared| self.jump_target(*declared) == target);
+            if !allowed {
+                return Err(langchain_core::Error::InvalidInput(format!(
+                    "`{node}` jumped to `{}`, which its `can_jump_to` does not list",
+                    jump.as_str()
+                )));
+            }
+            return self.jump(jump, kind, &state, update, &context).await;
+        }
+        if loop_exit {
+            return self.route(state, update, &context, None).await;
+        }
+        Ok(Command::update(update).then(self.layout.after(kind, position)))
+    }
+
+    /// The node a jump goes to, as Python's graph names it.
+    fn jump_target(&self, jump: Jump) -> String {
+        match jump {
+            Jump::End => self.layout.exit(),
+            Jump::Model => self.layout.loop_entry(),
+            Jump::Tools => TOOLS.to_owned(),
+        }
+    }
+
+    /// Where a jump goes, Python's `_resolve_jump`: the end is Python's
+    /// `exit_node` (the first `after_agent` hook to run, also from an
+    /// `after_agent` hook), the model the start of the turn, and the tools
+    /// the tools node.
+    async fn jump(
+        &self,
+        jump: Jump,
+        kind: Kind,
+        state: &AgentState,
+        update: AgentUpdate,
+        context: &Context,
+    ) -> Step {
+        match jump {
+            // The run has ended already; how is not changed.
+            Jump::End if kind == Kind::AfterAgent => {
+                Ok(Command::update(update).then(self.layout.exit()))
+            }
+            Jump::End => Ok(self.end(update, Finish::Stopped)),
+            Jump::Model => Ok(Command::update(update).then(self.layout.loop_entry())),
+            Jump::Tools => self.to_tools(state, update, context).await,
+        }
+    }
+
+    /// Python's plain edge to `"tools"`: `ToolNode` given the whole state runs
+    /// every tool call of the last model reply, and fails without one.
+    async fn to_tools(
+        &self,
+        state: &AgentState,
+        mut update: AgentUpdate,
+        context: &Context,
+    ) -> Step {
+        if !self.layout.tools {
+            return Err(langchain_core::Error::Config(
+                "Found edge ending at unknown node `tools`".into(),
+            ));
+        }
+        if state.messages.is_empty() {
+            return Err(langchain_core::Error::InvalidInput("No message found in input".into()));
+        }
+        let Some(reply) = state.last_reply() else {
+            return Err(langchain_core::Error::InvalidInput("No AIMessage found in input".into()));
+        };
+        let content: Vec<ContentBlock> = reply
+            .content
+            .iter()
+            .filter(|block| matches!(block, ContentBlock::ToolCall(_)))
+            .cloned()
+            .collect();
+        let tasks = self.plan(&content, context).await?;
+        let sends: Vec<Goto> = if tasks.is_empty() {
+            vec![Goto::send(TOOLS, ToolTask::Nothing)?]
+        } else {
+            tasks.into_iter().map(|task| Goto::send(TOOLS, task)).collect::<Result<_>>()?
+        };
+        // Python's `jump_to="tools"` is gone after the tools step; it is not
+        // left for the step after it.
+        write_jump(&mut update, None);
+        Ok(Command::update(update).then(sends))
+    }
+
+    /// One task of the tools node per call of the last reply that has no
+    /// result yet, structured-output calls aside, Python's
+    /// `_pending_tool_call_sends`.
+    async fn pending(&self, state: &AgentState, context: &Context) -> Result<Vec<Goto>> {
+        if !self.layout.tools {
+            return Ok(Vec::new());
+        }
+        let Some(reply) = state.last_reply() else { return Ok(Vec::new()) };
+        let answered = answered_calls(state);
+        let content: Vec<ContentBlock> = reply
+            .content
+            .iter()
+            .filter(|block| match block {
+                ContentBlock::ToolCall(call) => {
+                    !answered.contains(call.id.as_str()) && !self.structured.offers(&call.name)
+                }
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        let tasks = self.plan(&content, context).await?;
+        tasks.into_iter().map(|task| Goto::send(TOOLS, task)).collect()
     }
 
     async fn call_model(&self, state: Arc<AgentState>, context: Context) -> Step {
         self.check_context(&context)?;
+        let inherited = inherited_jump(&state);
+        let cleared = clear_ephemeral(&state);
         if self.layout.before_model.is_empty()
             && let Some(reason) = self.limit(&state)
         {
-            return Ok(self.end(AgentUpdate::default(), reason));
+            return Ok(self.end(cleared, reason));
         }
         let extras = self
             .tools
             .iter()
             .filter_map(|(name, tool)| Some((name.clone(), tool.extras()?.clone())))
             .collect();
-        let mut chat = ChatRequest::new(state.messages.clone())
+        // Python's `_patch_invalid_tool_calls`: calls whose arguments could not
+        // be parsed get an error result before the model sees them again, and
+        // the repaired conversation is saved.
+        let repaired = patch_invalid_tool_calls(&state.messages);
+        let messages = repaired.clone().unwrap_or_else(|| state.messages.clone());
+        let chat = ChatRequest::new(messages)
             .with_tools(self.definitions.clone())
             .with_tool_extras(extras);
-        if let Structured::Provider(schema) = &self.structured {
-            chat.output_schema = Some(schema.clone());
-        }
         let request = ModelRequest {
             model: Arc::clone(&self.model),
-            system: self.system.clone(),
+            system_message: self.system.clone(),
             chat,
+            response_format: self.structured.initial.clone(),
             state: Arc::clone(&state),
             context: context.clone(),
         };
@@ -453,132 +632,132 @@ impl Parts {
             model = %self.model.model_name(),
         );
         let name = self.name.as_deref();
-        let reply = NextModel { chain: &self.middleware, respond: &self.response_tools, name }
-            .run(request)
-            .instrument(span)
-            .await?;
-        let usage = reply.usage.unwrap_or_default();
+        let invalid = Invalid::default();
+        let next = NextModel {
+            chain: &self.middleware,
+            structured: &self.structured,
+            name,
+            updates: None,
+            below: None,
+            invalid: &invalid,
+        };
+        let (response, updates) = next.run_with_updates(request).instrument(span).await?;
+        let usage = response.reply().and_then(|reply| reply.usage.clone()).unwrap_or_default();
         // Counts only: messages may hold personal data.
         tracing::info!(
             provider = %self.model.provider(),
             input_tokens = usage.input_tokens,
             output_tokens = usage.output_tokens,
-            tool_calls = reply.tool_calls().count(),
+            tool_calls = response.reply().map_or(0, |reply| reply.tool_calls().count()),
             "model replied"
         );
         let work = Counters { model_calls: 1, usage, ..Counters::default() };
-        let update = AgentUpdate { messages: vec![Message::Ai(reply)], work, ..Default::default() };
+        // Python's `_build_commands`: the messages of the response, and its
+        // structured answer, or none when the agent has a response format,
+        // so that an earlier turn's answer does not stay.
+        let mut update = AgentUpdate { messages: response.result, work, ..Default::default() };
+        match response.structured_response {
+            Some(answer) => {
+                update = update.with_data(RESPONSE_KEY, stored(&answer.name, answer.value));
+            }
+            None if self.structured.initial.is_some() => {
+                update.replace_data.insert(RESPONSE_KEY.to_owned(), Value::Null);
+            }
+            None => {}
+        }
+        if let Some(repaired) = repaired {
+            update.replace_messages = Some(repaired);
+        }
+        // Python's `_build_commands`: the reply first, then the updates of
+        // `wrap_model_call` middleware, inner ones first; a `jump_to` among
+        // them is the model step's own.
+        let mut all = cleared;
+        all.merge(update);
+        for more in updates {
+            all.merge(more);
+        }
+        let mut update = all;
+        let own = written_jump(&update);
+        write_jump(&mut update, own);
         match self.layout.after_model_call() {
             Some(next) => Ok(Command::update(update).then(next)),
             None => {
                 let state = applied(state, &update)?;
-                self.route(state, update, &context).await
+                self.route(state, update, &context, own.or(inherited)).await
             }
         }
     }
 
     /// What follows a model call once its `after_model` hooks ran, Python's
-    /// edge out of the `loop_exit_node`: the tools for the calls of the reply
-    /// that have no result yet, the model again when a hook answered them
-    /// all, or the end.
+    /// edge out of the `loop_exit_node`: where `jump_to` points, else the
+    /// tools for the calls of the reply that have no result yet, the model
+    /// again when a hook answered them all, or the end.
     async fn route(
         &self,
         state: Arc<AgentState>,
-        mut update: AgentUpdate,
+        update: AgentUpdate,
         context: &Context,
+        jump: Option<Jump>,
     ) -> Step {
+        if !self.layout.tools {
+            if !self.structured.has_tools() {
+                // Python's plain edge to the end: no jumps.
+                let ended = state.last_reply().map_or(Finish::Stopped, ended_by);
+                if state.data.get(RESPONSE_KEY).is_some_and(|answer| !answer.is_null()) {
+                    return Ok(self.end(update, Finish::Completed));
+                }
+                return Ok(self.end(update, ended));
+            }
+            // Python's `model_to_model` edge. A jump to the tools, which this
+            // agent has no node for, would fail in Python (the edge cannot
+            // lead there); it is ignored instead.
+            match jump {
+                Some(Jump::End) => return Ok(self.end(update, Finish::Stopped)),
+                Some(Jump::Model) => {
+                    return Ok(Command::update(update).then(self.layout.loop_entry()));
+                }
+                Some(Jump::Tools) | None => {}
+            }
+            if state.data.get(RESPONSE_KEY).is_some_and(|answer| !answer.is_null()) {
+                return Ok(self.end(update, Finish::Completed));
+            }
+            return Ok(Command::update(update).then(self.layout.loop_entry()));
+        }
+        // Python's `model_to_tools` edge.
+        if let Some(jump) = jump {
+            return self.jump(jump, Kind::AfterModel, &state, update, context).await;
+        }
         let Some(reply) = state.last_reply() else {
             return Ok(self.end(update, Finish::Stopped));
         };
-        // Calls in an unfinished or declined reply may be incomplete.
-        match reply.stop_reason {
-            Some(StopReason::MaxTokens) => return Ok(self.end(update, Finish::Truncated)),
-            Some(StopReason::Refusal) => return Ok(self.end(update, Finish::Refused)),
-            _ => {}
+        // As in Python, the calls of a reply run whatever its stop reason; a
+        // reply cut at the token cap or declined without calls ends the run,
+        // which `finish` reports. As in Python, only calls that could be
+        // parsed count: a reply with nothing but invalid calls ends the run,
+        // and those calls get their error result before the next model call
+        // (`patch_invalid_tool_calls`).
+        if reply.tool_calls().next().is_none() {
+            let ended = ended_by(reply);
+            return Ok(self.end(update, ended));
         }
-        let answered = answered_calls(&state);
-        let had_calls = reply.content.iter().any(|block| {
-            matches!(block, ContentBlock::ToolCall(_) | ContentBlock::InvalidToolCall { .. })
-        });
-        let mut content: Vec<ContentBlock> = reply
-            .content
-            .iter()
-            .filter(|block| match block {
-                ContentBlock::ToolCall(call) => !answered.contains(call.id.as_str()),
-                ContentBlock::InvalidToolCall { id, .. } => !answered.contains(id.as_str()),
-                _ => true,
-            })
-            .cloned()
-            .collect();
-        let mut refused = Vec::new();
-        if let Structured::Tool(strategy) = &self.structured {
-            let (answers, rest): (Vec<ContentBlock>, Vec<ContentBlock>) =
-                content.into_iter().partition(
-                    |block| matches!(block, ContentBlock::ToolCall(call) if strategy.offers(&call.name)),
-                );
-            content = rest;
-            let calls: Vec<&ToolCall> = answers
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::ToolCall(call) => Some(call),
-                    _ => None,
-                })
-                .collect();
-            if !calls.is_empty() {
-                let retries = state.data.get(RETRIES_KEY).and_then(Value::as_u64).unwrap_or(0);
-                match strategy.judge(&calls, retries)? {
-                    Judgement::Accepted { name, value, message } => {
-                        let mut messages = vec![Message::Tool(*message)];
-                        messages.extend(unanswered(&content).map(|(id, name)| {
-                            let text = "not run: the run ended with the structured answer";
-                            Message::Tool(failure(id, name, text.into()))
-                        }));
-                        let answer = AgentUpdate::messages(messages)
-                            .with_data(RESPONSE_KEY, stored(&name, value));
-                        update.merge(answer);
-                        return Ok(self.end(update, Finish::Completed));
-                    }
-                    Judgement::Refused(messages) => {
-                        update.merge(
-                            AgentUpdate::default().with_data(RETRIES_KEY, (retries + 1).into()),
-                        );
-                        refused = messages;
-                    }
-                }
-            }
+        let sends = self.pending(&state, context).await?;
+        if !sends.is_empty() {
+            return Ok(Command::update(update).then(sends));
         }
-        // Without tools there is nothing to run the calls, as in Python,
-        // where the model's node then leads to the end.
-        let mut tasks =
-            if self.layout.tools { self.plan(&content, context).await? } else { Vec::new() };
-        if !self.layout.tools && !refused.is_empty() {
-            update.merge(AgentUpdate::messages(refused.into_iter().map(Message::Tool).collect()));
-            return Ok(Command::update(update).then(self.layout.loop_entry()));
-        }
-        tasks.extend(refused.into_iter().map(ToolTask::Answer));
-        if tasks.is_empty() {
-            // Every call has a result already: the model sees them next,
-            // Python's "injection of artificial tool messages".
-            if self.layout.tools && had_calls {
-                return Ok(Command::update(update).then(self.layout.loop_entry()));
-            }
-            if let Structured::Provider(schema) = &self.structured
-                && let Ok(value) = serde_json::from_str::<Value>(&reply.text())
-            {
-                update.merge(
-                    AgentUpdate::default().with_data(RESPONSE_KEY, stored(&schema.name, value)),
-                );
-            }
+        // A structured answer of this model call ends the run.
+        if state.data.get(RESPONSE_KEY).is_some_and(|answer| !answer.is_null()) {
             return Ok(self.end(update, Finish::Completed));
         }
-        let sends: Vec<Goto> =
-            tasks.into_iter().map(|task| Goto::send(TOOLS, task)).collect::<Result<_>>()?;
-        Ok(Command::update(update).then(sends))
+        // Every call has a result already: the model sees them next,
+        // Python's "injection of artificial tool messages".
+        Ok(Command::update(update).then(self.layout.loop_entry()))
     }
 
     /// Decides what happens to each call. Every call gets exactly one result,
-    /// which providers require.
-    async fn plan(&self, content: &[ContentBlock], context: &Context) -> Result<Vec<ToolTask>> {
+    /// which providers require. Calls that need approval are decided here
+    /// unless approval is through the agent's
+    /// [`HumanInTheLoop`](super::middleware::HumanInTheLoop) middleware.
+    async fn plan(&self, content: &[ContentBlock], _context: &Context) -> Result<Vec<ToolTask>> {
         let mut tasks = Vec::new();
         let mut waiting = Vec::new();
         for block in content {
@@ -588,36 +767,27 @@ impl Parts {
                         .tools
                         .get(&call.name)
                         .is_some_and(|tool| tool.requires_approval(&call.args));
-                    let sensitive = match self.approve_tools.get(&call.name) {
-                        Some(allowed) => Some(allowed.clone()),
-                        None => asks.then(DecisionKind::all),
-                    };
-                    if let Some(allowed) = sensitive {
-                        waiting.push((tasks.len(), call, allowed));
+                    let sensitive = self.approval.gates()
+                        && (self.approve_tools.contains_key(&call.name) || asks);
+                    if sensitive {
+                        waiting.push((tasks.len(), call));
                         // Stands unless a decision replaces it below.
-                        ToolTask::Answer(failure(&call.id, &call.name, "denied".into()))
+                        ToolTask::Answer(Box::new(failure(&call.id, &call.name, "denied".into())))
                     } else {
-                        ToolTask::Run { call: call.clone(), note: None }
+                        ToolTask::Run { call: call.clone() }
                     }
                 }
-                ContentBlock::InvalidToolCall { id, name, error, .. } => {
-                    let text = format!("the arguments were not valid JSON: {error}");
-                    ToolTask::Answer(failure(id, name, text))
-                }
+                // Answered before the next model call, as in Python; see
+                // `patch_invalid_tool_calls`.
                 _ => continue,
             });
         }
-        let calls: Vec<(&ToolCall, Vec<DecisionKind>)> =
-            waiting.iter().map(|(_, call, allowed)| (*call, allowed.clone())).collect();
-        if self.approval.per_call() {
-            // Asked when each call is about to run, see `run_tool`.
-            for (index, call, allowed) in waiting {
-                tasks[index] = ToolTask::Review { call: call.clone(), allowed };
-            }
+        if waiting.is_empty() {
             return Ok(tasks);
         }
-        let decisions = self.approval.decide(&calls, context).await?;
-        for ((index, call, _), decision) in waiting.into_iter().zip(decisions) {
+        let calls: Vec<&ToolCall> = waiting.iter().map(|(_, call)| *call).collect();
+        let decisions = self.approval.decide(&calls).await?;
+        for ((index, call), decision) in waiting.into_iter().zip(decisions) {
             tasks[index] = carry_out(call, decision);
         }
         Ok(tasks)
@@ -625,50 +795,59 @@ impl Parts {
 
     async fn run_tool(&self, state: Arc<AgentState>, context: Context) -> Step {
         self.check_context(&context)?;
-        let mut task = context.arg()?;
-        if let ToolTask::Review { call, allowed } = task {
-            task = carry_out(&call, approval::decide_one(&call, &allowed, &context)?);
-        }
-        let (call, note) = match task {
-            ToolTask::Answer(message) => return Ok(answered(vec![message.into()]).into()),
-            ToolTask::Run { call, note } => (call, note),
-            ToolTask::Review { call, .. } => {
-                let message = failure(&call.id, &call.name, "denied".into());
-                return Ok(answered(vec![message.into()]).into());
-            }
+        let call = match context.arg()? {
+            ToolTask::Answer(message) => return Ok(answered(vec![(*message).into()]).into()),
+            ToolTask::Nothing => return Ok(AgentUpdate::default().into()),
+            ToolTask::Run { call } => call,
         };
-        let (id, name) = (call.id.clone(), call.name.clone());
-        let next = NextTool { chain: &self.middleware, parts: self };
-        let span = tracing::info_span!("langchain.tool", tool = %name, call_id = %id);
-        match self.tools.get(&name) {
+        let (id, requested) = (call.id.clone(), call.name.clone());
+        let executed = Executed::default();
+        let next = NextTool { chain: &self.middleware, parts: self, executed: Some(&executed) };
+        let span = tracing::info_span!("langchain.tool", tool = %requested, call_id = %id);
+        let tool = self.tools.get(&requested).cloned();
+        match &tool {
             Some(tool) => context.tool_started_with(&call, tool.tags(), tool.metadata()),
             None => context.tool_started(&call),
         }
         let events = context.clone();
-        let output = next.run(ToolRequest { call, state, context }).instrument(span).await?;
+        let started = call.clone();
+        let request = ToolRequest { call, tool, state, context };
+        let output = match next.run(request).instrument(span).await {
+            Ok(output) => output,
+            // As in Python, a tool's error ends the run unless middleware
+            // handled it.
+            Err(error) => {
+                if !matches!(
+                    error,
+                    langchain_core::Error::Interrupted | langchain_core::Error::Handoff
+                ) {
+                    tracing::warn!(tool = %requested, call_id = %id, "tool call failed");
+                    events.tool_failed(&started, &error);
+                }
+                return Err(error);
+            }
+        };
+        // The result is named after the call that ran, which middleware may
+        // have changed, as Python's `ToolNode` names it after its request.
+        let name = executed
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or(requested);
         if output.is_error {
             tracing::warn!(tool = %name, call_id = %id, "tool call failed");
         }
         let mut result = ToolMessage {
             is_error: output.is_error,
             artifact: output.artifact,
+            additional_kwargs: output.additional_kwargs,
             ..ToolMessage::new(id, name.clone(), output.content)
         };
         if !output.content_blocks.is_empty() {
             result.set_blocks(output.content_blocks);
         }
-        if let Some(note) = note {
-            if result.is_multimodal() {
-                let mut blocks = vec![ContentBlock::text(format!("{note}\n"))];
-                blocks.append(&mut result.content_blocks);
-                result.set_blocks(blocks);
-            } else {
-                result.content = format!("{note}\n{}", result.content);
-            }
-        }
         let mut update = output.update;
         if output.goto == Some(Jump::End) {
-            update = update.set(JUMP_KEY, "end")?;
+            update = update.set(TOOL_END_KEY, "end")?;
         }
         // Only tools that exist are counted; other names are made up by the model.
         if self.tools.contains_key(&name) {
@@ -680,23 +859,35 @@ impl Parts {
         Ok(update.into())
     }
 
-    /// Runs the tool itself. Every failure becomes a message for the model.
-    pub async fn execute(&self, request: ToolRequest) -> ToolOutput {
-        let ToolRequest { call, state, context } = request;
-        let Some(tool) = self.tools.get(&call.name) else {
-            return ToolOutput::error("unknown tool");
+    /// Runs the tool itself, as Python's `ToolNode` with its default
+    /// `handle_tool_errors`: a call of an unknown tool and arguments that do
+    /// not fit the tool's schema (Python's `ToolInvocationError`) are
+    /// answered with an error message; every other error of the tool is
+    /// returned and ends the run unless a middleware handles it.
+    pub async fn execute(&self, request: ToolRequest) -> Result<ToolOutput> {
+        let ToolRequest { call, tool, state, context } = request;
+        let Some(tool) = tool else {
+            // Python's `INVALID_TOOL_NAME_ERROR_TEMPLATE`.
+            let known: Vec<&str> = self.tool_order.iter().map(String::as_str).collect();
+            return Ok(ToolOutput::error(format!(
+                "Error: {} is not a valid tool, try one of [{}].",
+                call.name,
+                known.join(", ")
+            )));
         };
         let mut limits = self.tool_limits;
         if tool.unbounded() {
             limits.timeout = Duration::MAX;
         }
         let runtime = ToolRuntime { state, context, call_id: call.id };
-        let mut output = match limits.guard(tool.call(call.args, runtime)).await {
+        let mut output = match limits.guard(tool.call(call.args.clone(), runtime)).await {
             Ok(output) => output,
-            Err(error) => {
-                let retryable = error.is_retryable();
-                ToolOutput { retryable, ..ToolOutput::error(visible_error(error)) }
+            Err(langchain_core::Error::InvalidInput(text))
+                if text.starts_with(super::tool::SCHEMA_MISMATCH) =>
+            {
+                ToolOutput::error(super::tool::invocation_error(&call.name, &call.args, &text))
             }
+            Err(error) => return Err(error),
         };
         if output.content_blocks.is_empty() {
             output.content = limits.truncate(output.content);
@@ -704,8 +895,52 @@ impl Parts {
             output.content_blocks = limits.truncate_blocks(output.content_blocks);
             output.content = langchain_core::messages::text_of(&output.content_blocks);
         }
-        output
+        Ok(output)
     }
+}
+
+/// How a run ends after this reply when nothing else follows it.
+fn ended_by(reply: &langchain_core::AiMessage) -> Finish {
+    match reply.stop_reason {
+        Some(StopReason::MaxTokens) => Finish::Truncated,
+        Some(StopReason::Refusal) => Finish::Refused,
+        _ => Finish::Completed,
+    }
+}
+
+/// Python's `_patch_invalid_tool_calls`: each invalid call of a model reply
+/// that has no result yet gets an error result right after the reply. `None`
+/// when nothing needed repair.
+fn patch_invalid_tool_calls(messages: &[Message]) -> Option<Vec<Message>> {
+    let mut answered: std::collections::BTreeSet<String> = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool(result) => Some(result.tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut patched = Vec::with_capacity(messages.len());
+    let mut changed = false;
+    for message in messages {
+        patched.push(message.clone());
+        let Message::Ai(reply) = message else { continue };
+        for block in &reply.content {
+            let ContentBlock::InvalidToolCall { id, name, .. } = block else { continue };
+            // Python skips calls without an id.
+            if id.is_empty() || answered.contains(id) {
+                continue;
+            }
+            let name = if name.is_empty() { "unknown" } else { name.as_str() };
+            let text = format!(
+                "Tool call {name} with id {id} could not be executed - arguments were malformed \
+                 or truncated."
+            );
+            patched.push(Message::Tool(failure(id, name, text)));
+            answered.insert(id.clone());
+            changed = true;
+        }
+    }
+    changed.then_some(patched)
 }
 
 /// The update of a tools step that only answers: the run counts as
@@ -714,15 +949,10 @@ fn answered(messages: Vec<Message>) -> AgentUpdate {
     AgentUpdate { finish: Some(Finish::Completed), ..AgentUpdate::messages(messages) }
 }
 
-fn carry_out(call: &ToolCall, decision: Decision) -> ToolTask {
-    match decision {
-        Decision::Approve => ToolTask::Run { call: call.clone(), note: None },
-        Decision::Edit { args } => ToolTask::Run {
-            // The reply itself stays as it was; providers may check its integrity.
-            note: Some(format!("[a person changed the arguments to {args}]")),
-            call: ToolCall { args, ..call.clone() },
-        },
-        Decision::Reject { message } => {
+fn carry_out(call: &ToolCall, approval: Approval) -> ToolTask {
+    match approval {
+        Approval::Allow => ToolTask::Run { call: call.clone() },
+        Approval::Deny(message) => {
             // Without a reason the model is told plainly not to try again.
             let message = if message.trim().is_empty() {
                 concat!(
@@ -733,12 +963,8 @@ fn carry_out(call: &ToolCall, decision: Decision) -> ToolTask {
             } else {
                 message
             };
-            ToolTask::Answer(failure(&call.id, &call.name, format!("denied: {message}")))
+            ToolTask::Answer(Box::new(failure(&call.id, &call.name, format!("denied: {message}"))))
         }
-        Decision::Respond { message } => ToolTask::Answer(ToolMessage {
-            is_error: false,
-            ..failure(&call.id, &call.name, message)
-        }),
     }
 }
 

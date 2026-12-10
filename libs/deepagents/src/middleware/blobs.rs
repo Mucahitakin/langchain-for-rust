@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::VirtualPath;
-use crate::backends::{Backend, Run};
+use crate::backends::{Backend, Run, artifacts_path};
 
 /// Marks a reference in a [`ContentBlock::Provider`] block. Providers drop
 /// such blocks, so a reference that was not restored is never sent.
@@ -18,12 +18,13 @@ pub(crate) const PROVIDER: &str = "deepagents";
 /// Entries kept in memory before the cache starts over.
 const CACHED: usize = 32;
 
-/// Saves content under `/blobs/<sha256>` and returns the path. `None` if the
+/// Saves content under `<artifacts root>/blobs/<sha256>`, as Python's
+/// `_blob_offload` does, and returns the path. `None` if the
 /// backend cannot keep it outside the agent's state, where it would gain nothing.
 pub(crate) async fn store(backend: &dyn Backend, bytes: Vec<u8>, run: Run<'_>) -> Option<String> {
     let digest = Sha256::digest(&bytes);
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    let path = VirtualPath::parse(&format!("/blobs/{hex}")).ok()?;
+    let path = VirtualPath::parse(&artifacts_path(backend, &format!("blobs/{hex}"))).ok()?;
     if let Ok(Some(_)) = backend.read_bytes(&path, run).await {
         return Some(path.as_str().to_owned());
     }
@@ -74,7 +75,7 @@ impl Cache {
         let mut changed = false;
         let mut result = Vec::with_capacity(messages.len());
         for message in messages {
-            let Message::Human { content, name } = message else {
+            let Message::Human { content, .. } = message else {
                 result.push(message.clone());
                 continue;
             };
@@ -99,7 +100,11 @@ impl Cache {
                     None => blocks.push(block.clone()),
                 }
             }
-            result.push(Message::Human { content: blocks, name: name.clone() });
+            let mut message = message.clone();
+            if let Message::Human { content, .. } = &mut message {
+                *content = blocks;
+            }
+            result.push(message);
         }
         changed.then_some(result)
     }

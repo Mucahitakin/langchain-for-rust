@@ -7,11 +7,14 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream;
 
-use crate::language_models::{ChatModel, ChatRequest, ChunkStream};
+use crate::language_models::{ChatModel, ChatRequest, ChunkStream, StructuredOutputStyle};
 use crate::messages::{AiMessage, AiMessageChunk, ContentBlock, ContentDelta};
 use crate::{Embeddings, Error, Result};
 
-pub use crate::language_models::{FakeListLlm, FakeStreamingListLlm};
+pub use crate::language_models::{
+    FakeListChatModel, FakeListLlm, FakeMessagesListChatModel, FakeResponseChatModel,
+    FakeStreamingListLlm, GenericFakeChatModel, ParrotFakeChatModel,
+};
 
 /// A chat model that returns scripted replies and records requests.
 ///
@@ -23,6 +26,7 @@ pub struct FakeChatModel {
     replies: Mutex<VecDeque<Result<AiMessage>>>,
     requests: Mutex<Vec<ChatRequest>>,
     chunk_chars: Option<usize>,
+    style: StructuredOutputStyle,
 }
 
 impl FakeChatModel {
@@ -32,7 +36,16 @@ impl FakeChatModel {
             replies: Mutex::new(replies.into_iter().collect()),
             requests: Mutex::default(),
             chunk_chars: None,
+            style: StructuredOutputStyle::LANGCHAIN_CORE,
         }
+    }
+
+    /// Does structured output the way `style` says, to test integrations'
+    /// styles; [`StructuredOutputStyle::LANGCHAIN_CORE`] by default.
+    #[must_use]
+    pub fn with_structured_output_style(mut self, style: StructuredOutputStyle) -> Self {
+        self.style = style;
+        self
     }
 
     /// Streams text in pieces of at most `chars` characters (at least 1).
@@ -60,6 +73,10 @@ impl ChatModel for FakeChatModel {
         "fake"
     }
 
+    fn structured_output_style(&self, _request: &ChatRequest) -> StructuredOutputStyle {
+        self.style
+    }
+
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
         self.requests.lock().unwrap_or_else(PoisonError::into_inner).push(request.clone());
         self.replies
@@ -81,11 +98,20 @@ impl ChatModel for FakeChatModel {
 
 /// Splits a reply into chunks with text pieces of at most `chars` characters.
 fn split_reply(message: AiMessage, chars: usize) -> Vec<AiMessageChunk> {
-    let AiMessage { content, id, model, stop_reason, usage, name } = message;
+    let AiMessage {
+        content,
+        id,
+        model,
+        stop_reason,
+        usage,
+        name,
+        additional_kwargs,
+        response_metadata,
+    } = message;
     let mut chunks = Vec::new();
     for (index, block) in (0..).zip(content) {
         match block {
-            ContentBlock::Text { text } => {
+            ContentBlock::Text { text, .. } => {
                 let letters: Vec<char> = text.chars().collect();
                 for piece in letters.chunks(chars) {
                     let text = piece.iter().collect();
@@ -110,6 +136,9 @@ fn split_reply(message: AiMessage, chars: usize) -> Vec<AiMessageChunk> {
         last.stop_reason = stop_reason;
         last.usage = usage;
         last.name = name;
+        last.additional_kwargs = additional_kwargs;
+        last.response_metadata = response_metadata;
+        last.chunk_position = Some(crate::messages::ChunkPosition::Last);
     }
     chunks
 }

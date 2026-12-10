@@ -91,9 +91,21 @@ async fn queued_instructions_run_after_the_current_ones_and_the_parent_is_told()
     // The next run of the supervisor hears about it before its first model call.
     let _ = agent.run("anything new?").await.unwrap();
     let request = supervisor.requests().pop().unwrap();
-    let texts: Vec<String> = request.messages.iter().map(langchain::Message::text).collect();
-    let note = texts.iter().find(|t| t.starts_with("[Background tasks changed]")).unwrap();
-    assert!(note.contains(&done.task_id) && note.contains("success"), "{note}");
+    // One note per change, marked as Python's `add_notification_metadata`
+    // marks it, with the event as its data.
+    let note = request
+        .messages
+        .iter()
+        .find(|m| {
+            let text = m.text();
+            text.starts_with("[Background tasks changed]") && text.contains("success")
+        })
+        .unwrap();
+    assert!(note.text().contains(&done.task_id), "{}", note.text());
+    let langchain::Message::Human { additional_kwargs, .. } = note else { panic!("{note:?}") };
+    assert_eq!(additional_kwargs["lc_source"], json!("async_subagent"));
+    assert_eq!(additional_kwargs["lc_data"]["task_id"], json!(done.task_id));
+    assert_eq!(additional_kwargs["lc_data"]["status"], json!("success"));
 }
 
 #[tokio::test]
@@ -166,4 +178,31 @@ async fn slow_tasks_time_out() {
     let _ = agent.run("go").await.unwrap();
     let done = wait_until(&tasks, AsyncStatus::is_terminal).await;
     assert_eq!(done.status, AsyncStatus::Timeout);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn news_after_a_final_answer_gives_the_model_another_turn() {
+    // Python's `aafter_model` with `jump_to="model"`.
+    let (agent, _) = worker(vec![says("found it")], Duration::from_millis(50));
+    let tasks = subagents(agent);
+    let supervisor = Scripted::new(|request| match turns(request) {
+        0 => start(),
+        1 => {
+            // The task finishes while the model answers.
+            std::thread::sleep(Duration::from_millis(400));
+            says("waiting")
+        }
+        _ => says("done"),
+    });
+    let agent = create_deep_agent(supervisor.clone())
+        .without_general_purpose()
+        .middleware(tasks.clone())
+        .build()
+        .unwrap();
+    let outcome = agent.run("go").await.unwrap();
+    assert_eq!(outcome.text(), "done");
+    let requests = supervisor.requests();
+    assert_eq!(requests.len(), 3);
+    let last = requests[2].messages.last().unwrap().text();
+    assert!(last.starts_with("[Background tasks changed]"), "{last}");
 }

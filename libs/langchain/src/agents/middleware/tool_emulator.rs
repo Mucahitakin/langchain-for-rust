@@ -1,5 +1,6 @@
 //! Tools played by a model, for testing.
 
+use langchain_core::language_models::invoke_chat_model;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -52,7 +53,7 @@ impl Middleware for ToolEmulator {
     }
 
     fn hooks(&self) -> crate::agents::middleware::Hooks {
-        crate::agents::middleware::Hooks::NONE
+        crate::agents::middleware::Hooks::NONE.with_wrap_tool_call()
     }
 
     async fn wrap_tool_call(&self, request: ToolRequest, next: NextTool<'_>) -> Result<ToolOutput> {
@@ -67,13 +68,8 @@ impl Middleware for ToolEmulator {
         );
         let chat = ChatRequest::new(vec![Message::system(INSTRUCTIONS), Message::human(prompt)]);
         // Called directly so that the invented output is not streamed as an answer.
-        Ok(match self.model.generate(&chat).await {
-            Ok(reply) => ToolOutput::from(reply.text().trim().to_owned()),
-            // Like a failing tool: the model can react, and retries may help.
-            Err(error) => ToolOutput {
-                retryable: error.is_retryable(),
-                ..ToolOutput::error("the tool failed")
-            },
-        })
+        // As in Python, a failed emulation fails like the tool would.
+        let reply = invoke_chat_model(&*self.model, &chat).await?;
+        Ok(ToolOutput::from(reply.text().trim().to_owned()))
     }
 }

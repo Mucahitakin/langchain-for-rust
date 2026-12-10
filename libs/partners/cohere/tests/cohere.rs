@@ -83,10 +83,7 @@ async fn replies_with_citations_from_documents() {
     assert_eq!(answer.stop_reason, Some(StopReason::EndTurn));
     assert_eq!(answer.id.as_deref(), Some("r1"));
     assert_eq!(answer.model.as_deref(), Some("command-a-03-2025"));
-    assert_eq!(
-        answer.usage,
-        Some(Usage { input_tokens: 70, output_tokens: 4, cached_input_tokens: 10 })
-    );
+    assert_eq!(answer.usage, Some(Usage::new(70, 4).with_cache_read(10)));
     assert_eq!(citations(&answer), [&citation]);
 
     assert_eq!(
@@ -151,6 +148,7 @@ async fn calls_tools_and_sends_results_back() {
             content_blocks: Vec::new(),
             is_error: false,
             artifact: None,
+            ..ToolMessage::default()
         }),
     ])
     .with_tools(vec![tool()]);
@@ -255,7 +253,7 @@ async fn streams_text_and_citations() {
     assert_eq!(answer.text(), "Hello world");
     assert_eq!(answer.id.as_deref(), Some("r2"));
     assert_eq!(answer.stop_reason, Some(StopReason::EndTurn));
-    assert_eq!(answer.usage.unwrap().total(), 5);
+    assert_eq!(answer.usage.as_ref().unwrap().total(), 5);
     assert_eq!(citations(&answer), [&citation]);
     assert_eq!(sent(&server, 0).await["stream"], true);
 }

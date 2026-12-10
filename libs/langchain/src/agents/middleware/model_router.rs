@@ -1,5 +1,6 @@
 //! Picking a model for each call.
 
+use langchain_core::language_models::invoke_chat_model;
 use std::collections::BTreeMap;
 use std::fmt::{self, Write};
 use std::sync::Arc;
@@ -127,7 +128,7 @@ impl ModelRouter {
         };
         let chat = ChatRequest::new(vec![Message::system(system), Message::human(prompt)])
             .with_output_schema(schema);
-        let reply = model.generate(&chat).await?;
+        let reply = invoke_chat_model(model, &chat).await?;
         let choice: Choice = JsonOutputParser::new().parse_lenient(&reply.text())?;
         self.resolve(&choice.route)?;
         Ok(choice.route)

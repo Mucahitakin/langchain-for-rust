@@ -147,11 +147,11 @@ fn bound_text(blocks: Vec<ContentBlock>, max: usize) -> Vec<ContentBlock> {
     for block in blocks {
         match block {
             ContentBlock::Text { .. } if cut => {}
-            ContentBlock::Text { text } if text.len() > left => {
+            ContentBlock::Text { text, .. } if text.len() > left => {
                 kept.push(ContentBlock::text(truncate(text, left)));
                 cut = true;
             }
-            ContentBlock::Text { text } => {
+            ContentBlock::Text { text, .. } => {
                 left -= text.len();
                 kept.push(ContentBlock::text(text));
             }
@@ -166,7 +166,7 @@ fn error_summary(blocks: &[ContentBlock]) -> String {
     let texts: Vec<&str> = blocks
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();

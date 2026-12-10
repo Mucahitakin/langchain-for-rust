@@ -64,6 +64,11 @@ pub enum EventKind {
     State(Value),
     /// Output of a node. Its step may still fail or be interrupted.
     Update(Value),
+    /// Output of a node reused from the cache instead of running it, Python's
+    /// updates chunk `{node: update, "__metadata__": {"cached": True}}`. For
+    /// [`StreamMode::Updates`]; the node has a [`Started`](Self::Started)
+    /// event but no [`Ended`](Self::Ended) one, as in Python.
+    CachedUpdate(Value),
     /// Part of a model reply. After a retry, parts repeat.
     Message(AiMessageChunk),
     /// Emitted by the node.
@@ -144,6 +149,8 @@ pub struct DebugTaskResult {
 }
 
 /// Item of a streamed run.
+// Events are the common item; boxing them would cost an allocation each.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum StreamItem<S> {
     /// Something happened.

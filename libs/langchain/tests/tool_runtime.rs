@@ -124,16 +124,16 @@ async fn a_tool_can_add_messages_and_end_the_run() {
 }
 
 #[tokio::test]
-async fn an_unknown_goto_is_reported_to_the_model() {
+async fn an_unknown_goto_fails_the_run() {
     let lost = FnTool::with_runtime("lost", "Goes nowhere.", |_: NoArgs, _: ToolRuntime| async {
         Ok(ToolCommand::new("x").goto("elsewhere"))
     })
     .unwrap();
     let model = fake(vec![calls(&[("c1", "lost", json!({}))]), says("done")]);
     let agent = create_agent(model).tool(lost).build().unwrap();
-    let outcome = agent.run("go").await.unwrap();
-    assert!(matches!(&outcome.messages()[2], Message::Tool(m) if m.is_error));
-    assert_eq!(outcome.text(), "done");
+    // As in Python, where a `Command` to an unknown node fails the graph.
+    let error = agent.run("go").await.unwrap_err();
+    assert!(error.to_string().contains("elsewhere"), "{error}");
 }
 
 fn lookup(direct: bool) -> FnTool {

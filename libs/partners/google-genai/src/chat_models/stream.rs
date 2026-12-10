@@ -1,12 +1,13 @@
 //! Streamed responses: each event is a fragment of a complete response.
 
 use langchain_core::messages::{AiMessageChunk, ContentDelta};
-use langchain_core::{Error, Result, StopReason};
+use langchain_core::{Error, Result, StopReason, Usage};
 use langchain_http::{ChunkDecoder, SseEvent, stream_error};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::response::{
-    Meaning, PromptFeedback, WireResponse, provider_block, read_part, stop_reason,
+    Meaning, PromptFeedback, WireResponse, candidate_metadata, prompt_feedback_metadata,
+    provider_block, read_part, stop_reason, usage_of,
 };
 
 /// Decodes the server-sent events of `streamGenerateContent?alt=sse` into
@@ -19,11 +20,16 @@ pub struct Decoder {
     raw: Vec<Value>,
     calls: usize,
     next_index: u32,
-    /// Block that text goes into until a call interrupts it.
+    /// Block that text goes into until a thought or a call interrupts it.
     text_index: Option<u32>,
+    /// Block that thoughts go into until text or a call follows.
+    reasoning_index: Option<u32>,
     held_bytes: usize,
     max_bytes: usize,
     finished: bool,
+    /// The sum of the usage sent so far: Gemini reports cumulative counts
+    /// with every fragment, and chunks carry increments.
+    sent_usage: Option<Usage>,
 }
 
 impl Decoder {
@@ -36,10 +42,26 @@ impl Decoder {
             calls: 0,
             next_index: 0,
             text_index: None,
+            reasoning_index: None,
             held_bytes: 0,
             max_bytes,
             finished: false,
+            sent_usage: None,
         }
+    }
+
+    /// LangChain's `subtract_usage(cumulative, prev_usage)`, every count
+    /// floored at zero, and the sum of what was sent updated.
+    fn increment(&mut self, total: Usage) -> Usage {
+        let increment = match &self.sent_usage {
+            Some(sent) => subtract_usage(&total, sent),
+            None => total,
+        };
+        match &mut self.sent_usage {
+            Some(sent) => sent.accumulate(&increment),
+            None => self.sent_usage = Some(increment.clone()),
+        }
+        increment
     }
 
     fn next_index(&mut self) -> u32 {
@@ -50,9 +72,30 @@ impl Decoder {
 
     fn read(&mut self, part: Value, deltas: &mut Vec<ContentDelta>) {
         match read_part(&part, self.calls) {
-            Meaning::Thought => return,
+            Meaning::Thought(text) => {
+                if !text.is_empty() {
+                    // As in a complete reply, text after a thought starts a
+                    // new block.
+                    self.text_index = None;
+                    let index = match self.reasoning_index {
+                        Some(index) => index,
+                        None => {
+                            let index = self.next_index();
+                            self.reasoning_index = Some(index);
+                            index
+                        }
+                    };
+                    deltas.push(ContentDelta::Reasoning {
+                        index,
+                        reasoning: text,
+                        extras: Map::new(),
+                    });
+                }
+                return;
+            }
             Meaning::Text(text) if text.is_empty() => {}
             Meaning::Text(text) => {
+                self.reasoning_index = None;
                 let index = match self.text_index {
                     Some(index) => index,
                     None => {
@@ -66,6 +109,7 @@ impl Decoder {
             Meaning::Call(block) => {
                 self.calls += 1;
                 self.text_index = None;
+                self.reasoning_index = None;
                 deltas.push(ContentDelta::Block { index: self.next_index(), block: *block });
             }
             Meaning::Other => {}
@@ -124,22 +168,34 @@ impl ChunkDecoder for Decoder {
         let mut chunk = AiMessageChunk {
             id: wire.response_id,
             model: wire.model_version,
-            usage: wire.usage_metadata.map(Into::into),
+            usage: usage_of(wire.usage_metadata).map(|total| self.increment(total)),
             ..Default::default()
         };
+        chunk.response_metadata.insert("model_provider".into(), self.provider.into());
+        if let Some(feedback) = &wire.prompt_feedback {
+            chunk
+                .response_metadata
+                .insert("prompt_feedback".into(), prompt_feedback_metadata(feedback));
+        }
         if let Some(candidate) = wire.candidates.into_iter().next() {
             for part in candidate.content.unwrap_or_default().parts {
                 self.read(part, &mut chunk.deltas);
             }
             if let Some(reason) = candidate.finish_reason {
                 self.finished = true;
+                chunk.response_metadata.extend(candidate_metadata(
+                    self.provider,
+                    chunk.model.as_deref(),
+                    Some(&reason),
+                    candidate.safety_ratings,
+                ));
                 chunk.stop_reason = Some(stop_reason(reason, self.calls > 0));
                 if !self.raw.is_empty() {
                     let block = provider_block(self.provider, std::mem::take(&mut self.raw));
                     chunk.deltas.push(ContentDelta::Block { index: self.next_index(), block });
                 }
             }
-        } else if PromptFeedback::blocked(wire.prompt_feedback) {
+        } else if PromptFeedback::blocked(wire.prompt_feedback.as_ref()) {
             self.finished = true;
             chunk.stop_reason = Some(StopReason::Refusal);
         }
@@ -157,4 +213,45 @@ impl ChunkDecoder for Decoder {
     fn may_end(&self) -> bool {
         self.finished
     }
+}
+
+/// `left - right` for every count, floored at zero; a detail either side
+/// reports is kept, as `_dict_int_op` does.
+fn subtract_usage(left: &Usage, right: &Usage) -> Usage {
+    fn sub(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+        (left.is_some() || right.is_some())
+            .then(|| left.unwrap_or(0).saturating_sub(right.unwrap_or(0)))
+    }
+    fn sub_map(
+        left: &std::collections::BTreeMap<String, u64>,
+        right: &std::collections::BTreeMap<String, u64>,
+    ) -> std::collections::BTreeMap<String, u64> {
+        left.keys()
+            .chain(right.keys())
+            .map(|key| {
+                let value = left
+                    .get(key)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(right.get(key).copied().unwrap_or(0));
+                (key.clone(), value)
+            })
+            .collect()
+    }
+    let mut out = Usage {
+        input_tokens: left.input_tokens.saturating_sub(right.input_tokens),
+        output_tokens: left.output_tokens.saturating_sub(right.output_tokens),
+        total_tokens: left.total_tokens.saturating_sub(right.total_tokens),
+        ..Usage::default()
+    };
+    let (li, ri) = (&left.input_token_details, &right.input_token_details);
+    out.input_token_details.audio = sub(li.audio, ri.audio);
+    out.input_token_details.cache_creation = sub(li.cache_creation, ri.cache_creation);
+    out.input_token_details.cache_read = sub(li.cache_read, ri.cache_read);
+    out.input_token_details.other = sub_map(&li.other, &ri.other);
+    let (lo, ro) = (&left.output_token_details, &right.output_token_details);
+    out.output_token_details.audio = sub(lo.audio, ro.audio);
+    out.output_token_details.reasoning = sub(lo.reasoning, ro.reasoning);
+    out.output_token_details.other = sub_map(&lo.other, &ro.other);
+    out
 }

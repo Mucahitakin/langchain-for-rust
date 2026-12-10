@@ -85,7 +85,8 @@ impl Middleware for TodoList {
     }
 
     fn state_schema(&self) -> Result<Option<StateSchema>> {
-        StateSchema::of::<TodoState>().map(Some)
+        // Python's `todos: Annotated[..., OmitFromInput]`.
+        StateSchema::of::<TodoState>().map(|schema| Some(schema.omit_from_input("todos")))
     }
 
     async fn wrap_model_call(
@@ -93,7 +94,7 @@ impl Middleware for TodoList {
         mut request: ModelRequest,
         next: NextModel<'_>,
     ) -> Result<AiMessage> {
-        request.system.push(PROMPT.into());
+        request.append_system_prompt(PROMPT);
         next.run(request).await
     }
 }

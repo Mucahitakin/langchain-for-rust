@@ -16,7 +16,7 @@ use deepagents::backends::{
 };
 use deepagents::*;
 use langchain::agents::{Approval, ToolApprover};
-use langchain::{Result, ToolCall};
+use langchain::{Message, Result, ToolCall};
 use serde_json::json;
 
 struct Yes;
@@ -54,8 +54,14 @@ async fn the_local_shell_runs_commands_in_its_directory() {
     };
     let small = LocalShellBackend::new(&dir.0).unwrap().with_max_output_bytes(50);
     let response = small.execute(long, None).await.unwrap();
-    assert!(response.truncated);
-    assert!(response.output.len() <= 50);
+    assert!(response.truncated, "{response:?}");
+    // Python's `_combine_output`: the first bytes, then a note.
+    let (kept, note) = response.output.split_once("\n\n... ").unwrap();
+    assert_eq!((kept.len(), note), (50, "Output truncated at 50 bytes."));
+    let quiet = shell.execute(if cfg!(windows) { "rem" } else { "true" }, None).await.unwrap();
+    assert_eq!(quiet.output, "<no output>");
+    let both = if cfg!(windows) { "echo out& echo err 1>&2" } else { "echo out; echo err >&2" };
+    assert_eq!(shell.execute(both, None).await.unwrap().output, "out\n\n[stderr] err");
 
     let written = shell.upload_files(vec![(path("/up/data.bin"), vec![0, 159, 146, 150])]);
     assert_eq!(written.await.unwrap()[0].error, None);
@@ -68,12 +74,17 @@ async fn the_local_shell_runs_commands_in_its_directory() {
 #[tokio::test]
 async fn commands_that_take_too_long_are_stopped() {
     let dir = TempDir::new();
-    let shell = LocalShellBackend::new(&dir.0).unwrap().with_timeout(Duration::from_secs(60));
+    // As in Python, commands get no `PATH` unless given one.
+    let shell = LocalShellBackend::new(&dir.0)
+        .unwrap()
+        .with_timeout(Duration::from_secs(60))
+        .env("PATH", std::env::var("PATH").unwrap());
     let wait = if cfg!(windows) { "ping -n 30 127.0.0.1 > nul" } else { "sleep 30" };
     let start = Instant::now();
     let response = shell.execute(wait, Some(Duration::from_millis(300))).await.unwrap();
-    assert_eq!(response.exit_code, None);
-    assert!(response.output.contains("was stopped"), "{}", response.output);
+    assert_eq!(response.exit_code, Some(124));
+    let note = "Error: Command timed out after 0.3 seconds (custom timeout).";
+    assert!(response.output.starts_with(note), "{}", response.output);
     assert!(start.elapsed() < Duration::from_secs(10));
 }
 
@@ -95,8 +106,15 @@ async fn execute_is_offered_only_with_a_sandbox() {
     let outcome = agent.build().unwrap().run("go").await.unwrap();
     assert!(model.requests()[0].tools.iter().any(|tool| tool.name == "execute"));
     let results = results(outcome.messages());
-    assert_eq!(results[0], "from the shell\n[exit code: 0]");
-    assert!(results[1].starts_with('!') && results[1].ends_with("[exit code: 3]"));
+    // Like Python: standard output as printed, then the status; a failure is
+    // a normal result.
+    assert_eq!(results[0], "from the shell\n\n[Command succeeded with exit code 0]");
+    assert_eq!(results[1], "<no output>\n\nExit code: 3\n[Command failed with exit code 3]");
+    let failing = outcome.messages().iter().find_map(|message| match message {
+        Message::Tool(result) if result.content.contains("exit code 3") => Some(result.clone()),
+        _ => None,
+    });
+    assert_eq!(failing.unwrap().artifact, Some(json!({"truncated": false, "exit_code": 3})));
 }
 
 /// Runs scripts with a POSIX shell of this machine.
@@ -146,12 +164,12 @@ async fn a_base_sandbox_builds_files_on_commands() {
     };
     let dir = TempDir::new();
     let root = dir.0.to_str().unwrap().replace('\\', "/");
-    let sandbox = Arc::new(
-        BaseSandbox::new(sh, &root)
-            .unwrap()
-            .without_command_approval()
-            .with_max_chunk_chars(if cfg!(windows) { 4_000 } else { 60_000 }),
-    );
+    let sandbox =
+        Arc::new(BaseSandbox::new(sh, &root).unwrap().with_max_chunk_chars(if cfg!(windows) {
+            4_000
+        } else {
+            60_000
+        }));
     // Quotes, `$(...)`, and spaces must stay part of the name.
     // Windows file names cannot hold `"`.
     let name = if cfg!(windows) {
@@ -181,7 +199,7 @@ async fn a_base_sandbox_builds_files_on_commands() {
     assert_eq!(results[3].trim(), name);
     assert_eq!(results[4].trim(), name);
     assert!(results[5].contains(&format!("{name}:1: one")), "{}", results[5]);
-    assert_eq!(results[6], "run\n[exit code: 0]");
+    assert_eq!(results[6], "run\n\n[Command succeeded with exit code 0]");
     assert_eq!(results[8].trim(), "no files");
 
     let bytes: Vec<u8> = (0..=255).cycle().take(200_000).collect();

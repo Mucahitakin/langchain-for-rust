@@ -79,6 +79,22 @@ pub trait Backend: Send + Sync {
         self.write(path, text, replace, run).await
     }
 
+    /// Where middleware keep what they move out of the conversation, such as
+    /// `/conversation_history` and `/large_tool_results`, Python's
+    /// `CompositeBackend.artifacts_root`. `/` except for a
+    /// [`CompositeBackend`](super::CompositeBackend) given another.
+    fn artifacts_root(&self) -> &str {
+        "/"
+    }
+
+    /// The name `path` really has, through links, Python's
+    /// `_resolve_real_path`; permissions are checked for both names. Fails
+    /// when the path cannot be resolved. Backends without second names, the
+    /// default, return `path`.
+    fn real_path(&self, path: &VirtualPath) -> Result<VirtualPath> {
+        Ok(path.clone())
+    }
+
     /// This backend as a sandbox that can run commands, if it is one. Every
     /// [`SandboxBackend`] must return `Some(self)` here; the `execute` tool
     /// exists only then.
@@ -102,4 +118,10 @@ pub(super) fn entries(
     entries.sort();
     entries.dedup();
     Ok(entries)
+}
+
+/// A path below the artifacts root of a backend, Python's
+/// `f"{artifacts_root.rstrip('/')}/{name}"`.
+pub(crate) fn artifacts_path(backend: &dyn Backend, name: &str) -> String {
+    format!("{}/{name}", backend.artifacts_root().trim_end_matches('/'))
 }

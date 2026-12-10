@@ -342,3 +342,16 @@ async fn posts_multipart_bodies_and_resends_them_on_retry() {
 fn client_for(server: &MockServer, max: usize) -> HttpClient {
     client(server, |c| c.max_response_bytes = max)
 }
+
+#[tokio::test]
+async fn openai_context_length_codes_classify_as_context_overflow() {
+    let body = json!({"error": {
+        "message": "This model's maximum context length is 8192 tokens.",
+        "type": "invalid_request_error",
+        "code": "context_length_exceeded"
+    }});
+    let server = serve(ResponseTemplate::new(400).set_body_json(body), 1).await;
+    let error = client(&server, |_| {}).post_json::<Value>("/x", &json!({})).await.unwrap_err();
+    assert!(error.to_string().contains("(context_length_exceeded)"), "{error}");
+    assert_eq!(error.model_error_kind(), Some(langchain_core::ModelErrorKind::ContextOverflow));
+}

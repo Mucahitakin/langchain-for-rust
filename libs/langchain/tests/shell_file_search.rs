@@ -159,16 +159,29 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[tokio::test]
-async fn shell_commands_need_approval_by_default() {
+async fn shell_commands_need_approval_only_when_asked() {
     let dir = temp_dir("shell-approval");
     let model = script(vec![call("1", "shell", json!({"command": "echo made > made.txt"}))]);
-    let shell = Shell::new().working_dir(&dir);
+    let shell = Shell::new().working_dir(&dir).with_approval();
     let agent = create_agent(model).middleware(shell).build().unwrap();
     let outcome = agent.run("go").await.unwrap();
     let results = results(&outcome);
     assert!(results["1"].1);
     assert!(results["1"].0.starts_with("denied"), "{}", results["1"].0);
     assert!(!dir.join("made.txt").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn shell_commands_run_without_approval_by_default_like_python() {
+    let dir = temp_dir("shell-free");
+    let model = script(vec![call("1", "shell", json!({"command": "echo made > made.txt"}))]);
+    let shell = Shell::new().working_dir(&dir);
+    let agent = create_agent(model).middleware(shell).build().unwrap();
+    let outcome = agent.run("go").await.unwrap();
+    let results = results(&outcome);
+    assert!(!results["1"].1, "{}", results["1"].0);
+    assert!(dir.join("made.txt").exists());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -201,7 +214,10 @@ async fn shell_session_persists_restarts_and_times_out() {
         call("recovered", "shell", json!({"command": "echo back"})),
         call("nothing", "shell", json!({})),
     ]);
-    let shell = Shell::new().working_dir(&dir).timeout(std::time::Duration::from_secs(2));
+    // As in Python, the shell gets no `PATH` unless given one.
+    let path = std::env::var("PATH").unwrap();
+    let shell =
+        Shell::new().working_dir(&dir).timeout(std::time::Duration::from_secs(2)).env("PATH", path);
     let agent = create_agent(model)
         .middleware(shell)
         .approver(Arc::new(AllowAll))

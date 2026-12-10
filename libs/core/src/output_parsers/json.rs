@@ -340,6 +340,13 @@ impl<T: DeserializeOwned + Send> BaseOutputParser for JsonOutputParser<T> {
         deserialize(self.parse_value(text)?)
     }
 
+    /// Fails with [`Error::ModelRefusal`] when the model refused (see
+    /// [`raise_if_refused`](super::raise_if_refused)), then parses the text.
+    fn parse_message(&self, message: &crate::messages::AiMessage) -> Result<T> {
+        super::refusal::raise_if_refused(message)?;
+        self.parse(&message.text())
+    }
+
     fn format_instructions(&self) -> Result<String> {
         Ok(match &self.schema {
             None => "Return a JSON object.".to_owned(),

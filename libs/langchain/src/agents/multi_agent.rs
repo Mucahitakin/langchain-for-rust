@@ -204,6 +204,7 @@ fn answer_calls(reply: &AiMessage, handoff: &str, target: &str) -> Vec<Message> 
                 content_blocks: Vec::new(),
                 is_error: !mine,
                 artifact: None,
+                ..ToolMessage::default()
             })
         })
         .collect()
@@ -318,6 +319,7 @@ fn hand_back(worker: &str, finish: Option<Finish>, task_id: &str) -> [Message; 2
         content_blocks: Vec::new(),
         is_error: false,
         artifact: None,
+        ..ToolMessage::default()
     };
     [Message::Ai(reply), Message::Tool(result)]
 }
@@ -341,6 +343,7 @@ pub(super) fn team_agent(
         max_parallel_tools: AgentLimits::default().max_parallel_tools,
         state_schema: Arc::default(),
         name: None,
+        visibility: Arc::new(super::agent::Visibility::new(&super::StateSchema::default())),
     })
 }
 

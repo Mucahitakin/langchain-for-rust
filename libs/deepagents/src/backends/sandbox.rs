@@ -93,10 +93,13 @@ pub trait SandboxBackend: Backend {
     /// Reads files.
     async fn download_files(&self, paths: &[VirtualPath]) -> Result<Vec<FileDownloadResponse>>;
 
-    /// Whether each command needs approval by a person. True by default; only
-    /// an isolated sandbox without secrets should say otherwise.
+    /// Whether each command needs approval by a person. False by default: as
+    /// in Python Deep Agents, `execute` runs freely unless approval is asked
+    /// for, here or with
+    /// [`approve_tools`](crate::DeepAgentBuilder::approve_tools)`(["execute"])`,
+    /// Python's `interrupt_on`.
     fn commands_need_approval(&self) -> bool {
-        true
+        false
     }
 }
 
@@ -195,7 +198,7 @@ impl<R: CommandRunner> BaseSandbox<R> {
             runner,
             root: root.to_owned(),
             max_file_bytes: 10 * 1024 * 1024,
-            approve: true,
+            approve: false,
             chunk: CHUNK,
         })
     }
@@ -218,8 +221,17 @@ impl<R: CommandRunner> BaseSandbox<R> {
         self
     }
 
-    /// Runs commands without approval. Only for sandboxes that are isolated
-    /// and hold no secrets: the model can be steered by text it reads.
+    /// Requires approval by a person for every command. Commands run without
+    /// approval by default, as in Python Deep Agents; ask for it unless the
+    /// sandbox is isolated and holds no secrets, since the model can be steered
+    /// by text it reads.
+    #[must_use]
+    pub fn with_command_approval(mut self) -> Self {
+        self.approve = true;
+        self
+    }
+
+    /// Runs commands without approval, the default.
     #[must_use]
     pub fn without_command_approval(mut self) -> Self {
         self.approve = false;

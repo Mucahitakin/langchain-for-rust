@@ -98,7 +98,7 @@ async fn run(tool: &dyn Tool, name: &str, arguments: Option<Map<String, Value>>)
 /// list result.
 fn mcp_block(block: &langchain_core::ContentBlock) -> ContentBlock {
     match block {
-        langchain_core::ContentBlock::Text { text } => ContentBlock::text(text.clone()),
+        langchain_core::ContentBlock::Text { text, .. } => ContentBlock::text(text.clone()),
         langchain_core::ContentBlock::Image(langchain_core::messages::DataContent {
             base64: Some(data),
             mime_type: Some(mime_type),

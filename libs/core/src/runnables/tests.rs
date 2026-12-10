@@ -33,7 +33,7 @@ async fn retries_then_succeeds() {
         let call = calls.fetch_add(1, Ordering::Relaxed);
         async move { if call < 2 { Err(Error::Timeout(Duration::ZERO)) } else { Ok(x) } }
     });
-    assert_eq!(flaky.with_retry(RetryPolicy::default()).invoke(7).await.unwrap(), 7);
+    assert_eq!(flaky.with_retry_policy(RetryPolicy::default()).invoke(7).await.unwrap(), 7);
 }
 
 #[tokio::test(start_paused = true)]
@@ -62,4 +62,23 @@ async fn batch_keeps_order_and_bounds_concurrency() {
     assert_eq!(peak.load(Ordering::SeqCst), 4);
     assert!(results[3].is_err());
     assert_eq!(*results[9].as_ref().unwrap(), 9);
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_as_completed_yields_in_completion_order() {
+    use futures::StreamExt;
+    let slow = runnable_fn(|ms: u64| async move {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        if ms == 20 { Err(Error::Timeout(Duration::ZERO)) } else { Ok(ms) }
+    });
+    let results: Vec<(usize, Result<u64>)> =
+        slow.batch_as_completed(vec![30, 10, 20], 3).collect().await;
+    let order: Vec<usize> = results.iter().map(|(i, _)| *i).collect();
+    assert_eq!(order, [1, 2, 0]);
+    assert_eq!(results[0].1.as_ref().ok(), Some(&10));
+    assert!(results[1].1.is_err());
+    // One at a time keeps the input order.
+    let serial: Vec<usize> =
+        slow.batch_as_completed(vec![30, 10], 1).map(|(i, _)| i).collect().await;
+    assert_eq!(serial, [0, 1]);
 }

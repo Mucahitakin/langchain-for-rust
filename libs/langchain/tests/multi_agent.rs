@@ -24,7 +24,7 @@ fn text(text: &str) -> Result<AiMessage> {
 }
 
 fn reply(content: Vec<ContentBlock>, stop: StopReason) -> Result<AiMessage> {
-    let usage = Some(Usage { input_tokens: 10, output_tokens: 5, cached_input_tokens: 0 });
+    let usage = Some(Usage { input_tokens: 10, output_tokens: 5, ..Usage::default() });
     Ok(AiMessage { content, stop_reason: Some(stop), usage, ..Default::default() })
 }
 
@@ -233,7 +233,7 @@ async fn an_interrupt_in_a_worker_resumes_in_the_worker() {
     let outcome = team.invoke(vec![Message::human("clean up")], &thread).await.unwrap();
     assert_eq!(outcome.finish, Finish::Interrupted);
     let [(id, request)] = &outcome.approvals()[..] else { panic!("expected one request") };
-    assert_eq!(request.approve[0].name, "wipe");
+    assert_eq!(request.action_requests[0].name, "wipe");
     assert_eq!(wipes.load(Ordering::SeqCst), 0);
 
     let outcome = team.decide([(id.clone(), vec![Decision::Approve])], &thread).await.unwrap();

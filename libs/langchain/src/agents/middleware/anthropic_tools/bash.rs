@@ -18,8 +18,10 @@ use crate::agents::{AgentState, AgentTool};
 /// arguments are the same (`command`, `restart`).
 ///
 /// Everything in the documentation of [`Shell`] applies, above all that the
-/// host policy is **not a sandbox** and that every command needs approval
-/// unless the shell was made with [`Shell::without_approval`]. Configure the
+/// host policy is **not a sandbox** and that, as in Python, commands run
+/// without approval unless the shell was made with [`Shell::with_approval`]
+/// (or the tool is named in
+/// [`AgentBuilder::approve_tools`](crate::agents::AgentBuilder::approve_tools)). Configure the
 /// session (workspace, startup and shutdown commands, execution policy such as
 /// [`DockerExecutionPolicy`](crate::agents::middleware::DockerExecutionPolicy),
 /// redaction rules, environment) on the [`Shell`] given to [`new`](Self::new);

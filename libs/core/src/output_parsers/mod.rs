@@ -20,6 +20,7 @@ mod json;
 mod list;
 mod openai_tools;
 mod pydantic;
+mod refusal;
 mod regex_parser;
 mod string;
 mod structured;
@@ -33,6 +34,7 @@ pub use boolean::BooleanOutputParser;
 pub use combining::CombiningOutputParser;
 pub use datetime::DatetimeOutputParser;
 pub use enum_parser::EnumOutputParser;
+pub(crate) use json::parse_partial_value;
 pub use json::{
     JsonError, JsonOutputParser, SimpleJsonOutputParser, parse_and_check_json_markdown,
     parse_json_markdown, parse_partial_json,
@@ -43,6 +45,7 @@ pub use list::{
 };
 pub use openai_tools::{JsonOutputKeyToolsParser, JsonOutputToolsParser, PydanticToolsParser};
 pub use pydantic::PydanticOutputParser;
+pub use refusal::raise_if_refused;
 pub use regex_parser::{RegexDictParser, RegexParser};
 pub use string::StrOutputParser;
 pub use structured::{ResponseSchema, StructuredOutputParser};

@@ -2,11 +2,13 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use langchain_core::tools::ToolDefinition;
 use langchain_core::utils::OutputSchema;
-use langchain_core::{ChatModel, Error, Result, ToolCall, ToolMessage};
+use langchain_core::utils::python::repr_value;
+use langchain_core::{AiMessage, ChatModel, Error, Result, ToolCall, ToolMessage};
+use regex::Regex;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -57,26 +59,52 @@ impl ResponseSchema {
         self
     }
 
-    /// Checks an answer against the JSON Schema and, for [`of`](Self::of),
-    /// the Rust type. The error describes the first problem.
+    /// Checks an answer of a schema made with [`of`](Self::of) against the
+    /// JSON Schema and the Rust type, as Python validates a Pydantic model,
+    /// dataclass or `TypedDict`. A raw JSON Schema (made from an
+    /// [`OutputSchema`]) is not checked: as in Python's `_parse_with_schema`,
+    /// its answers are taken as they are. The error describes the first
+    /// problem.
     pub fn validate(&self, value: &Value) -> std::result::Result<(), String> {
-        check(&self.schema.schema, &self.schema.schema, value, "arguments", 0)?;
         match &self.check {
-            Some(check) => check(value),
+            Some(check) => {
+                self::check(&self.schema.schema, &self.schema.schema, value, "arguments", 0)?;
+                check(value)
+            }
             None => Ok(()),
         }
     }
 
+    /// Whether answers are checked, Python's schema kinds other than
+    /// `json_schema`.
+    fn typed(&self) -> bool {
+        self.check.is_some()
+    }
+
+    /// Python's `_parse_with_schema`: the answer, or
+    /// `Failed to parse data to {name}: {error}` for a typed schema it does
+    /// not fit.
+    fn parse(&self, value: &Value) -> std::result::Result<(), String> {
+        self.validate(value)
+            .map_err(|error| format!("Failed to parse data to {}: {error}", self.schema.name))
+    }
+
+    /// The tool's description, Python's `_SchemaSpec.description`: the one
+    /// given, else the schema's own `description`, else empty.
+    fn tool_description(&self) -> String {
+        self.description
+            .clone()
+            .filter(|description| !description.is_empty())
+            .or_else(|| {
+                self.schema.schema.get("description").and_then(Value::as_str).map(str::to_owned)
+            })
+            .unwrap_or_default()
+    }
+
     fn definition(&self) -> ToolDefinition {
-        let name = &self.schema.name;
         ToolDefinition {
-            name: name.clone(),
-            description: self.description.clone().unwrap_or_else(|| {
-                format!(
-                    "Gives the final answer in the `{name}` format. Call it exactly once, \
-                     when you are done, instead of answering in text."
-                )
-            }),
+            name: self.schema.name.clone(),
+            description: self.tool_description(),
             parameters: self.schema.schema.clone(),
         }
     }
@@ -109,17 +137,17 @@ pub enum StructuredOutputError {
 impl fmt::Display for StructuredOutputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            // Python's `MultipleStructuredOutputsError`.
             Self::Multiple { names } => write!(
                 f,
-                "Error: Model incorrectly returned multiple structured responses ({}) when only \
-                 1 is expected.\n Please fix your mistakes.",
+                "Model incorrectly returned multiple structured responses ({}) when only one is \
+                 expected.",
                 names.join(", ")
             ),
-            Self::Invalid { name, error } => write!(
-                f,
-                "Error: Failed to parse structured output for tool '{name}': {error}.\n \
-                 Please fix your mistakes."
-            ),
+            // Python's `StructuredOutputValidationError`.
+            Self::Invalid { name, error } => {
+                write!(f, "Failed to parse structured output for tool '{name}': {error}.")
+            }
         }
     }
 }
@@ -231,74 +259,345 @@ impl ToolStrategy {
         self.schemas.iter().any(|s| s.schema.name == name)
     }
 
-    /// Judges the structured-answer calls of one reply, of which there is at
-    /// least one. `retries` counts refusals earlier in the run.
-    pub(crate) fn judge(&self, calls: &[&ToolCall], retries: u64) -> Result<Judgement> {
-        let problem = match calls {
-            [call] => {
-                let schema = self.schemas.iter().find(|s| s.schema.name == call.name);
-                match schema.map(|s| s.validate(&call.args)) {
-                    Some(Ok(())) => {
-                        let content = match &self.tool_message {
-                            Some(text) => text.clone(),
-                            None => format!("Returning structured response: {}", call.args),
-                        };
-                        return Ok(Judgement::Accepted {
-                            name: call.name.clone(),
-                            value: call.args.clone(),
-                            message: Box::new(ToolMessage {
-                                tool_call_id: call.id.clone(),
-                                name: call.name.clone(),
-                                content,
-                                content_blocks: Vec::new(),
-                                is_error: false,
-                                artifact: None,
-                            }),
-                        });
-                    }
-                    Some(Err(error)) => {
-                        StructuredOutputError::Invalid { name: call.name.clone(), error }
-                    }
-                    None => StructuredOutputError::Invalid {
-                        name: call.name.clone(),
-                        error: "unknown format".into(),
-                    },
-                }
-            }
-            _ => StructuredOutputError::Multiple {
-                names: calls.iter().map(|c| c.name.clone()).collect(),
-            },
-        };
-        if self.max_retries.is_some_and(|max| retries >= max) {
-            return Err(Error::Parse(format!("structured output failed too often: {problem}")));
+    /// Python's `_handle_structured_output_error`: what the model is told
+    /// about a refused answer, or the error the run fails with.
+    fn handle_error(&self, problem: &StructuredOutputError) -> Result<String> {
+        match &self.on_error {
+            OnError::Retry => Ok(format!("Error: {problem}\n Please fix your mistakes.")),
+            OnError::Fail => Err(Error::Parse(problem.to_string())),
+            OnError::Message(text) => Ok(text.clone()),
+            OnError::Handler(handler) => handler(problem),
         }
-        let content = match &self.on_error {
-            OnError::Retry => problem.to_string(),
-            OnError::Fail => return Err(Error::Parse(problem.to_string())),
-            OnError::Message(text) => text.clone(),
-            OnError::Handler(handler) => handler(&problem)?,
-        };
-        let messages = calls
-            .iter()
-            .map(|call| ToolMessage {
-                tool_call_id: call.id.clone(),
-                name: call.name.clone(),
-                content: content.clone(),
-                content_blocks: Vec::new(),
-                is_error: true,
-                artifact: None,
-            })
-            .collect();
-        Ok(Judgement::Refused(messages))
     }
 }
 
-/// Outcome of [`ToolStrategy::judge`].
-pub(crate) enum Judgement {
-    /// The run ends with this answer.
-    Accepted { name: String, value: Value, message: Box<ToolMessage> },
-    /// One error result per call.
-    Refused(Vec<ToolMessage>),
+/// The structured output of one model reply, Python's
+/// `_handle_model_output`.
+#[derive(Default)]
+pub(crate) struct Handled {
+    /// Results that follow the reply: the accepted answer's, or one error
+    /// per refused call.
+    pub messages: Vec<ToolMessage>,
+    /// The answer, with the name of its schema.
+    pub response: Option<(String, Value)>,
+    /// Whether an answer was refused, which counts as a retry.
+    pub refused: bool,
+}
+
+/// What the agent was made with, Python's `initial_response_format`, and
+/// the tools its structured answers may come through, Python's
+/// `structured_output_tools`: those of a tool strategy, or of an automatic
+/// one (which may still use the provider).
+#[derive(Clone, Default)]
+pub(crate) struct StructuredSetup {
+    pub initial: Option<ResponseFormat>,
+    pub tools: Option<ToolStrategy>,
+}
+
+impl StructuredSetup {
+    /// Checks the schemas against the tool names.
+    pub fn new(format: Option<ResponseFormat>, tools: &BTreeSet<&str>) -> Result<Self> {
+        let strategy = match &format {
+            Some(ResponseFormat::Auto(strategy) | ResponseFormat::Tool(strategy)) => {
+                Some(strategy.clone())
+            }
+            _ => None,
+        };
+        if let Some(strategy) = &strategy {
+            if strategy.schemas.is_empty() {
+                return Err(Error::Config("a tool strategy needs at least one schema".into()));
+            }
+            let mut names = BTreeSet::new();
+            for definition in strategy.definitions() {
+                definition.validate()?;
+                if tools.contains(definition.name.as_str())
+                    || !names.insert(definition.name.clone())
+                {
+                    return Err(Error::Config(format!(
+                        "the structured output tool `{}` has the name of another tool",
+                        definition.name
+                    )));
+                }
+            }
+        }
+        Ok(Self { initial: format, tools: strategy })
+    }
+
+    /// Whether `name` is a structured-output tool.
+    pub fn offers(&self, name: &str) -> bool {
+        self.tools.as_ref().is_some_and(|strategy| strategy.offers(name))
+    }
+
+    /// Whether answers may come through tools.
+    pub fn has_tools(&self) -> bool {
+        self.tools.is_some()
+    }
+
+    /// The strategy a model call uses, Python's `_get_bound_model`: an
+    /// automatic format becomes the provider's if the model supports it,
+    /// else a tool strategy; a tool strategy may only use the tools the agent
+    /// was made with.
+    pub fn effective(
+        &self,
+        format: Option<&ResponseFormat>,
+        model: &dyn ChatModel,
+        has_tools: bool,
+    ) -> Result<Structured> {
+        let strategy = match format {
+            None => return Ok(Structured::None),
+            Some(ResponseFormat::Provider(strategy)) => {
+                return Ok(Structured::Provider(strategy.clone()));
+            }
+            // Python's `ProviderStrategy(schema=response_format.schema)`:
+            // several schemas, Python's `Union`, are one schema that accepts
+            // any of them.
+            Some(ResponseFormat::Auto(strategy))
+                if supports_provider_strategy(model, has_tools) =>
+            {
+                return Ok(match strategy.schemas.as_slice() {
+                    [] => Structured::None,
+                    [schema] => Structured::Provider(ProviderStrategy::from(schema.clone())),
+                    schemas => Structured::Provider(ProviderStrategy::union(schemas)),
+                });
+            }
+            Some(ResponseFormat::Auto(strategy) | ResponseFormat::Tool(strategy)) => strategy,
+        };
+        for schema in &strategy.schemas {
+            if !self.offers(&schema.schema.name) {
+                return Err(Error::InvalidInput(format!(
+                    "ToolStrategy specifies tool '{}' which wasn't declared in the original \
+                     response format when creating the agent.",
+                    schema.schema.name
+                )));
+            }
+        }
+        Ok(Structured::Tool(strategy.clone()))
+    }
+
+    /// Python's `_handle_model_output`: the structured answer of a reply,
+    /// if any, with the results that follow it. `retries` counts refusals
+    /// earlier in the run, for [`ToolStrategy::with_max_retries`]. `invalid`
+    /// is set when the error is Python's `StructuredOutputValidationError`.
+    pub fn handle(
+        &self,
+        effective: &Structured,
+        reply: &AiMessage,
+        retries: u64,
+        invalid: &mut bool,
+    ) -> Result<Handled> {
+        match effective {
+            Structured::None => Ok(Handled::default()),
+            Structured::Provider(strategy) => {
+                if reply.tool_calls().next().is_some() {
+                    return Ok(Handled::default());
+                }
+                // Python's `getattr(schema, "__name__", "response_format")`:
+                // the type's name, which raw JSON Schemas and unions lack.
+                let display = strategy.display_name();
+                let text = reply.text();
+                let parsed = serde_json::from_str::<Value>(&text)
+                    .map_err(|e| {
+                        format!(
+                            "Native structured output expected valid JSON for {display}, but \
+                             parsing failed: {e}."
+                        )
+                    })
+                    .and_then(|value| strategy.parse(value));
+                match parsed {
+                    Ok((name, value)) => {
+                        Ok(Handled { response: Some((name, value)), ..Handled::default() })
+                    }
+                    Err(error) => {
+                        let problem = StructuredOutputError::Invalid { name: display, error };
+                        *invalid = true;
+                        Err(Error::Parse(problem.to_string()))
+                    }
+                }
+            }
+            Structured::Tool(strategy) => {
+                let calls: Vec<&ToolCall> =
+                    reply.tool_calls().filter(|call| self.offers(&call.name)).collect();
+                if calls.is_empty() {
+                    return Ok(Handled::default());
+                }
+                let problem = match &calls[..] {
+                    [call] => {
+                        let schema = self
+                            .tools
+                            .iter()
+                            .flat_map(|setup| &setup.schemas)
+                            .find(|s| s.schema.name == call.name);
+                        match schema.map(|s| s.parse(&call.args)) {
+                            Some(Ok(())) => {
+                                let content = match &strategy.tool_message {
+                                    Some(text) => text.clone(),
+                                    None => format!(
+                                        "Returning structured response: {}",
+                                        repr_value(&call.args)
+                                    ),
+                                };
+                                return Ok(Handled {
+                                    messages: vec![ToolMessage::new(
+                                        call.id.clone(),
+                                        call.name.clone(),
+                                        content,
+                                    )],
+                                    response: Some((call.name.clone(), call.args.clone())),
+                                    refused: false,
+                                });
+                            }
+                            Some(Err(error)) => {
+                                StructuredOutputError::Invalid { name: call.name.clone(), error }
+                            }
+                            None => StructuredOutputError::Invalid {
+                                name: call.name.clone(),
+                                error: "unknown format".into(),
+                            },
+                        }
+                    }
+                    _ => StructuredOutputError::Multiple {
+                        names: calls.iter().map(|c| c.name.clone()).collect(),
+                    },
+                };
+                *invalid = matches!(problem, StructuredOutputError::Invalid { .. });
+                if strategy.max_retries.is_some_and(|max| retries >= max) {
+                    return Err(Error::Parse(format!(
+                        "structured output failed too often: {problem}"
+                    )));
+                }
+                let content = strategy.handle_error(&problem).inspect_err(|_| {
+                    // Only Python's own error is `StructuredOutputValidationError`.
+                    *invalid &= matches!(strategy.on_error, OnError::Fail);
+                })?;
+                *invalid = false;
+                // Python's `ToolMessage(content=error_message, ...)`, whose
+                // status stays "success".
+                let messages = calls
+                    .iter()
+                    .map(|call| {
+                        ToolMessage::new(call.id.clone(), call.name.clone(), content.clone())
+                    })
+                    .collect();
+                Ok(Handled { messages, response: None, refused: true })
+            }
+        }
+    }
+}
+
+/// The provider constrains the reply to a schema, Python's
+/// `ProviderStrategy`.
+#[derive(Clone)]
+pub struct ProviderStrategy {
+    /// Name and JSON Schema.
+    pub schema: OutputSchema,
+    /// Whether the provider must enforce the schema strictly, Python's
+    /// `strict`. As in Python, only `Some(true)` is sent; otherwise the
+    /// provider's default applies.
+    pub strict: Option<bool>,
+    /// The schemas the answer is parsed with: one typed schema (see
+    /// [`ResponseSchema::of`]), the members of a union, or none for a raw
+    /// JSON Schema, whose answers are taken as they are.
+    variants: Vec<ResponseSchema>,
+    /// Whether this is a union of several schemas.
+    union: bool,
+}
+
+impl fmt::Debug for ProviderStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderStrategy")
+            .field("schema", &self.schema)
+            .field("strict", &self.strict)
+            .field("variants", &self.variants)
+            .finish()
+    }
+}
+
+impl ProviderStrategy {
+    /// A strategy for this raw JSON Schema; answers are not checked against
+    /// it, as in Python.
+    pub fn new(schema: OutputSchema) -> Self {
+        Self { schema, strict: None, variants: Vec::new(), union: false }
+    }
+
+    /// Python's `ProviderStrategy(A | B)` of an automatic strategy with
+    /// several schemas: one schema whose `anyOf` lists them (Pydantic's
+    /// `TypeAdapter(A | B).json_schema()`), named as Python names a schema
+    /// without a name (`response_format_` and four random characters). An
+    /// answer is the first schema it fits, in order.
+    fn union(schemas: &[ResponseSchema]) -> Self {
+        let any_of: Vec<Value> = schemas.iter().map(|s| s.schema.schema.clone()).collect();
+        let id = langchain_core::utils::uuid4();
+        let name = format!("response_format_{}", id.chars().take(4).collect::<String>());
+        Self {
+            schema: OutputSchema { name, schema: json!({ "anyOf": any_of }) },
+            strict: None,
+            variants: schemas.to_vec(),
+            union: true,
+        }
+    }
+
+    /// The name Python reports in errors: the type's, or `response_format`.
+    fn display_name(&self) -> String {
+        match self.variants.as_slice() {
+            [single] if !self.union && single.typed() => self.schema.name.clone(),
+            _ => "response_format".into(),
+        }
+    }
+
+    /// Python's `ProviderStrategyBinding.parse` after the JSON is read:
+    /// the answer with the name of the schema it follows.
+    fn parse(&self, value: Value) -> std::result::Result<(String, Value), String> {
+        if !self.union {
+            if let [single] = self.variants.as_slice() {
+                single.parse(&value)?;
+            }
+            return Ok((self.schema.name.clone(), value));
+        }
+        if !self.variants.iter().any(ResponseSchema::typed) {
+            return Ok((self.schema.name.clone(), value));
+        }
+        let mut errors = Vec::new();
+        for variant in &self.variants {
+            match variant.validate(&value) {
+                Ok(()) => return Ok((variant.schema.name.clone(), value)),
+                Err(error) => errors.push(format!("{}: {error}", variant.schema.name)),
+            }
+        }
+        Err(format!("Failed to parse data to {}: {}", self.schema.name, errors.join("; ")))
+    }
+
+    /// Sets [`strict`](Self::strict).
+    #[must_use]
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = Some(strict);
+        self
+    }
+}
+
+impl From<OutputSchema> for ProviderStrategy {
+    fn from(schema: OutputSchema) -> Self {
+        Self::new(schema)
+    }
+}
+
+impl From<ResponseSchema> for ProviderStrategy {
+    /// Answers of a schema made with [`ResponseSchema::of`] are checked, as
+    /// Python validates a Pydantic model.
+    fn from(schema: ResponseSchema) -> Self {
+        let typed = schema.typed();
+        Self {
+            schema: schema.schema.clone(),
+            strict: None,
+            variants: if typed { vec![schema] } else { Vec::new() },
+            union: false,
+        }
+    }
+}
+
+impl From<ProviderStrategy> for ResponseFormat {
+    fn from(strategy: ProviderStrategy) -> Self {
+        Self::Provider(strategy)
+    }
 }
 
 /// How an agent produces a structured final answer; read it with
@@ -308,12 +607,13 @@ pub(crate) enum Judgement {
 pub enum ResponseFormat {
     /// The provider constrains the reply to the schema. Models without that
     /// ability may ignore it.
-    Provider(OutputSchema),
+    Provider(ProviderStrategy),
     /// The schemas are offered as tools.
     Tool(ToolStrategy),
-    /// [`Provider`](Self::Provider) if the model
-    /// [supports it](ChatModel::supports_native_structured_output) and there
-    /// is one schema, otherwise [`Tool`](Self::Tool).
+    /// [`Provider`](Self::Provider) if the model supports it as LangChain's
+    /// `_supports_provider_strategy` decides (see
+    /// [`supports_provider_strategy`]), with several schemas as one that
+    /// accepts any of them; otherwise [`Tool`](Self::Tool).
     Auto(ToolStrategy),
 }
 
@@ -335,52 +635,63 @@ impl From<ToolStrategy> for ResponseFormat {
     }
 }
 
-/// A [`ResponseFormat`] decided for a model.
+/// LangChain's `FALLBACK_MODELS_WITH_STRUCTURED_OUTPUT`: if a model's profile
+/// does not say it supports native structured output, model names matching
+/// these patterns are assumed to. They are regexes so matches stay bounded to
+/// model-name segments instead of arbitrary substrings.
+pub const FALLBACK_MODELS_WITH_STRUCTURED_OUTPUT: &[&str] = &[
+    r"(^|[/:.])gpt-4\.1($|[-/:])",
+    r"(^|[/:.])gpt-4o($|[-/:])",
+    r"(^|[/:.])gpt-5($|[-/:])",
+    r"(^|[/:.])gpt-5\.1($|[-/:])",
+    r"(^|[/:.])gpt-5\.2(-\d{4}-\d{2}-\d{2})?($|[/:])",
+    r"(^|[/:.])gpt-5\.2-(chat|codex)($|[-/:])",
+    r"(^|[/:.])gpt-5\.3($|[-/:])",
+    r"(^|[/:.])gpt-5\.4(-\d{4}-\d{2}-\d{2})?($|[/:])",
+    r"(^|[/:.])gpt-5\.4-(mini|nano)($|[-/:])",
+    r"(^|[/:.])gpt-5\.5($|[-/:])",
+    r"(^|[/:.])gpt-6-(astra|luna|sol)($|[-/:])",
+    r"(^|[/:.])claude-(fable|mythos)-5(?:-\d{8})?(?:-v\d(?::\d)?)?($|[/:])",
+    r"(^|[/:.])claude-haiku-4-5(?:-\d{8})?(?:-v\d(?::\d)?)?($|[/:])",
+    r"(^|[/:.])claude-opus-4-(5|6|7|8)(?:-\d{8})?(?:-v\d(?::\d)?)?($|[/:])",
+    r"(^|[/:.])claude-sonnet-4-(5|6)(?:-\d{8})?(?:-v\d(?::\d)?)?($|[/:])",
+    r"(^|[/:.])grok-4($|[-.:/])",
+    r"(^|[/:.])grok-build($|[-/:])",
+];
+
+static FALLBACK_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    FALLBACK_MODELS_WITH_STRUCTURED_OUTPUT.iter().filter_map(|p| Regex::new(p).ok()).collect()
+});
+
+/// Whether `model` supports provider-native structured output, LangChain's
+/// `_supports_provider_strategy(model, tools)`. `has_tools` says whether the
+/// agent offers the model tools, which Gemini models before the 3 series
+/// cannot use together with structured output.
+///
+/// True when the model's [profile](ChatModel::profile) has
+/// `structured_output` (except for such a Gemini model with tools);
+/// otherwise when the lowercased [model name](ChatModel::model_name)
+/// matches one of [`FALLBACK_MODELS_WITH_STRUCTURED_OUTPUT`].
+pub fn supports_provider_strategy(model: &dyn ChatModel, has_tools: bool) -> bool {
+    let name = model.model_name().to_lowercase();
+    if model.profile().is_some_and(|profile| profile.structured_output == Some(true))
+        && !(has_tools && name.contains("gemini") && !name.contains("gemini-3"))
+    {
+        return true;
+    }
+    !name.is_empty() && FALLBACK_PATTERNS.iter().any(|pattern| pattern.is_match(&name))
+}
+
+/// The strategy of one model call, Python's `effective_response_format`.
 #[derive(Clone, Default)]
 pub(crate) enum Structured {
     #[default]
     None,
-    Provider(OutputSchema),
+    Provider(ProviderStrategy),
     Tool(ToolStrategy),
 }
 
 impl Structured {
-    /// Picks the strategy and checks the schemas against the tool names.
-    pub fn resolve(
-        format: Option<ResponseFormat>,
-        model: &dyn ChatModel,
-        tools: &BTreeSet<&str>,
-    ) -> Result<Self> {
-        let strategy = match format {
-            None => return Ok(Self::None),
-            Some(ResponseFormat::Provider(schema)) => return Ok(Self::Provider(schema)),
-            Some(ResponseFormat::Auto(strategy))
-                if strategy.schemas.len() == 1 && model.supports_native_structured_output() =>
-            {
-                return Ok(strategy
-                    .schemas
-                    .into_iter()
-                    .next()
-                    .map_or(Self::None, |s| Self::Provider(s.schema)));
-            }
-            Some(ResponseFormat::Auto(strategy) | ResponseFormat::Tool(strategy)) => strategy,
-        };
-        if strategy.schemas.is_empty() {
-            return Err(Error::Config("a tool strategy needs at least one schema".into()));
-        }
-        let mut names = BTreeSet::new();
-        for definition in strategy.definitions() {
-            definition.validate()?;
-            if tools.contains(definition.name.as_str()) || !names.insert(definition.name.clone()) {
-                return Err(Error::Config(format!(
-                    "the structured output tool `{}` has the name of another tool",
-                    definition.name
-                )));
-            }
-        }
-        Ok(Self::Tool(strategy))
-    }
-
     /// Tools to offer the model.
     pub fn tools(&self) -> Vec<ToolDefinition> {
         match self {

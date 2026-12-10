@@ -144,7 +144,10 @@ async fn policy_limits_apply() {
         .command_timeout(Duration::from_secs(1))
         .termination_timeout(Duration::from_millis(200))
         .max_output_lines(2);
-    let shell = Shell::new().without_approval().execution_policy(policy);
+    let shell = Shell::new()
+        .without_approval()
+        .execution_policy(policy)
+        .env("PATH", std::env::var("PATH").unwrap());
     let lines = if cfg!(windows) { "echo 1& echo 2& echo 3" } else { "echo 1; echo 2; echo 3" };
     let slow = if cfg!(windows) { "ping -n 4 127.0.0.1 > nul" } else { "sleep 3" };
     let calls = vec![
@@ -162,7 +165,11 @@ async fn policy_limits_apply() {
 #[cfg(windows)]
 #[tokio::test]
 async fn powershell_can_be_the_shell() {
-    let shell = Shell::new().without_approval().powershell();
+    let shell =
+        Shell::new().without_approval().powershell().env("PATH", std::env::var("PATH").unwrap());
+    // PowerShell needs `PATHEXT` to find `cmd`; as in Python, the shell gets
+    // only the variables given.
+    let shell = shell.env("PATHEXT", std::env::var("PATHEXT").unwrap());
     let calls = vec![
         call("set", "shell", json!({"command": "$n = 6 * 7"})),
         call("get", "shell", json!({"command": "\"n=$n\""})),

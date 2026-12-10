@@ -1,16 +1,14 @@
 //! A graph that can run.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 use std::task::Poll;
 
 use futures::FutureExt;
 use futures::stream::{self, BoxStream, StreamExt};
 use langchain_core::callbacks::{EventData, EventFilter, EventType, StreamEvent};
 use langchain_core::{Error, Result};
-use langgraph_checkpoint::{
-    Cache, CheckpointConfig, InMemoryCache, ListOptions, ThreadKey, now_ms,
-};
+use langgraph_checkpoint::{Cache, CheckpointConfig, ListOptions, ThreadKey, now_ms};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tracing::Instrument;
@@ -31,9 +29,9 @@ pub(crate) struct Inner<S: State> {
     pub edges: HashMap<String, Vec<Edge<S>>>,
     pub joins: Vec<Join>,
     pub handlers: Handlers,
-    pub cache: Arc<dyn Cache>,
+    /// Python `compile(cache=...)`; without it nothing is cached.
+    pub cache: Option<Arc<dyn Cache>>,
     pub options: CompileOptions,
-    pub running: Mutex<HashSet<ThreadKey>>,
     /// Whether the state after the input step is streamed as values. Python
     /// streams values only when output channels changed: the input of a
     /// state graph writes the state, that of an entrypoint does not.
@@ -48,16 +46,6 @@ pub(crate) const CACHE_NS_WRITES: &str = "__pregel_ns_writes";
 /// closures have none.
 pub(crate) fn cache_namespace(node: &str) -> Vec<String> {
     vec![CACHE_NS_WRITES.to_owned(), "__dynamic__".to_owned(), node.to_owned()]
-}
-
-/// The cache of a graph compiled without one: in memory, bounded, on Tokio's
-/// clock so that paused test time expires entries.
-pub(crate) fn memory_cache() -> Arc<dyn Cache> {
-    let start = tokio::time::Instant::now();
-    let base = now_ms();
-    let clock =
-        move || base.saturating_add(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX));
-    Arc::new(InMemoryCache::new().with_capacity(1024).with_clock(clock))
 }
 
 /// A validated graph. Cloning it is cheap.
@@ -79,36 +67,31 @@ impl<S: State> Clone for Graph<S> {
     }
 }
 
-/// Keeps a second run off a thread. Runs in other processes are not seen.
-struct Lease<'a> {
-    running: &'a Mutex<HashSet<ThreadKey>>,
-    key: ThreadKey,
-}
-
-impl Drop for Lease<'_> {
-    fn drop(&mut self) {
-        self.running.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.key);
-    }
-}
-
 impl<S: State> Graph<S> {
-    /// Deletes the cached results of these nodes, or of every node with a
-    /// [`CachePolicy`](crate::CachePolicy) when `nodes` is `None`. Python
-    /// `clear_cache` / `aclear_cache`.
+    /// Deletes the cached results of these nodes, or of every node when
+    /// `nodes` is `None` or empty; names that are not nodes are skipped.
+    /// Python `clear_cache` / `aclear_cache`: a graph compiled without a
+    /// cache fails with [`Error::InvalidInput`], Python's `ValueError`
+    /// `No cache is set for this graph. Cannot clear cache.`
     pub async fn clear_cache(&self, nodes: Option<&[&str]>) -> Result<()> {
-        let namespaces: Vec<Vec<String>> = self
-            .0
-            .nodes
-            .iter()
-            .filter(|(name, node)| {
-                node.options.cache.is_some() && nodes.is_none_or(|n| n.contains(&name.as_str()))
-            })
-            .map(|(name, _)| cache_namespace(name))
-            .collect();
+        let Some(cache) = &self.0.cache else {
+            return Err(Error::InvalidInput(
+                "No cache is set for this graph. Cannot clear cache.".into(),
+            ));
+        };
+        let namespaces: Vec<Vec<String>> = match nodes {
+            // `nodes or self.nodes.keys()`
+            Some(nodes) if !nodes.is_empty() => nodes
+                .iter()
+                .filter(|name| self.0.nodes.contains_key(**name))
+                .map(|name| cache_namespace(name))
+                .collect(),
+            _ => self.0.nodes.keys().map(|name| cache_namespace(name)).collect(),
+        };
         if namespaces.is_empty() {
             return Ok(());
         }
-        self.0.cache.clear(Some(&namespaces)).await
+        cache.clear(Some(&namespaces)).await
     }
 
     /// Starts a run and waits for it to finish or to be interrupted.
@@ -338,7 +321,6 @@ impl<S: State> Graph<S> {
         as_node: Option<&str>,
     ) -> Result<String> {
         let scope = self.scope(config, None, Durability::Sync)?;
-        let _lease = self.lease(&scope)?;
         pregel::update_state(&self.0, &scope, config.checkpoint_id.as_deref(), update, as_node)
             .await
     }
@@ -390,20 +372,26 @@ impl<S: State> Graph<S> {
         sink: Option<Sink>,
         trace: Option<Trace>,
     ) -> Result<RunOutput<S>> {
-        let mut scope = self.scope(config, sink, config.durability)?;
+        // Python checks the limit before a run starts.
+        config.checked_step_limit()?;
+        let mut scope = self.scope(config, sink, config.durability())?;
         scope.trace = trace;
-        let _lease = self.lease(&scope)?;
+        // Like Python, runs of the same thread are not kept apart: they may
+        // overlap, and the checkpoint written last is the latest.
         let Some(writer) = scope.writer.clone() else {
             return self.begin(input, config, scope).await;
         };
         // Writes in the background are done next to the run, and finished
-        // whichever way it ends.
+        // whichever way it ends: if this future is dropped, in a task of
+        // their own.
+        let mut unfinished = Unfinished(Some(Arc::clone(&writer)));
         let run = async {
             let result = self.begin(input, config, scope).await;
             writer.close();
             result
         };
         let (result, written) = futures::join!(run, writer.drain());
+        unfinished.0 = None;
         let output = result?;
         written?;
         Ok(output)
@@ -418,7 +406,11 @@ impl<S: State> Graph<S> {
         let checkpoint_id = config.checkpoint_id.as_deref();
         let start = match input {
             Input::New(update) => pregel::start(&scope, checkpoint_id, update).await?,
-            Input::Continue => pregel::proceed(&scope, checkpoint_id).await?,
+            Input::Continue => {
+                let (start, answers) = pregel::proceed(&scope, checkpoint_id).await?;
+                scope.answers = Arc::new(answers);
+                start
+            }
             Input::Resume(answers) => {
                 let (start, answers) = pregel::resume(&scope, checkpoint_id, answers).await?;
                 scope.answers = Arc::new(answers);
@@ -465,11 +457,13 @@ impl<S: State> Graph<S> {
             store: options.store.clone(),
             key: config.thread.clone(),
             namespace: String::new(),
+            checkpoint_ns: Arc::from(""),
             nested: false,
             sink,
             answers: Arc::new(BTreeMap::new()),
-            step_limit: config.step_limit(),
-            max_concurrency: config.max_concurrency,
+            step_limit: config.step_limit()?,
+            max_concurrency: config.max_concurrency.unwrap_or(usize::MAX),
+            cache: self.0.cache.clone(),
             context: config.context.clone(),
             handoff: Arc::default(),
             writer: options
@@ -479,16 +473,21 @@ impl<S: State> Graph<S> {
             trace: None,
             parents: Arc::default(),
             metadata: Arc::new(config.metadata.clone()),
+            tags: config.tags.clone().into(),
+            run_id: config.run_id.as_deref().map(Arc::from),
         })
     }
+}
 
-    fn lease(&self, scope: &Scope) -> Result<Option<Lease<'_>>> {
-        let Some(key) = scope.key.clone() else { return Ok(None) };
-        let running = &self.0.running;
-        if !running.lock().unwrap_or_else(PoisonError::into_inner).insert(key.clone()) {
-            return Err(Error::InvalidInput("this thread is already running".into()));
+/// The writer of a run that has not ended; dropping it writes what is left
+/// in the background.
+struct Unfinished(Option<Arc<Writer>>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(writer) = self.0.take() {
+            writer.finish_in_background();
         }
-        Ok(Some(Lease { running, key }))
     }
 }
 

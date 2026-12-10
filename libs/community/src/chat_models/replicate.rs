@@ -135,14 +135,17 @@ impl Prediction {
                 ..Default::default()
             })
         });
-        Ok(AiMessage {
-            content: vec![ContentBlock::Text { text: output_text(self.output) }],
+        let mut message = AiMessage {
+            content: vec![ContentBlock::text(output_text(self.output))],
             id: Some(self.id),
             model: Some(model.to_owned()),
             stop_reason: Some(StopReason::EndTurn),
             usage,
-            name: None,
-        })
+            ..AiMessage::default()
+        };
+        // Usage callbacks read the model from `model_name`.
+        message.response_metadata.insert("model_name".into(), model.into());
+        Ok(message)
     }
 }
 
@@ -380,7 +383,7 @@ fn flatten(messages: &[Message], separate_system: bool) -> Result<(Option<String
         content
             .iter()
             .map(|block| match block {
-                ContentBlock::Text { text } => Ok(text.as_str()),
+                ContentBlock::Text { text, .. } => Ok(text.as_str()),
                 _ => Err(Error::InvalidInput("Replicate text models take only text".into())),
             })
             .collect()
@@ -394,6 +397,11 @@ fn flatten(messages: &[Message], separate_system: bool) -> Result<(Option<String
             Message::Human { content, .. } => turns.push(("Human", text_of(content)?)),
             Message::Ai(reply) => turns.push(("AI", reply.text())),
             Message::Tool(result) => turns.push(("Tool result", result.content.clone())),
+            Message::Remove(_) => {
+                return Err(Error::InvalidInput(
+                    "a RemoveMessage cannot be sent to a chat model".into(),
+                ));
+            }
         }
     }
     let system = (!system.is_empty()).then(|| system.join("\n\n"));
@@ -491,6 +499,9 @@ impl ChunkDecoder for Decoder {
         };
         chunk.id = self.id.take();
         chunk.model = self.model.take();
+        if let Some(model) = &chunk.model {
+            chunk.response_metadata.insert("model_name".into(), model.clone().into());
+        }
         Ok(Some(chunk))
     }
 

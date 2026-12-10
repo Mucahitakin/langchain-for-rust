@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt};
 use langchain_core::callbacks::{EventFilter, StreamEvent};
 use langchain_core::{Error, Result};
-use langgraph_checkpoint::{CheckpointSaver, Store};
+use langgraph_checkpoint::{Cache, CheckpointSaver, Store};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -140,6 +140,13 @@ impl EntrypointBuilder {
     /// Long-term memory, read with [`Context::store`].
     pub fn store(mut self, store: Arc<dyn Store>) -> Self {
         self.options.store = Some(store);
+        self
+    }
+
+    /// Keeps the results of [tasks](super::Task) that have a
+    /// [`CachePolicy`](crate::CachePolicy), Python `@entrypoint(cache=...)`.
+    pub fn cache(mut self, cache: Arc<dyn Cache>) -> Self {
+        self.options.cache = Some(cache);
         self
     }
 
@@ -416,6 +423,9 @@ fn convert_event(mut event: Event, name: &str) -> Event {
         }
         EventKind::Update(update) if event.node == name => {
             EventKind::Update(update.pointer("/Return/value").cloned().unwrap_or(Value::Null))
+        }
+        EventKind::CachedUpdate(update) if event.node == name => {
+            EventKind::CachedUpdate(update.pointer("/Return/value").cloned().unwrap_or(Value::Null))
         }
         kind => kind,
     };

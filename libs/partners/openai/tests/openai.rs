@@ -58,6 +58,7 @@ async fn sends_a_tool_conversation() {
             content_blocks: Vec::new(),
             is_error: true,
             artifact: None,
+            ..ToolMessage::default()
         }),
     ])
     .with_tools(vec![ToolDefinition {
@@ -73,7 +74,7 @@ async fn sends_a_tool_conversation() {
     assert_eq!(reply.stop_reason, Some(StopReason::ToolUse));
     assert_eq!(reply.tool_calls().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a"]);
     assert!(matches!(&reply.content[1], ContentBlock::InvalidToolCall { id, .. } if id == "b"));
-    let usage = Usage { input_tokens: 9, output_tokens: 2, cached_input_tokens: 4 };
+    let usage = Usage::new(9, 2).with_cache_read(4);
     assert_eq!(reply.usage, Some(usage));
     assert_eq!(
         sent(&server).await,
@@ -292,4 +293,19 @@ async fn sends_message_names_but_never_artifacts() {
     assert_eq!(messages[2]["name"], "agent");
     // As in LangChain's ChatOpenAI, tool messages carry neither name nor artifact.
     assert_eq!(messages[3], json!({"role": "tool", "content": "done", "tool_call_id": "c"}));
+}
+
+#[test]
+fn embeddings_refuse_own_fields_with_pythons_message() {
+    let embeddings =
+        OpenAiEmbeddings::with_config("e", &"k".into(), HttpConfig::new("https://x.test")).unwrap();
+    let Err(langchain_core::Error::InvalidInput(message)) =
+        embeddings.with_body_field("input", serde_json::json!("x"))
+    else {
+        panic!("not refused as invalid input");
+    };
+    assert_eq!(
+        message,
+        "Parameters {'input'} should be specified explicitly. Instead they were passed in as part of `model_kwargs` parameter."
+    );
 }

@@ -6,6 +6,7 @@
 
 mod chat_models;
 mod embeddings;
+mod profiles;
 
 pub use chat_models::ChatMistralAi;
 pub use embeddings::MistralAiEmbeddings;
@@ -26,7 +27,8 @@ const COMPAT: Compatibility = Compatibility {
     stream_usage_option: false,
     tool_message_names: true,
     tool_call_ids: Some(tool_call_id),
-    required_choice: "any",
+    // `ChatMistralAI.bind_tools` passes `"any"` and `"required"` on as they are.
+    any_choice: "any",
     // Mistral has `json_schema`, but whether it is enforced depends on the model.
     native_structured_output: false,
     message_names: false,
@@ -37,6 +39,21 @@ const COMPAT: Compatibility = Compatibility {
     media_types: langchain_openai::IMAGE_MEDIA_TYPES,
     // Its LangChain integration does not copy prompt cache breakpoints.
     prompt_cache_breakpoints: false,
+    // `ChatMistralAI.with_structured_output`: `tool_choice="any"`, `strict`
+    // dropped, and JSON schema always strict.
+    structured_output: langchain_core::language_models::StructuredOutputStyle {
+        tool_choice: langchain_core::language_models::StructuredToolChoice::Any,
+        parallel_tool_calls: None,
+        strict_tools: false,
+        strict_schema: false,
+        forced_strict: Some(true),
+        strict_rejected_with_json_mode: false,
+        openai_refusals: false,
+        ..langchain_core::language_models::StructuredOutputStyle::BASE_OPENAI
+    },
+    // Its LangChain integration converts v1 content itself and sends no
+    // refusal parts.
+    refusal_parts: false,
     ..Compatibility::openai()
 };
 

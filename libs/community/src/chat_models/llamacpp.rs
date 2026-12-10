@@ -21,7 +21,7 @@
 use langchain_core::{Result, SecretString};
 use langchain_openai::{ChatOpenAi, Compatibility, HttpConfig};
 
-use crate::compat::{delegate_chat_model, openai_chat_model};
+use crate::compat::{delegate_chat_model, no_profile, openai_chat_model};
 
 /// Where `llama-server` listens by default.
 pub const DEFAULT_BASE_URL: &str = "http://localhost:8080/v1";
@@ -37,6 +37,19 @@ pub(crate) const COMPAT: Compatibility = Compatibility {
     // Images only, as before; its LangChain integration sends them as
     // `image_url` parts.
     media_types: langchain_openai::IMAGE_MEDIA_TYPES,
+    // `ChatLlamaCpp` is a `BaseChatModel` whose `with_structured_output`
+    // only calls the schema's tool, named in `tool_choice`; it takes no
+    // `method` or `strict`.
+    structured_output: langchain_core::language_models::StructuredOutputStyle {
+        tool_choice: langchain_core::language_models::StructuredToolChoice::Named,
+        json_mode: None,
+        json_schema: None,
+        method_unsupported: true,
+        strict_unsupported: true,
+        ..langchain_core::language_models::StructuredOutputStyle::LANGCHAIN_CORE
+    },
+    // Its LangChain integration sends no refusal content parts.
+    refusal_parts: false,
     ..Compatibility::openai()
 };
 
@@ -66,6 +79,7 @@ impl ChatLlamaCpp {
         api_key: Option<&SecretString>,
         config: HttpConfig,
     ) -> Result<Self> {
-        ChatOpenAi::compatible(model, &key_or_empty(api_key), config, COMPAT).map(Self)
+        ChatOpenAi::compatible(model, &key_or_empty(api_key), config, COMPAT)
+            .map(|model| Self(model.with_profile_lookup(no_profile)))
     }
 }

@@ -21,7 +21,8 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use super::base::{
-    ERROR, INTERRUPT, NO_WRITES, PendingWrite, RESUME, SCHEDULED, TASKS, Task, TaskProgress,
+    ERROR, INTERRUPT, NO_WRITES, NULL_TASK_ID, PendingWrite, RESUME, SCHEDULED, TASKS, Task,
+    TaskProgress,
 };
 use super::id::hashed_id;
 
@@ -256,10 +257,11 @@ pub fn result_from_writes<'a>(
 }
 
 /// The progress of each task that wrote something. Python
-/// `read_task_statuses`.
+/// `read_task_statuses`: writes of [`NULL_TASK_ID`] are input to the step,
+/// not a task's, and are left out.
 pub fn read_progress(writes: &[PendingWrite]) -> BTreeMap<String, TaskProgress> {
     let mut by_task: BTreeMap<String, Vec<(&str, &Value)>> = BTreeMap::new();
-    for (task, channel, value) in writes {
+    for (task, channel, value) in writes.iter().filter(|(task, ..)| task != NULL_TASK_ID) {
         by_task.entry(task.clone()).or_default().push((channel, value));
     }
     by_task
@@ -289,6 +291,17 @@ pub fn read_progress(writes: &[PendingWrite]) -> BTreeMap<String, TaskProgress> 
             (task, progress)
         })
         .collect()
+}
+
+/// The answer of a `Command(resume=...)` that names no interrupt, saved as
+/// the [`RESUME`] write of [`NULL_TASK_ID`]: Python gives it to the first
+/// question that has no answer of its own, also when the step is run again
+/// after a failure, until the step is done.
+pub fn null_resume(writes: &[PendingWrite]) -> Option<Value> {
+    writes
+        .iter()
+        .find(|(task, channel, _)| task == NULL_TASK_ID && channel == RESUME)
+        .map(|(.., value)| value.clone())
 }
 
 fn list(value: &Value) -> Vec<Value> {

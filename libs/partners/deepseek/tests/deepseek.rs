@@ -69,7 +69,7 @@ async fn replies_with_reasoning_and_json_mode() {
     assert!(!model.supports_media("image/png"));
     assert_eq!(reply.text(), "{\"a\":1}");
     assert_eq!(reasoning_text(&reply.content[0], "deepseek"), Some("Let me see."));
-    assert_eq!(reply.usage.unwrap().cached_input_tokens, 6);
+    assert_eq!(reply.usage.unwrap().cached_input_tokens(), 6);
 
     let body = sent(&server).await;
     assert_eq!(body["response_format"], json!({"type": "json_object"}));
@@ -109,6 +109,7 @@ async fn sends_reasoning_back_during_a_tool_turn() {
             content_blocks: Vec::new(),
             is_error: false,
             artifact: None,
+            ..ToolMessage::default()
         }),
     ])
     .with_tools(vec![tool()]);

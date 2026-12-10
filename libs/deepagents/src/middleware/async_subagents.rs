@@ -6,25 +6,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use langchain::agents::middleware::{Hook, Middleware, ModelRequest, NextModel};
+use langchain::agents::middleware::{Hook, HookKind, Jump, Middleware};
 use langchain::agents::{
     Agent, AgentState, AgentTool, AgentUpdate, Finish, ToolOutput, ToolRuntime,
 };
 use langchain::tools::ToolDefinition;
-use langchain::{AiMessage, Error, Message, Result};
+use langchain::{Error, Message, Result};
 use langgraph::{Context, RunConfig};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
-
-const PROMPT: &str = "Use `start_async_task` for long, self-contained work that can run while \
-    you go on; it returns a task id at once. Look at the result later with `check_async_task`, \
-    send more instructions with `update_async_task`, see all tasks with `list_async_tasks`, and \
-    stop work that is no longer needed with `cancel_async_task`. You are told when a task \
-    finishes. Do not check in a loop: do other work in between, or tell the user the task is \
-    running.";
 
 /// Most notifications kept per conversation until the main agent sees them.
 const MAX_INBOX: usize = 100;
@@ -358,32 +351,63 @@ impl Middleware for AsyncSubAgents {
             .collect())
     }
 
-    /// Tells the main agent which tasks finished since its last model call.
-    async fn before_model(&self, _: &AgentState, context: &Context) -> Result<Hook> {
-        let owner = context.thread_id().map(str::to_owned);
-        let events = lock(&self.0.shared.inbox).remove(&owner).unwrap_or_default();
-        if events.is_empty() {
-            return Ok(Hook::default());
-        }
-        let mut text = String::from("[Background tasks changed]");
-        for event in events {
-            let status = serde_json::to_value(event.status).unwrap_or_default();
-            let status = status.as_str().unwrap_or_default().to_owned();
-            let _ = write!(text, "\n- task {} ({}): {status}", event.task_id, event.subagent_type);
-        }
-        text.push_str("\nUse `check_async_task` to see a result.");
-        Ok(Hook::from(AgentUpdate::messages(vec![Message::human(text)])))
+    /// Python's `@hook_config(can_jump_to=["model"])` on `aafter_model`.
+    fn can_jump_to(&self, hook: HookKind) -> Vec<Jump> {
+        if hook == HookKind::AfterModel { vec![Jump::Model] } else { Vec::new() }
     }
 
-    async fn wrap_model_call(
-        &self,
-        mut request: ModelRequest,
-        next: NextModel<'_>,
-    ) -> Result<AiMessage> {
-        request.system.push(PROMPT.into());
-        next.run(request).await
+    /// Tells the main agent which tasks finished since its last model call.
+    async fn before_model(&self, _: &AgentState, context: &Context) -> Result<Hook> {
+        let notes = self.pull(context);
+        if notes.is_empty() {
+            return Ok(Hook::default());
+        }
+        Ok(Hook::from(AgentUpdate::messages(notes)))
+    }
+
+    /// Python's `aafter_model`: after a final answer, checks the tasks once
+    /// more and, on news, gives the model another turn. Each extra turn
+    /// needs new news, so the tasks bound how many there are.
+    async fn after_model(&self, state: &AgentState, context: &Context) -> Result<Hook> {
+        let Some(last) = state.messages.last() else { return Ok(Hook::default()) };
+        if matches!(last, Message::Ai(reply) if reply.tool_calls().next().is_some()) {
+            return Ok(Hook::default());
+        }
+        let notes = self.pull(context);
+        if notes.is_empty() {
+            return Ok(Hook::default());
+        }
+        Ok(Hook { jump: Some(Jump::Model), ..Hook::from(AgentUpdate::messages(notes)) })
     }
 }
+
+impl AsyncSubAgents {
+    /// One note for each task that changed since the last ones, Python's
+    /// `_apull` notifications, marked as added by the harness with
+    /// `lc_source="async_subagent"` and the event as `lc_data`.
+    fn pull(&self, context: &Context) -> Vec<Message> {
+        let owner = context.thread_id().map(str::to_owned);
+        let events = lock(&self.0.shared.inbox).remove(&owner).unwrap_or_default();
+        events
+            .into_iter()
+            .map(|event| {
+                let status = serde_json::to_value(event.status).unwrap_or_default();
+                let status = status.as_str().unwrap_or_default().to_owned();
+                let text = format!(
+                    "[Background tasks changed]
+- task {} ({}): {status}
+Use                      `check_async_task` to see a result.",
+                    event.task_id, event.subagent_type
+                );
+                let data = serde_json::to_value(&event).ok();
+                super::add_notification_metadata(Message::human(text), NOTIFICATION_SOURCE, data)
+            })
+            .collect()
+    }
+}
+
+/// Python's `_NOTIFICATION_SOURCE`, the `lc_source` of a task notification.
+const NOTIFICATION_SOURCE: &str = "async_subagent";
 
 fn parse<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T> {
     serde_json::from_value(args)
@@ -402,6 +426,13 @@ impl AgentTool for AsyncTool {
     }
 
     async fn call(&self, args: Value, runtime: ToolRuntime) -> Result<ToolOutput> {
+        // Python answers the model with text when a task or type is unknown.
+        ToolOutput::answer_tool_errors(self.run(args, runtime).await)
+    }
+}
+
+impl AsyncTool {
+    async fn run(&self, args: Value, runtime: ToolRuntime) -> Result<ToolOutput> {
         let owner = runtime.context.thread_id().map(str::to_owned);
         let registry = &self.registry;
         match self.kind {

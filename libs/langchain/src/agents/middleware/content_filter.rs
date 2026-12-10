@@ -138,6 +138,11 @@ impl Middleware for ContentFilter {
         crate::agents::middleware::Hooks::NONE.with_before_agent().with_after_model()
     }
 
+    fn can_jump_to(&self, _: super::HookKind) -> Vec<Jump> {
+        // Python's `@hook_config(can_jump_to=["end"])`.
+        vec![Jump::End]
+    }
+
     async fn before_agent(&self, state: &AgentState, _: &Context) -> Result<Hook> {
         if !self.input {
             return Ok(Hook::default());

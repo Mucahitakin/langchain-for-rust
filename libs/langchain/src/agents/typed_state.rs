@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 pub const RESERVED_STATE_KEYS: &[&str] = &[
     "messages",
     "jump_to",
+    super::nodes::TOOL_END_KEY,
     super::structured::RESPONSE_KEY,
     super::structured::RETRIES_KEY,
     super::multi_agent::KEY,
@@ -32,9 +33,25 @@ const MAX_INLINE_DEPTH: usize = 16;
 /// Made from a Rust type with [`of`](Self::of) or from a JSON Schema with
 /// [`from_json_schema`](Self::from_json_schema). References to definitions are
 /// inlined, so every field schema stands alone.
+///
+/// A field can be left out of the agent's input or output, Python's
+/// `OmitFromInput`, `OmitFromOutput`, and `PrivateStateAttr` annotations: see
+/// [`private`](Self::private), [`omit_from_input`](Self::omit_from_input), and
+/// [`omit_from_output`](Self::omit_from_output).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StateSchema {
     fields: BTreeMap<String, Value>,
+    /// Fields left out of the input or output.
+    omitted: BTreeMap<String, Omit>,
+}
+
+/// Where a state field is left out, Python's `OmitFromSchema(input, output)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Omit {
+    /// Not taken from the input of a run.
+    pub input: bool,
+    /// Not part of the output of a run.
+    pub output: bool,
 }
 
 impl StateSchema {
@@ -58,7 +75,63 @@ impl StateSchema {
             .unwrap_or(&empty);
         let fields =
             properties.iter().map(|(name, field)| (name.clone(), inline(field, defs, 0))).collect();
-        Ok(Self { fields })
+        Ok(Self { fields, omitted: BTreeMap::new() })
+    }
+
+    /// Keeps a field private, Python's `PrivateStateAttr`: a run's input
+    /// cannot set it and its output does not show it, so only the agent's
+    /// steps see it. Fails at [`build`](super::AgentBuilder::build) if the
+    /// schema has no such field.
+    #[must_use]
+    pub fn private(self, field: &str) -> Self {
+        self.omit(field, Omit { input: true, output: true })
+    }
+
+    /// Leaves a field out of a run's input, Python's `OmitFromInput`: values
+    /// for it in the input are ignored.
+    #[must_use]
+    pub fn omit_from_input(self, field: &str) -> Self {
+        self.omit(field, Omit { input: true, output: false })
+    }
+
+    /// Leaves a field out of a run's output, Python's `OmitFromOutput`: the
+    /// state of an [`AgentOutcome`](super::AgentOutcome) and the state events
+    /// of the agent's streams do not show it.
+    #[must_use]
+    pub fn omit_from_output(self, field: &str) -> Self {
+        self.omit(field, Omit { input: false, output: true })
+    }
+
+    fn omit(mut self, field: &str, omit: Omit) -> Self {
+        let entry = self.omitted.entry(field.to_owned()).or_default();
+        entry.input |= omit.input;
+        entry.output |= omit.output;
+        self
+    }
+
+    /// Where a field is left out; the default for fields that are not.
+    pub fn omitted(&self, field: &str) -> Omit {
+        self.omitted.get(field).copied().unwrap_or_default()
+    }
+
+    /// Fields left out of the input of a run.
+    pub fn omitted_from_input(&self) -> impl Iterator<Item = &str> {
+        self.omitted.iter().filter(|(_, omit)| omit.input).map(|(field, _)| field.as_str())
+    }
+
+    /// Fields left out of the output of a run.
+    pub fn omitted_from_output(&self) -> impl Iterator<Item = &str> {
+        self.omitted.iter().filter(|(_, omit)| omit.output).map(|(field, _)| field.as_str())
+    }
+
+    /// Fails for a field marked as omitted that the schema does not have.
+    fn check_omitted(&self, owner: &str) -> Result<()> {
+        match self.omitted.keys().find(|field| !self.fields.contains_key(*field)) {
+            Some(field) => Err(Error::Config(format!(
+                "{owner} marks the state field `{field}` as omitted, but declares no such field"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Names of the fields.
@@ -85,6 +158,7 @@ impl StateSchema {
         owner: &str,
         owners: &mut BTreeMap<String, String>,
     ) -> Result<()> {
+        other.check_omitted(owner)?;
         for (name, schema) in &other.fields {
             if RESERVED_STATE_KEYS.contains(&name.as_str()) {
                 return Err(Error::Config(format!(
@@ -99,10 +173,26 @@ impl StateSchema {
                          different schemas"
                     )));
                 }
-                Some(_) => {}
+                // As in Python's `_resolve_schema`, a field is left out only
+                // if every declaration of it leaves it out.
+                Some(_) => {
+                    let mine = self.omitted(name);
+                    let theirs = other.omitted(name);
+                    let both = Omit {
+                        input: mine.input && theirs.input,
+                        output: mine.output && theirs.output,
+                    };
+                    self.omitted.remove(name);
+                    if both != Omit::default() {
+                        self.omitted.insert(name.clone(), both);
+                    }
+                }
                 None => {
                     self.fields.insert(name.clone(), schema.clone());
                     owners.insert(name.clone(), owner.to_owned());
+                    if let Some(omit) = other.omitted.get(name) {
+                        self.omitted.insert(name.clone(), *omit);
+                    }
                 }
             }
         }

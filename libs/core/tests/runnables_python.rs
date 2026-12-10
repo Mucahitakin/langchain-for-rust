@@ -137,6 +137,25 @@ async fn retry_follows_python() {
         RunnableRetry::new(always).with_stop_after_attempt(2).with_wait_exponential_jitter(false);
     assert!(retry.invoke(1).await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // `with_retry()` is Python's: every error, three attempts, and a
+    // provider's `Retry-After` is ignored.
+    calls.store(0, Ordering::SeqCst);
+    let counter = Arc::clone(&calls);
+    let limited = RunnableLambda::new(move |_: i32| -> Result<i32> {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Err(Error::Provider {
+            provider: "p".into(),
+            status: Some(429),
+            message: String::new(),
+            retryable: false,
+            retry_after: Some(Duration::from_secs(3600)),
+        })
+    });
+    let started = tokio::time::Instant::now();
+    assert!(limited.with_retry().invoke(1).await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 #[tokio::test]

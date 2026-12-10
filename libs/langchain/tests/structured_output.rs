@@ -4,8 +4,11 @@
 
 use std::sync::Arc;
 
+use langchain::agents::middleware::{
+    ModelRequest, ModelResponse, StructuredResponse, wrap_model_call,
+};
 use langchain::agents::*;
-use langchain::core::language_models::ToolChoice;
+use langchain::core::language_models::{StructuredOutputStyle, ToolChoice};
 use langchain::core::utils::OutputSchema;
 use langchain::testing::FakeChatModel;
 use langchain::tools::FnTool;
@@ -61,7 +64,7 @@ fn tool_results(outcome: &AgentOutcome) -> Vec<(String, String, bool)> {
         .collect()
 }
 
-/// A scripted model whose provider enforces schemas.
+/// A scripted model whose profile says it supports native structured output.
 struct Native(Arc<FakeChatModel>);
 
 #[async_trait::async_trait]
@@ -74,8 +77,8 @@ impl ChatModel for Native {
         "native"
     }
 
-    fn supports_native_structured_output(&self) -> bool {
-        true
+    fn profile(&self) -> Option<ModelProfile> {
+        Some(ModelProfile { structured_output: Some(true), ..ModelProfile::default() })
     }
 
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
@@ -103,7 +106,7 @@ async fn a_valid_tool_call_is_the_answer_and_ends_the_run() {
     let sent = &model.requests()[0];
     assert!(sent.output_schema.is_none());
     assert!(sent.tools.iter().any(|t| t.name == "city"));
-    assert_eq!(sent.tool_choice, Some(ToolChoice::Required));
+    assert_eq!(sent.tool_choice, Some(ToolChoice::Any));
 }
 
 #[tokio::test]
@@ -121,10 +124,14 @@ async fn invalid_answers_are_sent_back_for_another_try() {
     assert_eq!(model.requests().len(), 4);
     let results = tool_results(&outcome);
     let prefix = "Error: Failed to parse structured output for tool 'city': ";
-    assert!(results[..3].iter().all(|r| r.1.starts_with(prefix) && r.2), "{results:?}");
+    // As in Python, whose retry `ToolMessage` keeps the status "success".
+    assert!(results[..3].iter().all(|r| r.1.starts_with(prefix) && !r.2), "{results:?}");
     assert!(results[0].1.contains("arguments.name"));
     assert!(results[1].1.contains("population"));
-    assert!(results[3].1.starts_with("Returning structured response"));
+    assert_eq!(
+        results[3].1,
+        "Returning structured response: {'name': 'Ankara', 'population': 5700000}"
+    );
     assert_eq!(outcome.parse::<City>().unwrap().name, "Ankara");
 }
 
@@ -140,7 +147,7 @@ async fn several_answers_in_one_reply_are_refused() {
     let results = tool_results(&outcome);
     for result in &results[..2] {
         assert!(result.1.starts_with("Error: Model incorrectly returned multiple structured"));
-        assert!(result.1.contains("(city, city)") && result.2);
+        assert!(result.1.contains("(city, city) when only one is expected") && !result.2);
     }
 }
 
@@ -202,24 +209,28 @@ async fn errors_can_fail_the_run_or_be_reworded() {
 }
 
 #[tokio::test]
-async fn other_calls_next_to_the_answer_are_not_run() {
+async fn other_calls_next_to_the_answer_still_run() {
+    // Python's `model_to_tools` edge sends the other calls to the tools, and
+    // `tools_to_model` then ends the run, a structured-output tool having a
+    // result.
     #[derive(Deserialize, JsonSchema)]
     struct Nothing {}
     let model = Arc::new(FakeChatModel::new([calls(vec![
         call("1", "probe", json!({})),
         call("2", "city", ankara()),
     ])]));
-    let probe = FnTool::new("probe", "Probes.", |_: Nothing| async { panic!("must not run") });
-    let agent = Agent::builder(model)
+    let probe = FnTool::new("probe", "Probes.", |_: Nothing| async { Ok("probed".to_owned()) });
+    let agent = Agent::builder(model.clone())
         .tool(probe.unwrap())
         .response_format(ToolStrategy::new(city()))
         .build()
         .unwrap();
     let outcome = agent.run("x").await.unwrap();
-    assert_eq!(outcome.finish, Finish::Completed);
+    assert_eq!(model.requests().len(), 1);
+    assert_eq!(outcome.parse::<City>().unwrap().name, "Ankara");
     let results = tool_results(&outcome);
     assert_eq!(results.len(), 2);
-    assert!(results.iter().any(|r| r.0 == "1" && r.1.starts_with("not run") && r.2));
+    assert!(results.iter().any(|r| r.0 == "1" && r.1 == "probed" && !r.2));
 }
 
 #[tokio::test]
@@ -244,16 +255,79 @@ async fn the_default_strategy_follows_the_model() {
     assert_eq!(sent.output_schema.as_ref().unwrap().name, "city");
     assert!(sent.tools.is_empty() && sent.tool_choice.is_none());
 
-    // A union always needs tools.
-    let fake = Arc::new(FakeChatModel::new([calls(vec![call("1", "city", ankara())])]));
+    // A union is Python's `ProviderStrategy(A | B)`: one schema that
+    // accepts either, named `response_format_xxxx`; the answer is the
+    // member it fits.
+    let fake = Arc::new(FakeChatModel::new([says(r#"{"celsius": 21.5}"#)]));
     let union = ResponseFormat::Auto(ToolStrategy::union([
         city(),
         ResponseSchema::of::<Weather>("weather").unwrap(),
     ]));
     let agent =
         Agent::builder(Arc::new(Native(fake.clone()))).response_format(union).build().unwrap();
-    assert_eq!(agent.run("x").await.unwrap().structured_response_name(), Some("city"));
-    assert!(fake.requests()[0].output_schema.is_none());
+    let outcome = agent.run("x").await.unwrap();
+    assert_eq!(outcome.structured_response_name(), Some("weather"));
+    assert_eq!(outcome.parse::<Weather>().unwrap(), Weather { celsius: 21.5 });
+    let sent = fake.requests()[0].output_schema.clone().unwrap();
+    assert!(sent.name.starts_with("response_format_") && sent.name.len() == 20, "{}", sent.name);
+    assert_eq!(sent.schema["anyOf"].as_array().unwrap().len(), 2);
+    assert!(fake.requests()[0].tools.is_empty());
+}
+
+#[tokio::test]
+async fn openai_compatible_models_get_strict_tools_with_the_provider_strategy() {
+    // Python's `_is_openai_compatible_model`: `bind_tools(..., strict=True)`.
+    for (style, strict) in
+        [(StructuredOutputStyle::OPENAI, Some(true)), (StructuredOutputStyle::LANGCHAIN_CORE, None)]
+    {
+        let model = Arc::new(
+            FakeChatModel::new([says(&ankara().to_string())]).with_structured_output_style(style),
+        );
+        let agent = Agent::builder(model.clone())
+            .output_schema(OutputSchema::of::<City>("city").unwrap())
+            .build()
+            .unwrap();
+        let _ = agent.run("x").await.unwrap();
+        assert_eq!(model.requests()[0].strict, strict);
+    }
+}
+
+#[tokio::test]
+async fn raw_json_schemas_are_not_validated() {
+    // Python's `_parse_with_schema` returns the data of a `json_schema` kind
+    // as it is, with a tool strategy and with the provider.
+    let raw = OutputSchema {
+        name: "city".into(),
+        schema: json!({
+            "type": "object",
+            "description": "A city.",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        }),
+    };
+    let model = Arc::new(FakeChatModel::new([calls(vec![call("1", "city", json!({"name": 3}))])]));
+    let agent = Agent::builder(model.clone())
+        .response_format(ToolStrategy::new(raw.clone()))
+        .build()
+        .unwrap();
+    let outcome = agent.run("x").await.unwrap();
+    assert_eq!(outcome.structured_response(), Some(&json!({"name": 3})));
+    // `_SchemaSpec.description`: the schema's own description.
+    let tool = model.requests()[0].tools.iter().find(|t| t.name == "city").cloned().unwrap();
+    assert_eq!(tool.description, "A city.");
+
+    let model = Arc::new(FakeChatModel::new([says(r#"{"other": true}"#)]));
+    let agent = Agent::builder(model).output_schema(raw).build().unwrap();
+    let outcome = agent.run("x").await.unwrap();
+    assert_eq!(outcome.structured_response(), Some(&json!({"other": true})));
+
+    // A typed schema without a description has an empty one.
+    let model = Arc::new(FakeChatModel::new([calls(vec![call("1", "city", ankara())])]));
+    let agent =
+        Agent::builder(model.clone()).response_format(ToolStrategy::new(city())).build().unwrap();
+    let _ = agent.run("x").await.unwrap();
+    let tool = model.requests()[0].tools.iter().find(|t| t.name == "city").cloned().unwrap();
+    assert_eq!(tool.description, "");
 }
 
 #[tokio::test]
@@ -266,6 +340,117 @@ async fn output_schema_still_asks_the_provider() {
     let outcome = agent.run("x").await.unwrap();
     assert_eq!(outcome.parse::<City>().unwrap().name, "Ankara");
     assert!(model.requests()[0].output_schema.is_some());
+    assert_eq!(model.requests()[0].output_schema_strict, None);
+}
+
+#[tokio::test]
+async fn a_strict_provider_strategy_asks_for_strict_output() {
+    // Python's `to_model_kwargs` sends `"strict": true` only when strict.
+    for (strict, sent) in [(true, Some(true)), (false, None)] {
+        let model = Arc::new(FakeChatModel::new([says(&ankara().to_string())]));
+        let strategy =
+            ProviderStrategy::new(OutputSchema::of::<City>("city").unwrap()).with_strict(strict);
+        let agent = Agent::builder(model.clone()).response_format(strategy).build().unwrap();
+        let outcome = agent.run("x").await.unwrap();
+        assert_eq!(outcome.parse::<City>().unwrap().name, "Ankara");
+        assert_eq!(model.requests()[0].output_schema_strict, sent);
+    }
+}
+
+#[tokio::test]
+async fn middleware_can_change_the_response_format() {
+    // Python's `request.override(response_format=...)`: a middleware may
+    // switch to the provider, drop the format, or narrow a union.
+    let weather = || ResponseSchema::of::<Weather>("weather").unwrap();
+    let to_provider = wrap_model_call(|request: ModelRequest, next| {
+        Box::pin(async move {
+            let strategy = ProviderStrategy::new(OutputSchema::of::<City>("city").unwrap());
+            next.call(request.with_response_format(Some(strategy.into()))).await
+        })
+    });
+    let model = Arc::new(FakeChatModel::new([says(&ankara().to_string())]));
+    let agent = Agent::builder(model.clone())
+        .response_format(ToolStrategy::new(city()))
+        .middleware(to_provider)
+        .build()
+        .unwrap();
+    let outcome = agent.run("x").await.unwrap();
+    assert_eq!(outcome.parse::<City>().unwrap().name, "Ankara");
+    let sent = &model.requests()[0];
+    assert!(sent.output_schema.is_some() && sent.tools.is_empty());
+
+    let narrow = wrap_model_call(|request: ModelRequest, next| {
+        Box::pin(async move {
+            let format = ResponseFormat::Tool(ToolStrategy::new(city()));
+            next.call(request.with_response_format(Some(format))).await
+        })
+    });
+    let model = Arc::new(FakeChatModel::new([calls(vec![call("1", "city", ankara())])]));
+    let agent = Agent::builder(model.clone())
+        .response_format(ToolStrategy::new(city()).or(weather()))
+        .middleware(narrow)
+        .build()
+        .unwrap();
+    assert_eq!(agent.run("x").await.unwrap().finish, Finish::Completed);
+    let names: Vec<_> = model.requests()[0].tools.iter().map(|t| t.name.clone()).collect();
+    assert_eq!(names, ["city"]);
+
+    // A tool strategy may not add schemas the agent was not made with.
+    let widen = wrap_model_call(|request: ModelRequest, next| {
+        Box::pin(async move {
+            let format = ResponseFormat::Tool(ToolStrategy::new(
+                ResponseSchema::of::<Weather>("weather").unwrap(),
+            ));
+            next.call(request.with_response_format(Some(format))).await
+        })
+    });
+    let model = Arc::new(FakeChatModel::new([says("x")]));
+    let agent = Agent::builder(model)
+        .response_format(ToolStrategy::new(city()))
+        .middleware(widen)
+        .build()
+        .unwrap();
+    let error = agent.run("x").await.unwrap_err();
+    assert!(error.to_string().contains(
+        "ToolStrategy specifies tool 'weather' which wasn't declared in the original response \
+         format when creating the agent."
+    ));
+}
+
+#[tokio::test]
+async fn a_middleware_can_return_a_structured_response() {
+    // Python's `ModelResponse(result=..., structured_response=...)` from
+    // `wrap_model_call` sets the answer and ends the run.
+    let answer = wrap_model_call(|_request: ModelRequest, _next| {
+        Box::pin(async move {
+            Ok(ModelResponse::new(
+                vec![Message::Ai(AiMessage::new("cached"))],
+                Some(StructuredResponse { name: "city".into(), value: ankara() }),
+            ))
+        })
+    });
+    let model = Arc::new(FakeChatModel::new([]));
+    let agent = Agent::builder(model)
+        .response_format(ToolStrategy::new(city()))
+        .middleware(answer)
+        .build()
+        .unwrap();
+    let outcome = agent.run("x").await.unwrap();
+    assert_eq!(outcome.parse::<City>().unwrap().name, "Ankara");
+    assert_eq!(outcome.text(), "cached");
+
+    // A middleware that passes the reply on keeps the answer below it.
+    let passing = wrap_model_call(|request: ModelRequest, next| {
+        Box::pin(async move { next.run(request).await })
+    });
+    let model = Arc::new(FakeChatModel::new([calls(vec![call("1", "city", ankara())])]));
+    let agent = Agent::builder(model)
+        .response_format(ToolStrategy::new(city()))
+        .middleware(passing)
+        .build()
+        .unwrap();
+    let outcome = agent.run("x").await.unwrap();
+    assert_eq!(outcome.parse::<City>().unwrap().name, "Ankara");
 }
 
 #[test]
@@ -281,11 +466,12 @@ fn format_names_must_not_clash_with_tools() {
 }
 
 #[test]
-fn plain_schemas_are_checked_too() {
+fn only_typed_schemas_are_checked() {
+    // A raw JSON Schema is Python's `json_schema` kind: not validated.
     let schema = ResponseSchema::from(OutputSchema::of::<City>("city").unwrap());
+    assert!(schema.validate(&json!({"name": "A", "population": 1.5})).is_ok());
+    let schema = city();
     assert!(schema.validate(&ankara()).is_ok());
-    let error = schema.validate(&json!({"name": "A", "population": 1, "x": 1})).unwrap_err();
-    assert!(error.contains("unexpected field `x`"), "{error}");
     let error = schema.validate(&json!({"name": "A", "population": 1.5})).unwrap_err();
     assert!(error.contains("arguments.population"), "{error}");
 }
@@ -295,6 +481,7 @@ async fn a_new_run_forgets_the_old_answer() {
     let model = Arc::new(FakeChatModel::new([
         calls(vec![call("1", "city", ankara())]),
         says("no tools needed"),
+        calls(vec![call("2", "city", json!({"name": "Izmir", "population": 1}))]),
     ]));
     let agent = Agent::builder(model)
         .response_format(ToolStrategy::new(city()))
@@ -304,7 +491,101 @@ async fn a_new_run_forgets_the_old_answer() {
     let thread = RunConfig::thread("t").unwrap();
     let first = agent.invoke(vec![Message::human("a")], &thread).await.unwrap();
     assert!(first.structured_response().is_some());
+    // Python clears the answer at every model call, so the old one does not
+    // end the new run: without an answer the model is asked again.
     let second = agent.invoke(vec![Message::human("b")], &thread).await.unwrap();
     assert_eq!(second.finish, Finish::Completed);
-    assert!(second.structured_response().is_none());
+    assert_eq!(second.parse::<City>().unwrap().name, "Izmir");
+}
+
+/// A scripted model with this name and, optionally, a profile.
+struct Named {
+    name: &'static str,
+    profile: Option<ModelProfile>,
+}
+
+#[async_trait::async_trait]
+impl ChatModel for Named {
+    fn provider(&self) -> &str {
+        "named"
+    }
+
+    fn model_name(&self) -> &str {
+        self.name
+    }
+
+    fn profile(&self) -> Option<ModelProfile> {
+        self.profile.clone()
+    }
+
+    async fn generate(&self, _request: &ChatRequest) -> Result<AiMessage> {
+        says("")
+    }
+}
+
+fn named(name: &'static str, structured_output: Option<bool>) -> Named {
+    let profile = structured_output
+        .map(|value| ModelProfile { structured_output: Some(value), ..ModelProfile::default() });
+    Named { name, profile }
+}
+
+#[test]
+fn provider_strategy_follows_python_supports_provider_strategy() {
+    // The profile decides first.
+    assert!(supports_provider_strategy(&named("anything", Some(true)), false));
+    assert!(!supports_provider_strategy(&named("anything", Some(false)), false));
+    assert!(!supports_provider_strategy(&named("anything", None), false));
+    // Gemini before the 3 series cannot combine it with tools.
+    assert!(supports_provider_strategy(&named("gemini-2.5-flash", Some(true)), false));
+    assert!(!supports_provider_strategy(&named("gemini-2.5-flash", Some(true)), true));
+    assert!(supports_provider_strategy(&named("models/Gemini-3-pro", Some(true)), true));
+    // Otherwise known names match whole segments, case-insensitively.
+    for name in [
+        "gpt-4o",
+        "openai:gpt-4o-mini",
+        "GPT-4.1",
+        "gpt-5.2-2025-12-11",
+        "gpt-5.4-nano",
+        "claude-opus-4-6",
+        "anthropic/claude-sonnet-4-5-20250929",
+        "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "grok-4.1-fast",
+    ] {
+        assert!(supports_provider_strategy(&named(name, None), true), "{name}");
+    }
+    for name in ["gpt-4o1", "my-gpt-4o", "gpt-5.2-mini", "claude-opus-4-1", "gpt-4", "", "fake"] {
+        assert!(!supports_provider_strategy(&named(name, None), false), "{name}");
+    }
+    // A profile saying false still falls back to the names, as in Python.
+    assert!(supports_provider_strategy(&named("gpt-4o", Some(false)), false));
+    // Every pattern compiles.
+    for pattern in FALLBACK_MODELS_WITH_STRUCTURED_OUTPUT {
+        assert!(regex_compiles(pattern), "{pattern}");
+    }
+}
+
+fn regex_compiles(pattern: &str) -> bool {
+    // A pattern that does not compile matches nothing; check through a name
+    // each one is meant to match.
+    let samples = [
+        "gpt-4.1",
+        "gpt-4o",
+        "gpt-5",
+        "gpt-5.1",
+        "gpt-5.2",
+        "gpt-5.2-chat",
+        "gpt-5.3",
+        "gpt-5.4",
+        "gpt-5.4-mini",
+        "gpt-5.5",
+        "gpt-6-sol",
+        "claude-fable-5",
+        "claude-haiku-4-5",
+        "claude-opus-4-5",
+        "claude-sonnet-4-6",
+        "grok-4",
+        "grok-build",
+    ];
+    let index = FALLBACK_MODELS_WITH_STRUCTURED_OUTPUT.iter().position(|p| *p == pattern);
+    index.is_some_and(|i| supports_provider_strategy(&named(samples[i], None), false))
 }

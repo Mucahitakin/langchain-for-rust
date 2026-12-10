@@ -35,6 +35,8 @@ pub(crate) const COMPAT: Compatibility = Compatibility {
     // Images only, as before; its LangChain integration sends them as
     // `image_url` parts.
     media_types: langchain_openai::IMAGE_MEDIA_TYPES,
+    // Integrations built on `BaseChatOpenAI` do structured output its way.
+    structured_output: langchain_core::language_models::StructuredOutputStyle::BASE_OPENAI,
     ..Compatibility::openai()
 };
 

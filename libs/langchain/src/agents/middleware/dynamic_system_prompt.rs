@@ -17,11 +17,14 @@ type Prompt = dyn Fn(Arc<AgentState>, Context) -> BoxFuture<'static, Result<Stri
 /// Computes the system prompt from the state and the run's context (see
 /// [`Context::context`]) before every model call.
 ///
-/// By default the result replaces the system prompt parts present when this
-/// middleware runs, which include the agent's own prompt and those of the
-/// middleware added before it; parts added by middleware after it are kept.
-/// With [`appending`](Self::appending) it is added as one more part instead. An
-/// empty result leaves no part. An error fails the model call.
+/// By default the result replaces the system message present when this
+/// middleware runs, which holds the agent's own prompt and what middleware
+/// added before it added; middleware after it can still add to it. This is
+/// Python's `@dynamic_prompt`, which does
+/// `request.override(system_message=SystemMessage(content=prompt))`. With
+/// [`appending`](Self::appending) it is added to the end of the system
+/// message instead (see [`ModelRequest::append_system_prompt`]). An error
+/// fails the model call.
 #[derive(Clone)]
 pub struct DynamicSystemPrompt {
     prompt: Arc<Prompt>,
@@ -59,7 +62,8 @@ impl DynamicSystemPrompt {
         }
     }
 
-    /// Adds the prompt to the existing parts instead of replacing them.
+    /// Adds the prompt to the end of the system message instead of replacing
+    /// it.
     #[must_use]
     pub fn appending(mut self) -> Self {
         self.append = true;
@@ -79,10 +83,11 @@ impl Middleware for DynamicSystemPrompt {
         next: NextModel<'_>,
     ) -> Result<AiMessage> {
         let prompt = (self.prompt)(Arc::clone(&request.state), request.context.clone()).await?;
-        if !self.append {
-            request.system.clear();
+        if self.append {
+            request.append_system_prompt(&prompt);
+        } else {
+            request = request.with_system_prompt(Some(prompt));
         }
-        request.system.push(prompt);
         next.run(request).await
     }
 }

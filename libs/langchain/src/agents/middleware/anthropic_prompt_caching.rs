@@ -1,7 +1,7 @@
 //! Prompt caching for Claude.
 
 use async_trait::async_trait;
-use langchain_core::{AiMessage, Error, Result};
+use langchain_core::{AiMessage, ContentBlock, Error, Message, Result};
 use serde_json::json;
 
 use super::{Middleware, ModelRequest, NextModel, provider};
@@ -110,11 +110,21 @@ impl Middleware for AnthropicPromptCaching {
             }
             return next.run(request).await;
         }
-        let system = usize::from(request.system.iter().any(|part| !part.trim().is_empty()));
+        // Python counts the system message as one more message.
+        let system = usize::from(request.system_message.is_some());
         if request.chat.messages.len() + system < self.min_messages {
             return next.run(request).await;
         }
         let cache_control = json!({"type": "ephemeral", "ttl": self.ttl.as_str()});
+        // Python's `_tag_system_message`: the last block of a system message
+        // with content gets the breakpoint.
+        if let Some(system) = &request.system_message {
+            let mut blocks = super::system_content_blocks(system);
+            if let Some(ContentBlock::Text { extras, .. }) = blocks.last_mut() {
+                extras.insert("cache_control".into(), cache_control.clone());
+                request.system_message = Some(Message::system_blocks(blocks));
+            }
+        }
         provider::update(&mut request.chat, "anthropic", |options| {
             options.insert("cache_control".into(), cache_control);
         });

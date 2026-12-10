@@ -5,10 +5,14 @@ mod response;
 mod stream;
 
 use async_trait::async_trait;
+use langchain_core::language_models::{
+    ModelProfile, StructuredOutputMethod, StructuredOutputStyle,
+};
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Error, Result, SecretString};
 use langchain_http::{HttpClient, HttpConfig, chunk_stream, decode_sse};
 use serde_json::{Map, Value};
 
+use crate::profiles::{ProfileLookup, chat_completions_profile};
 use crate::{API_KEY_VARIABLE, BASE_URL, Compatibility, client};
 use request::{RESERVED_FIELDS, WireRequest};
 use response::WireResponse;
@@ -28,6 +32,10 @@ pub struct ChatOpenAi {
     stream_path: Option<String>,
     /// Extra body fields sent with every request.
     extra: Map<String, Value>,
+    /// The profile set with `with_profile`.
+    profile: Option<ModelProfile>,
+    /// Finds the default profile.
+    profile_lookup: ProfileLookup,
 }
 
 impl ChatOpenAi {
@@ -76,7 +84,36 @@ impl ChatOpenAi {
         compat: Compatibility,
         path: String,
     ) -> Self {
-        Self { http, model, compat, path, stream_path: None, extra: Map::new() }
+        Self {
+            http,
+            model,
+            compat,
+            path,
+            stream_path: None,
+            extra: Map::new(),
+            profile: None,
+            profile_lookup: chat_completions_profile,
+        }
+    }
+
+    /// Replaces the model's [profile](ChatModel::profile), LangChain's
+    /// `profile=` argument. Without it, the profile is OpenAI's data for the
+    /// model name, with `mid_conversation_tools` off since requests go
+    /// through Chat Completions.
+    #[must_use]
+    pub fn with_profile(mut self, profile: ModelProfile) -> Self {
+        self.profile = Some(profile);
+        self
+    }
+
+    /// Finds the default profile with `lookup` instead of OpenAI's data, for
+    /// integrations built on this model, as LangChain's integrations override
+    /// `_resolve_model_profile`. A profile set with
+    /// [`with_profile`](Self::with_profile) still wins.
+    #[must_use]
+    pub fn with_profile_lookup(mut self, lookup: ProfileLookup) -> Self {
+        self.profile_lookup = lookup;
+        self
     }
 
     /// Sends requests to `path` after the base URL instead of
@@ -107,9 +144,11 @@ impl ChatOpenAi {
     }
 
     /// Sends a body field with every request, for server options this crate
-    /// does not model, such as `reasoning_effort`. Fields the crate sets
-    /// itself (`model`, `messages`, `tools`, `max_tokens`, ...) are refused
-    /// with [`Error::Config`].
+    /// does not model, such as `top_p` (LangChain's `model_kwargs`). Fields
+    /// the crate sets itself (`model`, `messages`, `tools`, `max_tokens`,
+    /// ...) are refused with [`Error::Config`]. `parallel_tool_calls`,
+    /// `logprobs`, `top_logprobs` and `reasoning_effort` set here are
+    /// replaced by a request's own values.
     pub fn with_body_field(mut self, name: impl Into<String>, value: Value) -> Result<Self> {
         let name = name.into();
         if RESERVED_FIELDS.contains(&name.as_str()) {
@@ -130,9 +169,31 @@ impl ChatModel for ChatOpenAi {
         &self.model
     }
 
+    /// The profile set with [`with_profile`](Self::with_profile), or else the
+    /// default for the model name.
+    fn profile(&self) -> Option<ModelProfile> {
+        self.profile.clone().or_else(|| (self.profile_lookup)(&self.model))
+    }
+
     /// As [`Compatibility::native_structured_output`] says.
     fn supports_native_structured_output(&self) -> bool {
         self.compat.native_structured_output
+    }
+
+    /// As [`Compatibility::structured_output`] says, except that, as in
+    /// `BaseChatOpenAI.with_structured_output`, `json_schema` falls back to
+    /// function calling for models without OpenAI's Structured Outputs
+    /// (`gpt-3…`, `gpt-4-…` and `gpt-4`).
+    fn structured_output_style(&self, _request: &ChatRequest) -> StructuredOutputStyle {
+        let mut style = self.compat.structured_output;
+        let legacy = self.model.starts_with("gpt-3")
+            || self.model.starts_with("gpt-4-")
+            || self.model == "gpt-4";
+        if style.openai_refusals && legacy {
+            // The default method resolves through this too.
+            style.json_schema = Some(StructuredOutputMethod::FunctionCalling);
+        }
+        style
     }
 
     /// As [`Compatibility::media_types`] says.

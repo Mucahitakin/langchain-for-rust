@@ -139,6 +139,25 @@ impl<M: ChatModel> ChatModel for RateLimited<M> {
         self.inner.model_name()
     }
 
+    fn profile(&self) -> Option<crate::language_models::ModelProfile> {
+        self.inner.profile()
+    }
+
+    fn supports_native_structured_output(&self) -> bool {
+        self.inner.supports_native_structured_output()
+    }
+
+    fn structured_output_style(
+        &self,
+        request: &crate::language_models::ChatRequest,
+    ) -> crate::language_models::StructuredOutputStyle {
+        self.inner.structured_output_style(request)
+    }
+
+    fn supports_media(&self, media_type: &str) -> bool {
+        self.inner.supports_media(media_type)
+    }
+
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
         self.limiter.acquire().await;
         self.inner.generate(request).await
