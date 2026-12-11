@@ -468,6 +468,14 @@ impl ChatModel for ChatAnthropic {
         let max = self.http.max_response_bytes();
         Ok(chunk_stream(decode_sse(bytes, max), Decoder::new(max)))
     }
+
+    async fn get_num_tokens_from_messages(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> Result<u64> {
+        ChatAnthropic::get_num_tokens_from_messages(self, messages, tools.unwrap_or_default()).await
+    }
 }
 
 /// `ChatAnthropicVertex._format_params`'s `cache_control`: on the last

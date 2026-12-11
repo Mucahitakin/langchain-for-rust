@@ -17,12 +17,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use langchain_core::embeddings::Embeddings;
 use langchain_core::vectorstores::{Filter, ScoredDocument, maximal_marginal_relevance};
 use langchain_core::{Document, Error, Result, VectorStore};
 use langchain_http::{HttpClient, HttpConfig, TokenSource};
 use serde_json::{Map, Value, json};
 
-use super::bigquery::{BigQueryVectorStore, GoogleCredentials};
+use super::bigquery::{BigQueryConfig, BigQueryVectorStore, GoogleCredentials};
 
 /// `DistanceMeasureType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -221,9 +222,35 @@ impl VertexFSVectorStore {
         Ok(store)
     }
 
-    /// `to_bq_vector_store`: the BigQuery store of the same table.
-    pub fn to_bq_vector_store(&self) -> Arc<BigQueryVectorStore> {
-        Arc::clone(&self.bq)
+    /// `to_bq_vector_store(**kwargs)`: a new `BigQueryVectorStore` of the
+    /// base fields (`BaseBigQueryVectorStore.model_fields`: the table, its
+    /// columns, `temp_dataset_name`, `embedding_dimension`, `extra_fields`)
+    /// and the embedding, with `overrides` applied as the keyword
+    /// arguments; the store's own fields (`distance_type`,
+    /// `allow_raw_sql_filters`) start from their defaults. Its validators
+    /// run again (datasets, table and vector index are created where
+    /// missing).
+    pub async fn to_bq_vector_store(
+        &self,
+        embeddings: Option<Arc<dyn Embeddings>>,
+        overrides: impl FnOnce(&mut BigQueryConfig),
+    ) -> Result<BigQueryVectorStore> {
+        let base = self.bq.config();
+        let mut config = BigQueryConfig::new(
+            base.project_id.clone(),
+            base.dataset_name.clone(),
+            base.table_name.clone(),
+            base.location.clone(),
+        );
+        config.content_field.clone_from(&base.content_field);
+        config.embedding_field.clone_from(&base.embedding_field);
+        config.doc_id_field.clone_from(&base.doc_id_field);
+        config.temp_dataset_name.clone_from(&base.temp_dataset_name);
+        config.embedding_dimension = base.embedding_dimension;
+        config.extra_fields = self.bq.extra_fields();
+        overrides(&mut config);
+        let embeddings = embeddings.unwrap_or_else(|| Arc::clone(self.bq.embeddings()));
+        self.bq.with_config(embeddings, config).await
     }
 
     fn parent(&self) -> String {

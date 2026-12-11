@@ -260,9 +260,8 @@ async fn the_default_strategy_follows_the_model() {
     assert_eq!(sent.output_schema.as_ref().unwrap().name, "city");
     assert!(sent.tools.is_empty() && sent.tool_choice.is_none());
 
-    // A union is Python's `ProviderStrategy(A | B)`: one schema that
-    // accepts either, named `response_format_xxxx`; the answer is the
-    // member it fits.
+    // A union is Python's `ProviderStrategy(A | B)`, which its
+    // `_SchemaSpec` refuses.
     let fake = Arc::new(FakeChatModel::new([says(r#"{"celsius": 21.5}"#)]));
     let union = ResponseFormat::Auto(ToolStrategy::union([
         city(),
@@ -270,13 +269,29 @@ async fn the_default_strategy_follows_the_model() {
     ]));
     let agent =
         Agent::builder(Arc::new(Native(fake.clone()))).response_format(union).build().unwrap();
-    let outcome = agent.run("x").await.unwrap();
-    assert_eq!(outcome.structured_response_name(), Some("weather"));
-    assert_eq!(outcome.parse::<Weather>().unwrap(), Weather { celsius: 21.5 });
-    let sent = fake.requests()[0].output_schema.clone().unwrap();
-    assert!(sent.name.starts_with("response_format_") && sent.name.len() == 20, "{}", sent.name);
-    assert_eq!(sent.schema["anyOf"].as_array().unwrap().len(), 2);
-    assert!(fake.requests()[0].tools.is_empty());
+    let error = agent.run("x").await.unwrap_err().to_string();
+    assert!(error.contains("Unsupported schema type: <class 'types.UnionType'>."), "{error}");
+    assert!(fake.requests().is_empty());
+
+    // A raw schema with `oneOf` goes to the provider whole, and is one
+    // tool per member with a tool strategy, as in Python.
+    let one_of = OutputSchema {
+        name: "pick".into(),
+        schema: json!({"oneOf": [
+            {"title": "a", "type": "object", "properties": {"x": {"type": "integer"}}},
+            {"title": "b", "type": "object", "properties": {"y": {"type": "string"}}},
+        ]}),
+    };
+    let strategy = ToolStrategy::new(one_of.clone());
+    let names: Vec<&str> = strategy.schemas().iter().map(|s| s.schema.name.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    let fake = Arc::new(FakeChatModel::new([says(r#"{"x": 1}"#)]));
+    let agent = Agent::builder(Arc::new(Native(fake.clone())))
+        .response_format(ResponseFormat::Auto(strategy))
+        .build()
+        .unwrap();
+    let _ = agent.run("x").await.unwrap();
+    assert_eq!(fake.requests()[0].output_schema.as_ref().unwrap().name, "pick");
 }
 
 #[tokio::test]

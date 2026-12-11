@@ -15,6 +15,7 @@ use langchain_http::{HttpClient, HttpConfig, TokenCache};
 use serde_json::Value;
 
 /// A future of a token and its lifetime.
+#[cfg(feature = "databricks")]
 pub(crate) type TokenFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(SecretString, Duration)>> + Send + 'a>>;
 
@@ -121,6 +122,7 @@ impl ClientCredentials {
 
     /// Fields computed again before every request, placed after the fixed
     /// extra fields (each replacing an earlier field of its name in place).
+    #[cfg(feature = "databricks")]
     #[must_use]
     pub(crate) fn with_dynamic(mut self, dynamic: DynamicFields) -> Self {
         self.dynamic = Some(dynamic);
@@ -195,17 +197,20 @@ pub(crate) fn until_unix(expires_on: f64) -> Duration {
 
 /// A token refreshed by a function and cached until 40 seconds before it
 /// expires, the SDKs' `Refreshable`.
+#[cfg(feature = "databricks")]
 pub(crate) struct Refreshing {
     cache: TokenCache,
     fetch: Box<dyn Fn() -> TokenFuture<'static> + Send + Sync>,
 }
 
+#[cfg(feature = "databricks")]
 impl std::fmt::Debug for Refreshing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Refreshing").finish_non_exhaustive()
     }
 }
 
+#[cfg(feature = "databricks")]
 impl Refreshing {
     /// A cache in front of `fetch`.
     pub(crate) fn new(fetch: impl Fn() -> TokenFuture<'static> + Send + Sync + 'static) -> Self {
@@ -233,6 +238,7 @@ pub(crate) struct CliOutput {
 #[derive(Debug)]
 pub(crate) enum CliError {
     /// The program could not be started (`OSError`).
+    #[cfg_attr(not(feature = "databricks"), allow(dead_code))]
     Start(std::io::Error),
     /// It ran longer than the timeout.
     Timeout,

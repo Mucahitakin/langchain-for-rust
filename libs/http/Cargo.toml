@@ -22,7 +22,7 @@ langchain-core.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "net"] }
 url.workspace = true
 sha2 = { version = "0.11", optional = true }
 zeroize = { workspace = true, optional = true }

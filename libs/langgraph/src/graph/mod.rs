@@ -18,8 +18,8 @@ pub use builder::{
 };
 pub use compiled::Graph;
 pub use message::{
-    REMOVE_ALL_MESSAGES, add_messages, add_messages_into, messages_delta_reducer,
-    messages_delta_reducer_json, remove_all_messages,
+    REMOVE_ALL_MESSAGES, add_messages, add_messages_into, add_messages_with_format,
+    messages_delta_reducer, messages_delta_reducer_json, remove_all_messages,
 };
 pub use node_call::GraphNode;
 pub use retry::{RetryOn, RetryPolicy, default_retry_on};

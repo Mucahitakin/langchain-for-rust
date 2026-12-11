@@ -68,6 +68,43 @@ pub trait ChatModel: Send + Sync {
         let message = super::invoke_chat_model(self, request).await?;
         Ok(stream::iter([Ok(message.into())]).boxed())
     }
+
+    /// The number of input tokens of `messages` with `tools`, Python's
+    /// `get_num_tokens_from_messages(messages, tools)`. The default is
+    /// `BaseLanguageModel`'s: the GPT-2 tokens of each message's buffer
+    /// string ([`gpt2_num_tokens_from_messages`](super::gpt2_num_tokens_from_messages)),
+    /// with LangChain's warning that tools are ignored when `tools` is
+    /// given. Providers with their own count override it; models that wrap
+    /// another pass it on.
+    ///
+    /// # Errors
+    ///
+    /// What counting fails with.
+    async fn get_num_tokens_from_messages(
+        &self,
+        messages: &[crate::Message],
+        tools: Option<&[crate::tools::ToolDefinition]>,
+    ) -> Result<u64> {
+        if tools.is_some() {
+            tracing::warn!("Counting tokens in tool schemas is not yet supported. Ignoring tools.");
+        }
+        #[cfg(feature = "tiktoken")]
+        {
+            let count = super::gpt2_num_tokens_from_messages(messages)?;
+            Ok(u64::try_from(count).unwrap_or(u64::MAX))
+        }
+        // Python's `ImportError` when `transformers` is not installed.
+        #[cfg(not(feature = "tiktoken"))]
+        {
+            let _ = messages;
+            Err(Error::Config(
+                "Could not import transformers python package. This is needed in order to \
+                 calculate get_token_ids. (langchain-core's `tiktoken` feature gives the GPT-2 \
+                 count.)"
+                    .into(),
+            ))
+        }
+    }
 }
 
 /// Joins a stream into a complete reply.

@@ -281,6 +281,17 @@ impl ChatNvidia {
             check_image_detail(&request.messages)?;
         }
         let mut request = Cow::Borrowed(request);
+        if request.messages.iter().any(|m| match m {
+            Message::Human { content, .. } => {
+                !matches!(content.as_slice(), [ContentBlock::Text { .. }])
+            }
+            // List content, `[]` included.
+            message @ Message::System { .. } => message.is_list_content(),
+            Message::Tool(tool) => tool.is_multimodal(),
+            _ => false,
+        }) {
+            normalize_messages(&mut request.to_mut().messages)?;
+        }
         if request.max_tokens.is_none() {
             let cap = if self.0.model_name() == "nvidia/nemotron-3.5-super-vl-120b-a12b" {
                 8192
@@ -297,9 +308,10 @@ impl ChatNvidia {
         if let Some(prefix) = prefix {
             let messages = &mut request.to_mut().messages;
             match messages.iter_mut().find(|m| matches!(m, Message::System { .. })) {
-                Some(Message::System { content, content_blocks, .. }) => {
+                Some(Message::System { content, content_blocks, list_content, .. }) => {
                     *content = format!("{content}\n{prefix}");
                     content_blocks.clear();
+                    *list_content = false;
                 }
                 _ => messages.insert(0, Message::system(prefix)),
             }
@@ -375,6 +387,84 @@ impl ChatNvidia {
     }
 }
 
+/// `_normalize_content` of list content: `None` when it stays a list (it
+/// has an image or video block), else its text blocks joined, `None` inside
+/// when there is no text.
+fn normalized_text(blocks: &[ContentBlock]) -> Option<Option<String>> {
+    let mut text = String::new();
+    for block in blocks {
+        let value = serde_json::to_value(block).unwrap_or(Value::Null);
+        match value.get("type").and_then(Value::as_str) {
+            Some("image_url" | "image" | "video_url" | "video") => return None,
+            Some("text") => {
+                if let Some(part) = value.get("text").and_then(Value::as_str) {
+                    text.push_str(part);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(Some(text).filter(|t| !t.is_empty()))
+}
+
+/// `convert_message_to_dict`'s `_normalize_content`, and the payload's
+/// refusal of a message left without content: list content without media
+/// is sent as its joined text. A list that is one text block is a string
+/// here; a human message without blocks is the empty list.
+fn normalize_messages(messages: &mut [Message]) -> Result<()> {
+    let no_content = |role: &str, name: Option<&Value>| {
+        let mut message = serde_json::Map::new();
+        message.insert("role".into(), json!(role));
+        message.insert("content".into(), Value::Null);
+        if let Some(name) = name {
+            message.insert("name".into(), name.clone());
+        }
+        langchain_core::Error::Value(format!(
+            "Message {} has no content.",
+            langchain_core::utils::python::repr_value(&Value::Object(message))
+        ))
+    };
+    for message in messages {
+        match message {
+            Message::Human { content, additional_kwargs, .. } => {
+                if matches!(content.as_slice(), [ContentBlock::Text { .. }]) {
+                    continue;
+                }
+                match normalized_text(content) {
+                    None => {}
+                    Some(None) => return Err(no_content("user", additional_kwargs.get("name"))),
+                    Some(Some(text)) => *content = vec![ContentBlock::text(text)],
+                }
+            }
+            Message::System {
+                content, content_blocks, list_content, additional_kwargs, ..
+            } => {
+                // A string stays as it is; a list (`[]` included) without
+                // text is `None`, which the payload refuses.
+                if content_blocks.is_empty() && !*list_content {
+                    continue;
+                }
+                match normalized_text(content_blocks) {
+                    None => {}
+                    Some(None) => return Err(no_content("system", additional_kwargs.get("name"))),
+                    Some(Some(text)) => {
+                        *content = text;
+                        content_blocks.clear();
+                        *list_content = false;
+                    }
+                }
+            }
+            Message::Tool(tool) if tool.is_multimodal() => {
+                // An empty tool result (`[]` included) is the empty string.
+                if let Some(text) = normalized_text(&tool.content_blocks) {
+                    tool.set_text(text.unwrap_or_default());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 /// `_nv_vlm_adjust_input`'s check of an image URL's `detail`.
 fn check_image_detail(messages: &[Message]) -> Result<()> {
     let check = |detail: &Value| -> Result<()> {
@@ -461,6 +551,45 @@ fn strip_think(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_content_is_normalized_as_langchain_nvidia_does() {
+        let reasoning = ContentBlock::NonStandard {
+            value: json!({"type": "thinking", "thinking": "hm"}),
+            id: None,
+            index: None,
+        };
+        let mut messages = vec![
+            Message::human_blocks(vec![ContentBlock::text("a"), ContentBlock::text("b")]),
+            Message::system_blocks(vec![ContentBlock::text("s"), reasoning.clone()]),
+        ];
+        normalize_messages(&mut messages).unwrap();
+        assert!(
+            matches!(&messages[0], Message::Human { content, .. } if content == &vec![ContentBlock::text("ab")])
+        );
+        assert!(
+            matches!(&messages[1], Message::System { content, content_blocks, .. } if content == "s" && content_blocks.is_empty())
+        );
+        // An empty list has no content either; the empty string does.
+        assert!(normalize_messages(&mut [Message::human_blocks(Vec::new())]).is_err());
+        assert!(normalize_messages(&mut [Message::human("")]).is_ok());
+        // So for system messages: `[]` is `None` (refused), `""` is sent.
+        assert!(normalize_messages(&mut [Message::system_blocks(Vec::new())]).is_err());
+        assert!(normalize_messages(&mut [Message::system("")]).is_ok());
+        // A tool result's `[]` is the empty string.
+        let mut tools =
+            [Message::Tool(langchain_core::ToolMessage::new("c", "t", "").with_blocks(Vec::new()))];
+        normalize_messages(&mut tools).unwrap();
+        assert!(
+            matches!(&tools[0], Message::Tool(t) if !t.is_multimodal() && t.content.is_empty())
+        );
+        let mut messages = vec![Message::human_blocks(vec![reasoning])];
+        let error = normalize_messages(&mut messages).unwrap_err();
+        assert!(
+            error.to_string().contains("Message {'role': 'user', 'content': None} has no content."),
+            "{error}"
+        );
+    }
 
     #[test]
     fn parses_think_tags_and_assets() {

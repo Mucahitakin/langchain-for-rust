@@ -24,6 +24,8 @@
 //! instead of merging region by region); a panicking request-charge callback is logged like a raising one.
 
 mod client;
+mod pipeline;
+mod session_token;
 
 use std::sync::Arc;
 

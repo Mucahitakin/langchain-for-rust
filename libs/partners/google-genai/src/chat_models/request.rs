@@ -175,8 +175,20 @@ struct WireContent<'a> {
 #[serde(untagged)]
 enum Part<'a> {
     Known(KnownPart<'a>),
+    /// A part with the `thoughtSignature` the API wants back.
+    Signed(SignedPart<'a>),
     /// A part of an earlier reply, sent back exactly as received.
     Raw(&'a Value),
+}
+
+/// A part and its thought signature (base64), the `Part` fields
+/// `inline_data` / `file_data` with `thought_signature`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SignedPart<'a> {
+    #[serde(flatten)]
+    part: KnownPart<'a>,
+    thought_signature: String,
 }
 
 #[derive(Serialize)]
@@ -228,6 +240,16 @@ impl<'a> WireRequest<'a> {
     /// [`Error::InvalidInput`] for a data block LangChain rejects too, such as
     /// one with no source.
     pub fn new(request: &'a ChatRequest, provider: &str) -> Result<Self> {
+        Self::new_with_downloads(request, provider, None)
+    }
+
+    /// As [`new`](Self::new), with the bytes of the URLs `ChatGoogleGenerativeAI`
+    /// downloads (`download_urls`): those URLs go as `inlineData`.
+    pub fn new_with_downloads(
+        request: &'a ChatRequest,
+        provider: &str,
+        downloads: Option<&'a Downloads>,
+    ) -> Result<Self> {
         let system: Vec<_> = request
             .messages
             .iter()
@@ -256,7 +278,7 @@ impl<'a> WireRequest<'a> {
         };
         let has_config = !config.is_empty();
         Ok(Self {
-            contents: contents(&request.messages, provider)?,
+            contents: contents(&request.messages, provider, downloads)?,
             system_instruction: (!system.is_empty()).then_some(SystemInstruction { parts: system }),
             tools: if declarations.is_empty() {
                 Vec::new()
@@ -559,7 +581,11 @@ fn choice_repr(choice: &ToolChoice) -> String {
 }
 
 /// System messages are left out; they go into `systemInstruction`.
-fn contents<'a>(messages: &'a [Message], provider: &str) -> Result<Vec<WireContent<'a>>> {
+fn contents<'a>(
+    messages: &'a [Message],
+    provider: &str,
+    downloads: Option<&'a Downloads>,
+) -> Result<Vec<WireContent<'a>>> {
     let mut out: Vec<WireContent<'_>> = Vec::with_capacity(messages.len());
     for message in messages {
         let (role, parts) = match message {
@@ -567,14 +593,14 @@ fn contents<'a>(messages: &'a [Message], provider: &str) -> Result<Vec<WireConte
             Message::Human { content, .. } => {
                 let mut parts = Vec::with_capacity(content.len());
                 for block in content {
-                    if let Some(part) = human_part(block, provider)? {
+                    if let Some(part) = human_part(block, provider, downloads)? {
                         parts.push(part);
                     }
                 }
                 ("user", parts)
             }
             Message::Ai(reply) => ("model", model_parts(reply, provider)),
-            Message::Tool(result) => ("user", tool_parts(result, provider)?),
+            Message::Tool(result) => ("user", tool_parts(result, provider, downloads)?),
             Message::Remove(_) => {
                 return Err(Error::InvalidInput(
                     "a RemoveMessage cannot be sent to a chat model".into(),
@@ -597,12 +623,38 @@ fn text(text: &str) -> Part<'_> {
     Part::Known(KnownPart::Text(text))
 }
 
-fn human_part<'a>(block: &'a ContentBlock, provider: &str) -> Result<Option<Part<'a>>> {
+fn human_part<'a>(
+    block: &'a ContentBlock,
+    provider: &str,
+    downloads: Option<&'a Downloads>,
+) -> Result<Option<Part<'a>>> {
     Ok(match block {
         // The API rejects empty text.
         ContentBlock::Text { text: t, .. } => (!t.is_empty()).then(|| text(t)),
+        // A Chat Completions `{"type": "image_url"}` block, which
+        // `ChatGoogleGenerativeAI` loads with `ImageBytesLoader.load_part`.
+        ContentBlock::NonStandard { value, .. }
+            if provider == crate::PROVIDER && is_image_url_block(value) =>
+        {
+            Some(image_url_part(value, provider, downloads)?)
+        }
+        // `ChatVertexAI`: `load_gapic_part(part["image_url"]["url"])`.
+        ContentBlock::NonStandard { value, .. } if is_image_url_block(value) => {
+            match value.get("image_url").and_then(|image| image.get("url")) {
+                Some(Value::String(url)) => Some(vertex_load_part(url, provider, downloads)?),
+                _ => {
+                    return invalid(
+                        provider,
+                        &format!(
+                            "Unrecognized message image format: {}",
+                            langchain_core::utils::python::repr_value(value)
+                        ),
+                    );
+                }
+            }
+        }
         _ => match block.data() {
-            Some(data) => Some(data_part(block.type_name(), data, provider)?),
+            Some(data) => Some(data_part(block.type_name(), data, provider, downloads)?),
             None => None,
         },
     })
@@ -623,6 +675,7 @@ fn host(url: &str) -> Option<&str> {
 /// A URL Gemini fetches itself, LangChain's `_provider_resolved_uri`.
 fn provider_resolved(url: &str) -> bool {
     url.starts_with("gs://")
+        || (url.starts_with("files/") && !std::path::Path::new(url).exists())
         || host(url).is_some_and(|host| {
             let host = host.to_ascii_lowercase();
             PROVIDER_RESOLVED_HOSTS
@@ -631,10 +684,287 @@ fn provider_resolved(url: &str) -> bool {
         })
 }
 
-/// The MIME type and data of a `data:…;base64,…` URL.
-fn parse_data_url(url: &str) -> Option<(&str, &str)> {
-    let (mime, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
-    (!mime.is_empty() && !data.is_empty()).then_some((mime, data))
+/// `ChatVertexAI`'s `ImageBytesLoader.load_gapic_part`: a `gs://` URI or
+/// an HTTP(S) URL as `fileData` (an unknown URL type is
+/// `application/octet-stream`), a `data:` URL as `inlineData` (a PDF as
+/// such, else the image type its bytes show, else the URL's); local paths
+/// and anything else are errors.
+fn vertex_load_part<'a>(
+    url: &'a str,
+    provider: &str,
+    downloads: Option<&'a Downloads>,
+) -> Result<Part<'a>> {
+    let file = |mime_type: Option<&'a str>| {
+        Ok(Part::Known(KnownPart::FileData { mime_type, file_uri: url }))
+    };
+    if url.starts_with("gs://") {
+        // The object's `contentType` from its GCS metadata
+        // ([`vertex_gcs_uris`]); without it, the extension's type.
+        return match downloads.and_then(|downloads| downloads.get(url)) {
+            Some((_, content_type)) => file(content_type.as_deref()),
+            None => file(guess_type(url)),
+        };
+    }
+    if let Some(rest) = url.strip_prefix("data:") {
+        // `re.search(r"data:\w+/\w{2,4};base64,(.*)", ...)`.
+        let found = rest.split_once(";base64,").filter(|(mime, _)| {
+            mime.split_once('/').is_some_and(|(kind, sub)| {
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                !kind.is_empty()
+                    && kind.chars().all(word)
+                    && (2..=4).contains(&sub.chars().count())
+                    && sub.chars().all(word)
+            })
+        });
+        let Some((_, data)) = found else {
+            return invalid(
+                provider,
+                "Error in b64 encoded image. Must follow pattern: \
+                 data:\\w+/\\w{2,4};base64,(.*)",
+            );
+        };
+        let data = data.split('\n').next().unwrap_or_default();
+        let mime = if url.starts_with("data:application/pdf;base64") {
+            "application/pdf"
+        } else {
+            // `Image.from_bytes`: the format `PIL.Image.open` identifies.
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|e| Error::InvalidInput(format!("{provider}: binascii.Error: {e}")))?;
+            match pil_mime(&bytes) {
+                Some(mime) => mime,
+                None => {
+                    return invalid(
+                        provider,
+                        "PIL.UnidentifiedImageError: cannot identify image file \
+                         <_io.BytesIO object>",
+                    );
+                }
+            }
+        };
+        return Ok(Part::Known(KnownPart::InlineData { mime_type: Some(mime), data }));
+    }
+    if is_url(url) {
+        return file(Some(guess_type(url).unwrap_or("application/octet-stream")));
+    }
+    if std::path::Path::new(url).exists() {
+        return invalid(
+            provider,
+            "Support for loading local files has been removed for security reasons. Please \
+             pass in images as one of: Google Cloud Storage URI, b64 encoded image string \
+             (data:image/...), or valid image url. ",
+        );
+    }
+    invalid(
+        provider,
+        &format!(
+            "Image string must be one of: Google Cloud Storage URI, b64 encoded image string \
+             (data:image/...), or valid image url. Instead got '{url}'."
+        ),
+    )
+}
+
+/// The `PIL.Image.MIME` type of the format `PIL.Image.open` identifies from
+/// the plugins' magic checks (`_accept`) of the formats with a MIME type:
+/// PNG, JPEG, GIF, WebP, BMP / DIB, TIFF, ICO, JPEG 2000, PPM, ICNS, PCX,
+/// PSD and AVIF.
+fn pil_mime(bytes: &[u8]) -> Option<&'static str> {
+    let at = |offset: usize, magic: &[u8]| bytes.get(offset..offset + magic.len()) == Some(magic);
+    Some(if at(0, b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if at(0, b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if at(0, b"GIF87a") || at(0, b"GIF89a") {
+        "image/gif"
+    } else if at(0, b"RIFF")
+        && at(8, b"WEBP")
+        && (at(12, b"VP8 ") || at(12, b"VP8X") || at(12, b"VP8L"))
+    {
+        "image/webp"
+    } else if at(0, b"BM") {
+        "image/bmp"
+    } else if at(0, b"MM\x00\x2a")
+        || at(0, b"II\x2a\x00")
+        || at(0, b"MM\x2a\x00")
+        || at(0, b"II\x00\x2a")
+        || at(0, b"MM\x00\x2b")
+        || at(0, b"II\x2b\x00")
+    {
+        "image/tiff"
+    } else if at(0, b"\x00\x00\x01\x00") {
+        "image/x-icon"
+    } else if at(0, b"\x00\x00\x00\x0cjP  \r\n\x87\n") || at(0, b"\xff\x4f\xff\x51") {
+        "image/jp2"
+    } else if bytes.len() >= 2 && bytes[0] == b'P' && b"0123456fy".contains(&bytes[1]) {
+        "image/x-portable-anymap"
+    } else if at(0, b"icns") {
+        "image/icns"
+    } else if at(0, b"\x0a") && bytes.get(1).is_some_and(|v| [0, 2, 3, 5].contains(v)) {
+        "image/x-pcx"
+    } else if at(0, b"8BPS") {
+        "image/vnd.adobe.photoshop"
+    } else if at(4, b"ftyp")
+        && (at(8, b"avif") || at(8, b"avis") || at(8, b"mif1") || at(8, b"msf1"))
+    {
+        "image/avif"
+    } else if bytes
+        .get(..4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .is_some_and(|b| [12, 40, 52, 56, 64, 108, 124].contains(&u32::from_le_bytes(b)))
+    {
+        // `BmpImagePlugin._dib_accept`: a bitmap without its file header.
+        "image/bmp"
+    } else {
+        return None;
+    })
+}
+
+/// The `gs://` URIs of the images `ChatVertexAI` loads with
+/// `load_gapic_part` (image blocks and Chat Completions `image_url` blocks
+/// of human messages), whose `contentType` it reads from GCS. Their types
+/// go in [`Downloads`] as `(String::new(), content_type)` for
+/// [`WireRequest::new_with_downloads`].
+pub fn vertex_gcs_uris(messages: &[Message]) -> Vec<&str> {
+    let mut uris = Vec::new();
+    for message in messages {
+        let Message::Human { content, .. } = message else { continue };
+        for block in content {
+            let url = match block {
+                ContentBlock::Image(data) => data.url.as_deref(),
+                ContentBlock::NonStandard { value, .. } if is_image_url_block(value) => {
+                    value.get("image_url").and_then(|i| i.get("url")).and_then(Value::as_str)
+                }
+                _ => None,
+            };
+            if let Some(url) = url.filter(|u| u.starts_with("gs://"))
+                && !uris.contains(&url)
+            {
+                uris.push(url);
+            }
+        }
+    }
+    uris
+}
+
+/// A Chat Completions image block, `{"type": "image_url", ...}`.
+fn is_image_url_block(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("image_url")
+}
+
+/// The URL of a Chat Completions image block: `image_url` as a string, or
+/// its `url`.
+fn image_url_of<'a>(value: &'a Value, provider: &str) -> Result<&'a str> {
+    match value.get("image_url") {
+        Some(Value::String(url)) => Ok(url),
+        Some(Value::Object(image)) => match image.get("url") {
+            Some(Value::String(url)) => Ok(url),
+            Some(_) => invalid(provider, "Media string must be a str."),
+            None => invalid(
+                provider,
+                &format!(
+                    "Unrecognized message image format: {}",
+                    langchain_core::utils::python::repr_value(&value["image_url"])
+                ),
+            ),
+        },
+        Some(_) => invalid(provider, "Media string must be a str."),
+        None => invalid(provider, "KeyError: 'image_url'"),
+    }
+}
+
+/// `urlparse(url)` has a scheme and a netloc, `ImageBytesLoader._is_url`.
+fn is_url(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, rest)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+            && !rest.split(['/', '?', '#']).next().unwrap_or_default().is_empty()
+    })
+}
+
+/// `ImageBytesLoader.load_part`: a `data:` URL as `inlineData`, a `gs://`
+/// URI as `fileData`, an HTTP(S) URL downloaded ([`download_urls`]) and
+/// inlined (as `fileData` without its bytes); local paths and anything else
+/// are errors.
+fn image_url_part<'a>(
+    value: &'a Value,
+    provider: &str,
+    downloads: Option<&'a Downloads>,
+) -> Result<Part<'a>> {
+    use base64::Engine as _;
+    let part = load_image_url(value, provider, downloads)?;
+    // `extras["signature"]`, a base64 string, becomes the part's
+    // `thought_signature` (bytes, sent as base64 again).
+    let Some(Value::String(signature)) = value.get("extras").and_then(|e| e.get("signature"))
+    else {
+        return Ok(part);
+    };
+    let engine = base64::engine::general_purpose::STANDARD;
+    let bytes = engine
+        .decode(signature)
+        .map_err(|e| Error::InvalidInput(format!("{provider}: binascii.Error: {e}")))?;
+    Ok(match part {
+        Part::Known(part) => {
+            Part::Signed(SignedPart { part, thought_signature: engine.encode(bytes) })
+        }
+        other => other,
+    })
+}
+
+/// `ImageBytesLoader.load_part` of an `image_url` block's URL.
+fn load_image_url<'a>(
+    value: &'a Value,
+    provider: &str,
+    downloads: Option<&'a Downloads>,
+) -> Result<Part<'a>> {
+    let url = image_url_of(value, provider)?;
+    let inline = |data: &'a str, mime_type: Option<&'a str>| {
+        Ok(Part::Known(KnownPart::InlineData { mime_type, data }))
+    };
+    if let Some(rest) = url.strip_prefix("data:") {
+        // `re.search(r"data:([^;]+);base64,(.*)", ...)`.
+        let found = rest
+            .split_once(";base64,")
+            .filter(|(mime, _)| !mime.is_empty() && !mime.contains(';'))
+            .map(|(mime, data)| (mime, data.split('\n').next().unwrap_or_default()));
+        let Some((mime, data)) = found else {
+            let shown: String = url.chars().take(100).collect();
+            return invalid(
+                provider,
+                &format!(
+                    "Invalid base64 data URI format. Expected pattern: \
+                     data:([^;]+);base64,(.*)\nExamples: data:image/jpeg;base64,... or \
+                     data:application/pdf;base64,...\nGot: {shown}..."
+                ),
+            );
+        };
+        return inline(data, Some(mime).or_else(|| sniff_type(data)));
+    }
+    if url.starts_with("gs://") {
+        return Ok(Part::Known(KnownPart::FileData { mime_type: guess_type(url), file_uri: url }));
+    }
+    if is_url(url) {
+        if let Some((base64, sniffed)) = downloads.and_then(|downloads| downloads.get(url)) {
+            return inline(base64, guess_type(url).or(sniffed.as_deref()));
+        }
+        return Ok(Part::Known(KnownPart::FileData { mime_type: guess_type(url), file_uri: url }));
+    }
+    if std::path::Path::new(url).exists() {
+        return invalid(
+            provider,
+            "Loading from local files is no longer supported for security reasons. Please \
+             specify media as Google Cloud Storage URI, base64 encoded data URI (e.g., \
+             data:image/..., data:application/pdf;base64,...), or valid HTTP/HTTPS URL.",
+        );
+    }
+    invalid(
+        provider,
+        &format!(
+            "Media string must be one of: valid HTTP/HTTPS URL, base64 encoded data URI (e.g., \
+             data:image/..., data:application/pdf;base64,...), or Google Cloud Storage URI \
+             (gs://...). Instead got '{url}'."
+        ),
+    )
 }
 
 fn invalid<T>(provider: &str, message: &str) -> Result<T> {
@@ -646,15 +976,21 @@ fn invalid<T>(provider: &str, message: &str) -> Result<T> {
 /// For `google_genai`, as `ChatGoogleGenerativeAI` sends it: a file id, or a
 /// URL Gemini fetches itself (`gs://`, YouTube, the Files API), goes as
 /// `fileData`; base64 data as `inlineData`, its MIME type guessed from the
-/// data when missing. LangChain downloads other URLs and sends their bytes;
-/// this library never fetches anything, so they go as `fileData` with the
-/// MIME type guessed from the extension when missing, and `data:` URLs as
-/// `inlineData`.
+/// data when missing. Other URLs are downloaded, as LangChain does, and go
+/// as `inlineData` (MIME type from the block, else the URL's extension,
+/// else the bytes); without their bytes in `downloads` they go as
+/// `fileData`. A `data:` URL is an error, as LangChain's `requests.get` of
+/// it is (only Chat Completions `image_url` blocks take `data:` URLs).
 ///
 /// For Vertex AI, as `ChatVertexAI` sends it: URLs as `fileData` (an image
 /// `data:` URL as `inlineData`), base64 data as `inlineData`; a file id is an
 /// error.
-fn data_part<'a>(kind: &str, data: &'a DataContent, provider: &str) -> Result<Part<'a>> {
+fn data_part<'a>(
+    kind: &str,
+    data: &'a DataContent,
+    provider: &str,
+    downloads: Option<&'a Downloads>,
+) -> Result<Part<'a>> {
     let mime = data.mime_type.as_deref();
     let file = |file_uri: &'a str, mime_type: Option<&'a str>| {
         Ok(Part::Known(KnownPart::FileData { mime_type, file_uri }))
@@ -665,8 +1001,10 @@ fn data_part<'a>(kind: &str, data: &'a DataContent, provider: &str) -> Result<Pa
     if provider != crate::PROVIDER {
         // Vertex AI.
         if let Some(url) = &data.url {
-            if let Some((mime, base64)) = parse_data_url(url).filter(|_| kind == "image") {
-                return inline(base64, Some(mime));
+            // An image URL goes through `convert_to_openai_image_block` and
+            // `load_gapic_part`, as an `image_url` block does.
+            if kind == "image" {
+                return vertex_load_part(url, provider, downloads);
             }
             return file(url, mime.or_else(|| guess_type(url)));
         }
@@ -684,8 +1022,14 @@ fn data_part<'a>(kind: &str, data: &'a DataContent, provider: &str) -> Result<Pa
         if provider_resolved(url) {
             return file(url, mime);
         }
-        if let Some((data_mime, base64)) = parse_data_url(url) {
-            return inline(base64, Some(mime.unwrap_or(data_mime)));
+        if url.starts_with("data:") {
+            // `requests.get` of a `data:` URL raises `InvalidSchema`.
+            return invalid(provider, &format!("No connection adapters were found for '{url}'"));
+        }
+        if let Some((base64, sniffed)) = downloads.and_then(|downloads| downloads.get(url.as_str()))
+        {
+            let mime = mime.or_else(|| guess_type(url)).or(sniffed.as_deref());
+            return inline(base64, mime);
         }
         return file(url, mime.or_else(|| guess_type(url)));
     }
@@ -789,7 +1133,11 @@ fn model_parts<'a>(reply: &'a AiMessage, provider: &str) -> Vec<Part<'a>> {
 /// (`_parse_chat_history_gemini`), the function response holds the result
 /// alone. Neither package reads the result's error status, so neither
 /// does this.
-fn tool_parts<'a>(result: &'a ToolMessage, provider: &str) -> Result<Vec<Part<'a>>> {
+fn tool_parts<'a>(
+    result: &'a ToolMessage,
+    provider: &str,
+    downloads: Option<&'a Downloads>,
+) -> Result<Vec<Part<'a>>> {
     if provider != crate::PROVIDER {
         return Ok(vec![function_response(result, vertex_response(result)?)]);
     }
@@ -797,9 +1145,17 @@ fn tool_parts<'a>(result: &'a ToolMessage, provider: &str) -> Result<Vec<Part<'a
     let response = if result.is_multimodal() {
         let mut other = Vec::new();
         for block in &result.content_blocks {
-            match block.data() {
-                Some(data) => parts.push(data_part(block.type_name(), data, provider)?),
-                None => other.push(block_value(block)?),
+            match (block, block.data()) {
+                (_, Some(data)) => {
+                    parts.push(data_part(block.type_name(), data, provider, downloads)?);
+                }
+                // `is_openai_data_block`: an `image_url` with a string `url`.
+                (ContentBlock::NonStandard { value, .. }, None)
+                    if is_image_url_block(value) && value["image_url"]["url"].is_string() =>
+                {
+                    parts.push(image_url_part(value, provider, downloads)?);
+                }
+                (_, None) => other.push(block_value(block)?),
             }
         }
         let other = Value::Array(other);
@@ -991,6 +1347,61 @@ fn decode_prefix(base64: &str) -> Vec<u8> {
     out
 }
 
+/// The bytes of downloaded URLs, as base64, with the MIME type the bytes
+/// show (`filetype.guess`), by URL.
+pub type Downloads = std::collections::HashMap<String, (String, Option<String>)>;
+
+/// Downloads the URLs of data blocks that `ChatGoogleGenerativeAI` fetches
+/// itself (`ImageBytesLoader._bytes_from_url`): those of human and tool
+/// messages that are not a file id, a `data:` URL, or a URL Gemini fetches
+/// (`gs://`, `files/`, YouTube, the Files API), and the HTTP(S) URLs of
+/// Chat Completions `image_url` blocks. They are fetched one by one, as
+/// `requests.get` with `raise_for_status`.
+pub async fn download_urls(
+    messages: &[Message],
+    config: &langchain_http::HttpConfig,
+) -> Result<Downloads> {
+    use base64::Engine as _;
+    let mut downloads = Downloads::new();
+    let blocks = messages.iter().flat_map(|message| match message {
+        Message::Human { content, .. } => content.iter().collect::<Vec<_>>(),
+        Message::Tool(result) if result.is_multimodal() => result.content_blocks.iter().collect(),
+        _ => Vec::new(),
+    });
+    for block in blocks {
+        if let ContentBlock::NonStandard { value, .. } = block
+            && is_image_url_block(value)
+        {
+            let Ok(url) = image_url_of(value, crate::PROVIDER) else { continue };
+            if url.starts_with("data:")
+                || url.starts_with("gs://")
+                || !is_url(url)
+                || downloads.contains_key(url)
+            {
+                continue;
+            }
+            let bytes = langchain_http::download(url, config).await?;
+            let base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let sniffed = sniff_type(&base64).map(str::to_owned);
+            downloads.insert(url.to_owned(), (base64, sniffed));
+            continue;
+        }
+        let Some(data) = block.data() else { continue };
+        let Some(url) = data.url.as_deref() else { continue };
+        if data.file_id.is_some()
+            || provider_resolved(url)
+            || url.starts_with("data:")
+            || downloads.contains_key(url)
+        {
+            continue;
+        }
+        let bytes = langchain_http::download(url, config).await?;
+        let base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let sniffed = sniff_type(&base64).map(str::to_owned);
+        downloads.insert(url.to_owned(), (base64, sniffed));
+    }
+    Ok(downloads)
+}
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

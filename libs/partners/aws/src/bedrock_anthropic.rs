@@ -240,18 +240,23 @@ fn tool_use(call: &ToolCall) -> Value {
 fn to_msg(message: &Message) -> Result<Option<Msg>> {
     let base = |role, content| Msg { role, content, tool_calls: Vec::new(), thinking: None };
     Ok(Some(match message {
-        Message::System { content, content_blocks, .. } => {
-            let content = if content_blocks.is_empty() {
+        Message::System { content, content_blocks, list_content, .. } => {
+            let content = if content_blocks.is_empty() && !list_content {
                 Content::Str(content.clone())
             } else {
                 raw_content(content_blocks)?
             };
             base(Role::System, content)
         }
+        // No blocks is Python's empty list (`Message::human("")` is the
+        // empty string).
+        Message::Human { content, .. } if content.is_empty() => {
+            base(Role::Human, Content::List(Vec::new()))
+        }
         Message::Human { content, .. } => base(Role::Human, raw_content(content)?),
         Message::Tool(tool) => {
             // `_merge_messages`: a tool message becomes a human message.
-            let content = if tool.content_blocks.is_empty() {
+            let content = if !tool.is_multimodal() {
                 Content::Str(tool.content.clone())
             } else {
                 raw_content(&tool.content_blocks)?

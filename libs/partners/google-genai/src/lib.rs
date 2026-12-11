@@ -7,10 +7,11 @@
 //! function response) are sent as LangChain's `ChatGoogleGenerativeAI` sends
 //! them: a file id, or a URL Gemini fetches itself (`gs://`, YouTube, the
 //! Files API), as `fileData`; base64 data as `inlineData`, with the MIME type
-//! guessed from the data when it is missing. LangChain downloads any other
-//! URL and inlines its bytes; this library never fetches anything, so such a
-//! URL goes as `fileData` (MIME type guessed from its extension when missing)
-//! and a `data:` URL as `inlineData`. A block with no usable source, such as a
+//! guessed from the data when it is missing. Any other URL is downloaded
+//! before the request, as LangChain does (`requests.get`, redirects followed,
+//! an HTTP error fails the call), and its bytes go as `inlineData` (MIME type
+//! from the block, else the URL's extension, else the bytes); a `data:` URL
+//! goes as `inlineData`. A block with no usable source, such as a
 //! plain-text block with only text, fails the request with
 //! [`Error::InvalidInput`], as in LangChain.
 //!
@@ -46,6 +47,7 @@ mod profiles;
 /// sent back in later turns.
 pub mod gemini {
     pub use crate::chat_models::request::WireRequest as GeminiRequest;
+    pub use crate::chat_models::request::{Downloads, vertex_gcs_uris};
     pub use crate::chat_models::response::WireResponse as GeminiResponse;
     pub use crate::chat_models::settings::GeminiSettings;
     pub use crate::chat_models::stream::Decoder as GeminiStreamDecoder;

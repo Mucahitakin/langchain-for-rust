@@ -7,6 +7,8 @@ pub mod deepinfra;
 pub mod fastembed;
 #[cfg(feature = "fireworks")]
 pub mod fireworks;
+#[cfg(feature = "fastembed")]
+pub(crate) mod hf_hub;
 #[cfg(feature = "huggingface")]
 pub mod huggingface;
 #[cfg(feature = "ibm")]
@@ -21,6 +23,8 @@ pub mod local;
 pub mod sentence_transformers;
 #[cfg(feature = "together")]
 pub mod together;
+#[cfg(feature = "fastembed")]
+pub(crate) mod tqdm;
 #[cfg(feature = "voyageai")]
 pub mod voyageai;
 

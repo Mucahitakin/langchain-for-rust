@@ -403,12 +403,13 @@ fn message_to_python(value: &Value) -> Option<PythonObject> {
         Message::System {
             content,
             content_blocks,
+            list_content,
             name,
             id,
             additional_kwargs,
             response_metadata,
         } => {
-            let content = if content_blocks.is_empty() {
+            let content = if content_blocks.is_empty() && !list_content {
                 Value::String(content.clone())
             } else {
                 serde_json::to_value(content_blocks).ok()?
@@ -436,7 +437,7 @@ fn message_to_python(value: &Value) -> Option<PythonObject> {
         }
         Message::Ai(ai) => ("langchain_core.messages.ai", "AIMessage", ai_dump(ai)?),
         Message::Tool(tool) => {
-            let content = if tool.content_blocks.is_empty() {
+            let content = if !tool.is_multimodal() {
                 Value::String(tool.content.clone())
             } else {
                 serde_json::to_value(&tool.content_blocks).ok()?
@@ -614,7 +615,7 @@ fn message_from_python(class: &str, dump: &Map<String, Value>) -> Option<Value> 
     let mut response_metadata = object(dump, "response_metadata");
     let message = match class {
         "SystemMessage" | "SystemMessageChunk" => {
-            let (content, content_blocks) = match &content {
+            let (text_content, content_blocks) = match &content {
                 Value::String(text) => (text.clone(), Vec::new()),
                 other => {
                     let blocks = blocks_of(other);
@@ -622,7 +623,8 @@ fn message_from_python(class: &str, dump: &Map<String, Value>) -> Option<Value> 
                 }
             };
             Message::System {
-                content,
+                list_content: !content.is_string(),
+                content: text_content,
                 content_blocks,
                 name,
                 id,

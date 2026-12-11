@@ -137,6 +137,15 @@ impl ChatModel for ChatDeepSeek {
         false
     }
 
+    /// `BaseChatOpenAI`'s tiktoken count, which `ChatDeepSeek` inherits.
+    async fn get_num_tokens_from_messages(
+        &self,
+        messages: &[langchain_core::Message],
+        tools: Option<&[langchain_core::tools::ToolDefinition]>,
+    ) -> Result<u64> {
+        self.inner.get_num_tokens_from_messages(messages, tools).await
+    }
+
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
         self.target(request).generate(request).await
     }

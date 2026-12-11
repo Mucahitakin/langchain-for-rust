@@ -389,6 +389,9 @@ impl ChunkEvents {
                 None => self.usage = Some(usage.clone()),
             }
         }
+        if let (Some(total), Some(decrease)) = (&mut self.usage, &chunk.usage_decrease) {
+            total.decrease(decrease);
+        }
         events
     }
 

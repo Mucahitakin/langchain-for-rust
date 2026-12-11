@@ -364,6 +364,14 @@ impl<M: ChatModel> ChatModel for Cached<M> {
         })
         .boxed())
     }
+
+    async fn get_num_tokens_from_messages(
+        &self,
+        messages: &[crate::Message],
+        tools: Option<&[crate::tools::ToolDefinition]>,
+    ) -> Result<u64> {
+        self.inner.get_num_tokens_from_messages(messages, tools).await
+    }
 }
 
 #[cfg(test)]

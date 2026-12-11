@@ -38,6 +38,45 @@ pub fn add_messages(left: Vec<Message>, right: Vec<Message>) -> Result<Vec<Messa
     Ok(left)
 }
 
+/// [`add_messages`] with Python's `format` argument
+/// (`add_messages(left, right, format=...)`).
+///
+/// With `Some("langchain-openai")` the merged messages are converted to
+/// OpenAI's message format and back (`convert_to_messages(
+/// convert_to_openai_messages(merged))`), so their contents are strings,
+/// `text` blocks, `image_url` blocks and the like. As in Python, the
+/// round trip drops the ids (`include_id=False`), and the messages kept
+/// after a [`REMOVE_ALL_MESSAGES`] are returned unformatted.
+///
+/// # Errors
+///
+/// [`Error::Value`] for a format other than `"langchain-openai"` (an empty
+/// one means none, as in Python), and the errors of [`add_messages`] and of
+/// the conversions.
+pub fn add_messages_with_format(
+    left: Vec<Message>,
+    right: Vec<Message>,
+    format: Option<&str>,
+) -> Result<Vec<Message>> {
+    let remove_all =
+        right.iter().any(|m| matches!(m, Message::Remove(m) if m.id == REMOVE_ALL_MESSAGES));
+    let merged = add_messages(left, right)?;
+    if remove_all {
+        return Ok(merged);
+    }
+    match format {
+        Some("langchain-openai") => {
+            let openai = langchain_core::messages::convert_to_openai_messages(&merged)?;
+            langchain_core::messages::convert_to_messages(&openai)
+        }
+        Some(other) if !other.is_empty() => Err(Error::Value(format!(
+            "Unrecognized format={}. Expected one of 'langchain-openai', None.",
+            langchain_core::utils::python::repr_value(&serde_json::Value::from(other))
+        ))),
+        _ => Ok(merged),
+    }
+}
+
 /// [`add_messages`] that changes `left` in place, for [`State::apply`]
 /// implementations. On error `left` keeps its messages (with ids assigned).
 ///
@@ -347,5 +386,36 @@ mod tests {
         let result = add_messages(left, right).unwrap();
         assert_eq!(result.iter().map(Message::text).collect::<Vec<_>>(), ["x", "b", "c"]);
         assert!(matches!(result[0], Message::Ai(_)));
+    }
+
+    #[test]
+    fn format_langchain_openai_round_trips_through_openai_messages() {
+        let left = vec![human("a", "1")];
+        let blocks = Message::human_blocks(vec![
+            langchain_core::ContentBlock::text("x"),
+            langchain_core::ContentBlock::text("y"),
+        ])
+        .with_id("2");
+        let merged =
+            add_messages_with_format(left.clone(), vec![blocks], Some("langchain-openai")).unwrap();
+        assert_eq!(merged.len(), 2);
+        // Ids are dropped (`include_id=False`) and text blocks joined.
+        assert_eq!(merged[0].id(), None);
+        assert_eq!(merged[1].text(), "x\ny");
+
+        let error = add_messages_with_format(left.clone(), vec![], Some("xml")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Unrecognized format='xml'. Expected one of 'langchain-openai', None."
+        );
+        assert_eq!(add_messages_with_format(left.clone(), vec![], Some("")).unwrap().len(), 1);
+        // The messages kept after a remove-all are not formatted.
+        let kept = add_messages_with_format(
+            left,
+            vec![remove_all_messages(), human("b", "3")],
+            Some("xml"),
+        )
+        .unwrap();
+        assert_eq!(kept[0].id(), Some("3"));
     }
 }

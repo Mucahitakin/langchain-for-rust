@@ -27,7 +27,7 @@ mod embeddings;
 mod profiles;
 
 pub use auth::{CLOUD_PLATFORM_SCOPE, GoogleCredentials};
-pub use chat::ChatVertexAi;
+pub use chat::{ChatVertexAi, STORAGE_URL};
 pub use embeddings::VertexAiEmbeddings;
 pub use langchain_google_genai::{GeminiSettings, TaskType};
 pub use langchain_http::HttpConfig;
@@ -64,6 +64,8 @@ struct Target {
     model: String,
     /// `/projects/{p}/locations/{l}/publishers/google/models/{m}`.
     resource: String,
+    /// The credentials, for other Google APIs (GCS object metadata).
+    source: Arc<GoogleCredentials>,
 }
 
 impl Target {
@@ -81,11 +83,11 @@ impl Target {
         let http = HttpClient::new(PROVIDER, config)?.with_token_source(
             "authorization",
             "Bearer ",
-            source,
+            Arc::clone(&source) as _,
         );
         let resource =
             format!("/projects/{project}/locations/{location}/publishers/google/models/{model}");
-        Ok(Self { http, model, resource })
+        Ok(Self { http, model, resource, source })
     }
 
     /// Settings from the environment, with Application Default Credentials.

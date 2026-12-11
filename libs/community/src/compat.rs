@@ -2,6 +2,21 @@
 
 /// Declares `pub struct $name(ChatOpenAi)` with `with_body_field` and
 /// `with_header`. Constructors are written by each integration.
+#[cfg(any(
+    feature = "azure-ai",
+    feature = "baseten",
+    feature = "deepinfra",
+    feature = "fireworks",
+    feature = "huggingface",
+    feature = "ibm",
+    feature = "litellm",
+    feature = "llamacpp",
+    feature = "moonshot",
+    feature = "novita",
+    feature = "perplexity",
+    feature = "together",
+    feature = "writer"
+))]
 macro_rules! openai_chat_model {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
@@ -45,7 +60,6 @@ macro_rules! openai_chat_model {
     feature = "baseten",
     feature = "cerebras",
     feature = "litellm",
-    feature = "databricks",
     feature = "azure-ai",
     feature = "nvidia",
     feature = "deepinfra",
@@ -194,6 +208,21 @@ macro_rules! openai_embeddings {
     };
 }
 
+#[cfg(any(
+    feature = "azure-ai",
+    feature = "baseten",
+    feature = "deepinfra",
+    feature = "fireworks",
+    feature = "huggingface",
+    feature = "ibm",
+    feature = "litellm",
+    feature = "llamacpp",
+    feature = "moonshot",
+    feature = "novita",
+    feature = "perplexity",
+    feature = "together",
+    feature = "writer"
+))]
 pub(crate) use openai_chat_model;
 
 /// The default profile of integrations whose LangChain class is not built on
@@ -207,7 +236,6 @@ pub(crate) fn no_profile(_model: &str) -> Option<langchain_core::language_models
     feature = "baseten",
     feature = "cerebras",
     feature = "litellm",
-    feature = "databricks",
     feature = "azure-ai",
     feature = "nvidia",
     feature = "deepinfra",

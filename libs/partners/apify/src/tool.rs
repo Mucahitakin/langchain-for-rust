@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::client::{ApifyClient, RunOptions, charge_limit};
 use crate::json::{ensure_ascii, mark_untrusted, python_dumps};
+use crate::tools::error_line;
 use crate::{API_URL, token_from_env};
 
 /// Longest description of the Actor or of one input property, in characters.
@@ -29,8 +30,10 @@ const MAX_NAME_LEN: usize = 64;
 /// Actor's input schema (descriptions cut to 350 characters) and its
 /// required fields, exactly as Python builds them.
 ///
-/// Calls require approval by default and are never retried, since each one
-/// starts a run that may cost money.
+/// Calls are never retried, since each one starts a run that may cost
+/// money. As in Python, no approval is needed by default; ask for it with
+/// [`with_approval`](Self::with_approval) or the agent's human-in-the-loop
+/// middleware.
 ///
 /// ```no_run
 /// # async fn demo() -> langchain_core::Result<()> {
@@ -97,7 +100,7 @@ impl ApifyActorsTool {
             actor_id: actor_id.to_owned(),
             max_total_charge_usd: None,
             mark_output_untrusted: true,
-            approval: true,
+            approval: false,
             max_output_chars: None,
         })
     }
@@ -111,7 +114,7 @@ impl ApifyActorsTool {
     }
 
     /// Whether the items are returned wrapped in untrusted-content markers
-    /// (`true` by default); `false` returns the bare JSON array.
+    /// (`false` by default, as in Python); `false` returns the bare JSON array.
     #[must_use]
     pub fn with_mark_output_untrusted(mut self, mark: bool) -> Self {
         self.mark_output_untrusted = mark;
@@ -200,9 +203,51 @@ impl Tool for ApifyActorsTool {
 /// as JSON text, unwrapping one more `run_input` level if the model nested
 /// it, as Python does.
 fn run_input(args: &Value) -> Result<Value> {
-    let value = args
-        .get("run_input")
-        .ok_or_else(|| Error::InvalidInput("the argument `run_input` is required".into()))?;
+    const TITLE: &str = "ApifyActorsToolInput";
+    let fail = |lines: Vec<String>| {
+        let count = lines.len();
+        Error::InvalidInput(format!(
+            "{count} validation error{} for {TITLE}\n{}",
+            if count == 1 { "" } else { "s" },
+            lines.join("\n")
+        ))
+    };
+    let value = match args {
+        Value::Object(map) => match map.get("run_input") {
+            Some(value @ (Value::String(_) | Value::Object(_))) => value,
+            Some(other) => {
+                return Err(fail(vec![
+                    error_line(
+                        Some("run_input.str"),
+                        ("string_type", "Input should be a valid string".into()),
+                        other,
+                    ),
+                    error_line(
+                        Some("run_input.dict[any,any]"),
+                        ("dict_type", "Input should be a valid dictionary".into()),
+                        other,
+                    ),
+                ]));
+            }
+            None => {
+                return Err(fail(vec![error_line(
+                    Some("run_input"),
+                    ("missing", "Field required".into()),
+                    args,
+                )]));
+            }
+        },
+        other => {
+            return Err(fail(vec![error_line(
+                None,
+                (
+                    "model_type",
+                    format!("Input should be a valid dictionary or instance of {TITLE}"),
+                ),
+                other,
+            )]));
+        }
+    };
     let input = match value {
         Value::String(text) => serde_json::from_str(text)
             .map_err(|e| Error::InvalidInput(format!("`run_input` is not valid JSON: {e}")))?,
@@ -442,7 +487,15 @@ mod tests {
         assert_eq!(input, json!({"query": "a"}));
         let nested = run_input(&json!({"run_input": {"run_input": {"q": 1}}})).unwrap();
         assert_eq!(nested, json!({"q": 1}));
-        assert!(run_input(&json!({})).is_err());
+        assert!(
+            run_input(&json!({}))
+                .unwrap_err()
+                .to_string()
+                .starts_with("invalid input: 1 validation error for ApifyActorsToolInput\nrun_input\n  Field required [type=missing, input_value={}, input_type=dict]")
+        );
+        let error = run_input(&json!({"run_input": 5})).unwrap_err().to_string();
+        assert!(error.contains("2 validation errors for ApifyActorsToolInput\nrun_input.str\n"));
+        assert!(error.contains("\nrun_input.dict[any,any]\n  Input should be a valid dictionary"));
         assert!(run_input(&json!({"run_input": "[1]"})).is_err());
         assert!(run_input(&json!({"run_input": "{"})).is_err());
     }

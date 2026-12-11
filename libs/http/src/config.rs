@@ -24,6 +24,12 @@ pub struct HttpConfig {
     /// Allows unencrypted HTTP to other machines. Keys and prompts are then
     /// readable on the network, so use it only on one you trust.
     pub allow_insecure_http: bool,
+    /// Accepts any TLS certificate, as Python's `verify=False`: anyone on the
+    /// network can then read and change the traffic.
+    pub accept_invalid_certs: bool,
+    /// The only trusted root certificates, as PEM, as Python's `verify=` with
+    /// the path of a CA bundle. `None` uses the built-in roots.
+    pub ca_bundle_pem: Option<Vec<u8>>,
 }
 
 impl HttpConfig {
@@ -37,6 +43,8 @@ impl HttpConfig {
             max_response_bytes: 64 * 1024 * 1024,
             retry: RetryPolicy::default(),
             allow_insecure_http: false,
+            accept_invalid_certs: false,
+            ca_bundle_pem: None,
         }
     }
 

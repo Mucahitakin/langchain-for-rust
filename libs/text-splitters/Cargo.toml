@@ -13,6 +13,9 @@ default = ["tiktoken", "html"]
 tiktoken = ["dep:tiktoken-rs"]
 # HTML splitters (header, section and semantic-preserving), parsed with html5ever.
 html = ["dep:html5ever"]
+# NLTKTextSplitter: a port of NLTK's Punkt tokenizer, loading the `punkt_tab`
+# models from the NLTK data path at runtime (extracted or zipped).
+nltk = ["dep:zip", "dep:flate2"]
 
 [dependencies]
 fancy-regex = { version = "0.19", default-features = false, features = ["std", "unicode", "perf"] }
@@ -23,6 +26,8 @@ serde_json.workspace = true
 tiktoken-rs = { version = "0.12", optional = true }
 tracing.workspace = true
 unicode-general-category = "1.1"
+flate2 = { version = "1", optional = true }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"], optional = true }
 
 [dev-dependencies]
 async-trait.workspace = true

@@ -70,7 +70,10 @@ pub use fireworks::{ChatFireworks, with_prompt_cache_affinity};
 #[cfg(feature = "huggingface")]
 pub use huggingface::ChatHuggingFace;
 #[cfg(feature = "ibm")]
-pub use ibm::{ChatWatsonx, WatsonxAuth, WatsonxScope, service_url_from_env};
+pub use ibm::{
+    ChatWatsonx, CpdCredentials, WatsonxAuth, WatsonxCredentials, WatsonxScope, WatsonxVerify,
+    api_key_from_env, aws_token_url, is_cloud_url, service_url_from_env,
+};
 #[cfg(feature = "litellm")]
 pub use litellm::ChatLiteLLM;
 #[cfg(feature = "llamacpp")]

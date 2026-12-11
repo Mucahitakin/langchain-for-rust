@@ -318,8 +318,7 @@ pub(crate) fn replace_rejected_file_content(messages: &[Message]) -> Option<Vec<
                     let mut kept: Vec<ContentBlock> =
                         result.content_blocks.iter().filter(|b| !is_media(b)).cloned().collect();
                     if kept.is_empty() {
-                        result.content_blocks = Vec::new();
-                        result.content = UNSUPPORTED_NOTICE.into();
+                        result.set_text(UNSUPPORTED_NOTICE);
                     } else {
                         kept.push(ContentBlock::text(UNSUPPORTED_NOTICE));
                         result.content = langchain::messages::text_of(&kept);

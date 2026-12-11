@@ -39,7 +39,7 @@ mod tools;
 mod update_modal;
 
 pub use agents::{AgentPicker, AgentSwitch};
-pub use auth::{AuthManager, AuthPrompt, PromptField, PromptOrigin};
+pub use auth::{AuthManager, AuthPrompt, CodexEvent, CodexScreen, PromptField, PromptOrigin};
 pub use context::ContextUsage;
 pub use mcp::{
     INLINE_TEXT_LIMIT, McpLogin, McpLoginEvent, McpReconnectPrompt, McpRow, McpState, McpViewer,
@@ -631,6 +631,14 @@ pub enum Effect {
     },
     /// Build the `/auth` manager's rows.
     LoadAuthRows,
+    /// Start the ChatGPT browser sign-in, Python's `CodexAuthScreen` worker.
+    CodexLogin,
+    /// Cancel the running ChatGPT sign-in.
+    CodexLoginCancel,
+    /// Read the ChatGPT sign-in for Python's `CodexSignedInScreen`.
+    CodexStatus,
+    /// Sign out of ChatGPT, Python's `openai_codex.logout`.
+    CodexLogout,
     /// Python's `_check_for_updates` (in the background).
     CheckForUpdates {
         /// The hourly recheck (bypasses the cache).
@@ -1030,6 +1038,8 @@ pub enum Background {
         /// The error or managed-shadow notice.
         detail: Option<String>,
     },
+    /// The ChatGPT sign-in.
+    Codex(CodexEvent),
     /// The `/auth` manager's rows and the store warning.
     AuthRows {
         /// The rows.
@@ -3927,6 +3937,7 @@ impl App {
             | Background::NotificationSuppressed { .. }
             | Background::UrlOpened { .. }) => self.on_notification_background(message),
             message @ (Background::AuthRows { .. }
+            | Background::Codex(_)
             | Background::AuthProbed { .. }
             | Background::CredentialSaved { .. }
             | Background::CredentialDeleted { .. }

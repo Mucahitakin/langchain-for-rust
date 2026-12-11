@@ -931,7 +931,7 @@ impl Parts {
             additional_kwargs: output.additional_kwargs,
             ..ToolMessage::new(id, name.clone(), output.content)
         };
-        if !output.content_blocks.is_empty() {
+        if output.list_content || !output.content_blocks.is_empty() {
             result.set_blocks(output.content_blocks);
         }
         // As in Python, where `Command(goto=END)` from a node writes nothing

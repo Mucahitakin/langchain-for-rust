@@ -9,6 +9,12 @@
 //! - [`ApifyActorsTool`] offers one Actor to a model as a tool. Its argument
 //!   schema and description come from the input schema and description of
 //!   the Actor's default build, as in Python.
+//! - The ready-made tools of Python's `langchain_apify.tools` (core, search
+//!   and social media tools such as [`ApifyRunActorTool`],
+//!   [`ApifyGoogleSearchTool`] or [`ApifyTwitterScraperTool`]) return a JSON
+//!   envelope of the run and its items.
+//! - [`ApifyCrawlLoader`] crawls a website into documents, and
+//!   [`ApifySearchRetriever`] searches the web with the RAG Web Browser.
 //!
 //! # Auth
 //!
@@ -25,8 +31,10 @@
 //! starts (and pays for) two runs; reads (run status, dataset pages) retry
 //! transient failures. Ids that go into URL paths are percent-encoded.
 //!
-//! [`ApifyActorsTool`] requires approval by default, since Actors run on
-//! paid infrastructure and may act on the world. Like Python, it returns
+//! As in Python, no tool needs approval by default, although Actors run on
+//! paid infrastructure and may act on the world: add it per tool with
+//! `with_approval(true)` or for the agent with its human-in-the-loop
+//! middleware. Like Python, [`ApifyActorsTool`] returns
 //! the dataset items as JSON wrapped in untrusted-content markers with a
 //! random id, so the model treats scraped text as data; fake markers inside
 //! the content are removed.
@@ -41,19 +49,33 @@
 //!   Python: their dataset is still read. [`ApifyWrapper::run_actor`] and
 //!   [`ApifyWrapper::run_actor_task`] return the [`ActorRun`] with its status
 //!   for callers that want to check it.
-//! - The newer Python helpers (`ApifyCrawlLoader`, `ApifySearchRetriever` and
-//!   the ready-made scraping tools) are not part of this crate.
+//! - `APIFY_CORE_TOOLS`, `APIFY_SEARCH_TOOLS` and `APIFY_SOCIAL_TOOLS` are
+//!   functions here ([`apify_core_tools`], [`apify_search_tools`],
+//!   [`apify_social_tools`]) that build the tools, in the same order.
 
 mod client;
 mod json;
 mod loader;
+mod search;
 mod tool;
+mod tools;
+mod tools_client;
 mod wrapper;
 
 pub use client::{ActorRun, RunOptions};
 pub use langchain_http::HttpConfig;
 pub use loader::{ApifyDatasetLoader, DatasetMappingFunction};
+pub use search::{ApifyCrawlLoader, ApifySearchRetriever};
 pub use tool::ApifyActorsTool;
+pub use tools::{
+    ApifyEcommerceScraperTool, ApifyFacebookPostsScraperTool, ApifyGetDatasetItemsTool,
+    ApifyGoogleMapsTool, ApifyGoogleSearchTool, ApifyInstagramScraperTool,
+    ApifyLinkedInProfileDetailTool, ApifyLinkedInProfilePostsTool, ApifyLinkedInProfileSearchTool,
+    ApifyRagWebBrowserTool, ApifyRunActorAndGetDatasetTool, ApifyRunActorTool,
+    ApifyRunTaskAndGetDatasetTool, ApifyRunTaskTool, ApifyScrapeUrlTool, ApifyTikTokScraperTool,
+    ApifyTwitterScraperTool, ApifyWebCrawlerTool, ApifyYouTubeScraperTool, apify_core_tools,
+    apify_search_tools, apify_social_tools,
+};
 pub use wrapper::ApifyWrapper;
 
 /// The Apify API endpoint (API version 2 lives under `/v2`).

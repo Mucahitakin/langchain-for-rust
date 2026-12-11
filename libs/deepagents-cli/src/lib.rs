@@ -49,6 +49,7 @@ pub mod model_retry;
 pub mod notifications;
 pub mod offload;
 pub mod offload_operation;
+pub mod openai_codex;
 pub mod optional_tools;
 pub mod output;
 pub mod paths;

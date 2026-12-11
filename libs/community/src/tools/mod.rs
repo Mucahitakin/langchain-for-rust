@@ -54,6 +54,8 @@ pub mod google_scholar;
 pub mod google_search;
 #[cfg(feature = "google-trends")]
 pub mod google_trends;
+#[cfg(feature = "python-repl")]
+pub mod python_repl;
 #[cfg(feature = "requests")]
 pub mod requests;
 #[cfg(feature = "searchapi")]

@@ -234,6 +234,25 @@ async fn streams_reasoning_citations_and_server_tools() {
     assert!(deltas.iter().any(|d| matches!(d,
         ContentDelta::Reasoning { index: 0, reasoning, .. } if reasoning == "Hm")));
     assert!(deltas.iter().any(|d| matches!(d, ContentDelta::TextAnnotation { index: 3, .. })));
+    // Python's `server_tool_call_chunk`s: the call without arguments, then
+    // each piece of its input; the whole call when the block ends.
+    let server: Vec<Value> = deltas
+        .iter()
+        .filter_map(|d| match d {
+            ContentDelta::Block { index: 1, block } => Some(serde_json::to_value(block).unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        server[..3],
+        [
+            json!({"type": "server_tool_call_chunk", "id": "s1", "name": "web_search",
+                   "args": "", "index": 1}),
+            json!({"type": "server_tool_call_chunk", "args": "{\"query\":", "index": 1}),
+            json!({"type": "server_tool_call_chunk", "args": "\"rust\"}", "index": 1}),
+        ]
+    );
+    assert_eq!(server[3]["type"], json!("server_tool_call"));
 
     let reply = collect_stream(model.stream(&request).await.unwrap()).await.unwrap();
     assert_eq!(

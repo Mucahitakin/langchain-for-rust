@@ -143,6 +143,8 @@ pub struct ModelChoice {
     /// `--max-retries`, Python's `cli_max_retries`, carried to models
     /// resolved again.
     pub cli_max_retries: Option<u32>,
+    /// The ChatGPT token store of an `openai_codex` model.
+    pub codex_store: Option<std::path::PathBuf>,
 }
 
 impl ModelChoice {
@@ -216,6 +218,16 @@ pub fn resolve_model(spec: &str, env: &Env, config: &Config) -> Result<ModelChoi
             class_path.unwrap_or_default()
         ));
     }
+    let codex_store = (provider == crate::auth::CODEX_PROVIDER)
+        .then(|| crate::paths::Paths::resolve(env).ok())
+        .flatten()
+        .map(|paths| crate::openai_codex::default_store_path(&paths));
+    // Python's early check: no variable to set, so `/auth` is named.
+    if let Some(store) = &codex_store
+        && !crate::openai_codex::auth_detail(store).0
+    {
+        return Err(crate::openai_codex::NOT_SIGNED_IN.into());
+    }
     let requires_key = !provider.is_empty()
         && !IMPLICIT_AUTH_PROVIDERS.contains(&provider.as_str())
         && !NO_AUTH_REQUIRED_PROVIDERS.contains(&provider.as_str());
@@ -243,6 +255,7 @@ pub fn resolve_model(spec: &str, env: &Env, config: &Config) -> Result<ModelChoi
         profile_overrides,
         retry_config,
         cli_max_retries: None,
+        codex_store,
     })
 }
 
@@ -314,6 +327,9 @@ pub type ModelFactory =
 /// and layers the profile overrides on its profile.
 pub fn init_model_factory() -> ModelFactory {
     Arc::new(|choice: &ModelChoice| {
+        if choice.provider == crate::auth::CODEX_PROVIDER {
+            return codex_model(choice);
+        }
         let mut init = InitChatModel::new(choice.model_name.clone());
         if !choice.provider.is_empty() {
             init = init.model_provider(choice.provider.clone());
@@ -346,6 +362,31 @@ pub fn init_model_factory() -> ModelFactory {
         // cost recorder: every model the CLI builds is recorded.
         Ok(crate::cost_tracking::record_model(model, &choice.model_name, &choice.provider))
     })
+}
+
+/// Python's `create_model` for `openai_codex`: `_ChatOpenAICodex` on the
+/// token store, with the provider's params except `api_key` (the bearer
+/// always comes from the token).
+fn codex_model(choice: &ModelChoice) -> Result<Arc<dyn ChatModel>, String> {
+    let Some(store) = &choice.codex_store else {
+        return Err(crate::openai_codex::NOT_SIGNED_IN.into());
+    };
+    let mut model = crate::openai_codex::build_chat_model(&choice.model_name, store)?;
+    let mut params = choice.params.clone();
+    params.remove("api_key");
+    crate::model_retry::disable_provider_retries(
+        &choice.retry_config,
+        &choice.provider,
+        &mut params,
+    );
+    for (name, value) in params {
+        model = model
+            .with_body_field(&name, value)
+            .map_err(|e| format!("Failed to initialize Codex model '{}': {e}", choice.spec()))?;
+    }
+    let model: Arc<dyn ChatModel> = Arc::new(model);
+    let model = apply_profile_overrides(model, &choice.profile_overrides)?;
+    Ok(crate::cost_tracking::record_model(model, &choice.model_name, &choice.provider))
 }
 
 /// Merges profile fields over the model's own profile, Python's

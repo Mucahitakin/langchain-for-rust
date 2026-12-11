@@ -41,6 +41,11 @@ pub struct ToolMessage {
     /// for plain text. When not empty, providers send these instead of
     /// [`content`](Self::content).
     pub content_blocks: Vec<ContentBlock>,
+    /// LangChain's `content` is a list even when
+    /// [`content_blocks`](Self::content_blocks) is empty: `[]`, not `""`.
+    /// [`set_blocks`](Self::set_blocks) sets it and
+    /// [`set_text`](Self::set_text) clears it.
+    pub list_content: bool,
     /// Whether the call failed.
     pub is_error: bool,
     /// Data kept with the result but never sent to the model, LangChain's
@@ -81,19 +86,22 @@ impl ToolMessage {
     pub fn set_text(&mut self, text: impl Into<String>) {
         self.content = text.into();
         self.content_blocks.clear();
+        self.list_content = false;
     }
 
     /// Replaces the content with these blocks, LangChain's list `content`.
     /// [`content`](Self::content) becomes their text. No blocks means empty
-    /// text.
+    /// text, but a list (`[]`) for providers and serialization.
     pub fn set_blocks(&mut self, blocks: Vec<ContentBlock>) {
         self.content = join_text(&blocks);
         self.content_blocks = blocks;
+        self.list_content = true;
     }
 
-    /// Whether the result has content blocks rather than plain text.
+    /// Whether the content is a list of blocks (possibly empty, see
+    /// [`list_content`](Self::list_content)) rather than plain text.
     pub fn is_multimodal(&self) -> bool {
-        !self.content_blocks.is_empty()
+        self.list_content || !self.content_blocks.is_empty()
     }
 
     /// The text of the result, LangChain's `ToolMessage.text`: the text
@@ -213,7 +221,7 @@ struct WireToolMessageRef<'a> {
 
 impl Serialize for ToolMessage {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let content = if self.content_blocks.is_empty() {
+        let content = if !self.is_multimodal() {
             WireContent::Text(self.content.as_str())
         } else {
             WireContent::Blocks(self.content_blocks.as_slice())

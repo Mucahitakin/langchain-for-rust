@@ -9,6 +9,9 @@ publish.workspace = true
 
 [features]
 default = ["text-splitters"]
+# The base `get_num_tokens_from_messages` (GPT-2 tokens), as with `transformers`
+# installed in Python.
+tiktoken = ["langchain-core/tiktoken"]
 anthropic = ["dep:langchain-anthropic"]
 # `ChatBedrockConverse` (`bedrock_converse`).
 aws = ["dep:langchain-aws"]

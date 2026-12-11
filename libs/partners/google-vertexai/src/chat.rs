@@ -6,12 +6,40 @@ use langchain_core::language_models::{
 };
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Result};
 use langchain_google_genai::gemini::{
-    GeminiRequest, GeminiResponse, GeminiSettings, GeminiStreamDecoder,
+    Downloads, GeminiRequest, GeminiResponse, GeminiSettings, GeminiStreamDecoder, vertex_gcs_uris,
 };
 use langchain_http::{HttpClient, HttpConfig, chunk_stream, decode_sse};
 use serde_json::{Map, Value};
 
 use crate::{GoogleCredentials, PROVIDER, Target, endpoint, profiles};
+
+/// The Cloud Storage JSON API.
+pub const STORAGE_URL: &str = "https://storage.googleapis.com/storage/v1";
+
+fn storage_client(
+    source: &std::sync::Arc<GoogleCredentials>,
+    config: HttpConfig,
+) -> Result<HttpClient> {
+    Ok(HttpClient::new(PROVIDER, config)?.with_token_source(
+        "authorization",
+        "Bearer ",
+        std::sync::Arc::clone(source) as _,
+    ))
+}
+
+/// `urllib.parse.quote(value, safe="")`, as the storage client encodes
+/// bucket and object names.
+fn quote(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"_.-~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
 
 /// A Gemini chat model on Vertex AI, for example `gemini-2.5-flash`.
 ///
@@ -24,6 +52,9 @@ use crate::{GoogleCredentials, PROVIDER, Target, endpoint, profiles};
 #[derive(Clone)]
 pub struct ChatVertexAi {
     http: HttpClient,
+    /// The Cloud Storage JSON API, for the `contentType` of `gs://` images.
+    storage: HttpClient,
+    source: std::sync::Arc<GoogleCredentials>,
     model: String,
     resource: String,
     /// The profile set with `with_profile`.
@@ -50,7 +81,7 @@ impl ChatVertexAi {
     /// Credentials, `GOOGLE_CLOUD_PROJECT` (or the key's `project_id`) and
     /// `GOOGLE_CLOUD_LOCATION` (default `us-central1`).
     pub fn from_env(model: impl Into<String>) -> Result<Self> {
-        Ok(Self::from_target(Target::from_env(model.into())?))
+        Self::from_target(Target::from_env(model.into())?)
     }
 
     /// Creates a model with custom limits or endpoint. `config.base_url` is
@@ -65,19 +96,54 @@ impl ChatVertexAi {
         config: HttpConfig,
     ) -> Result<Self> {
         let target = Target::new(model.into(), project, location, credentials, config)?;
-        Ok(Self::from_target(target))
+        Self::from_target(target)
     }
 
-    fn from_target(target: Target) -> Self {
-        Self {
+    fn from_target(target: Target) -> Result<Self> {
+        let storage = storage_client(&target.source, HttpConfig::new(STORAGE_URL))?;
+        Ok(Self {
             http: target.http,
+            storage,
+            source: target.source,
             model: target.model,
             resource: target.resource,
             profile: None,
             thinking_budget: None,
             include_thoughts: None,
             settings: GeminiSettings::default(),
+        })
+    }
+
+    /// The Cloud Storage JSON API endpoint (default [`STORAGE_URL`]) and
+    /// limits, for reading the `contentType` of `gs://` images as
+    /// `ChatVertexAI` does (`storage.Blob.reload`).
+    ///
+    /// # Errors
+    ///
+    /// When the client cannot be built.
+    pub fn with_storage_config(mut self, config: HttpConfig) -> Result<Self> {
+        self.storage = storage_client(&self.source, config)?;
+        Ok(self)
+    }
+
+    /// `ImageBytesLoader._blob_from_gcs(uri).content_type` of each `gs://`
+    /// image (`objects.get` on the Cloud Storage JSON API).
+    async fn gcs_content_types(&self, request: &ChatRequest) -> Result<Downloads> {
+        #[derive(serde::Deserialize)]
+        struct Object {
+            #[serde(rename = "contentType", default)]
+            content_type: Option<String>,
         }
+        let mut types = Downloads::new();
+        for uri in vertex_gcs_uris(&request.messages) {
+            // `storage.Blob.from_uri`: the bucket, then the object name.
+            let rest = uri.trim_start_matches("gs://");
+            let (bucket, name) = rest.split_once('/').unwrap_or((rest, ""));
+            let path = format!("/b/{}/o/{}", quote(bucket), quote(name));
+            let object: Object = self.storage.get_json(&path).await?;
+            types.insert(uri.to_owned(), (String::new(), object.content_type));
+        }
+        Ok(types)
     }
 
     /// Replaces the model's [profile](ChatModel::profile), LangChain's
@@ -134,9 +200,46 @@ impl ChatVertexAi {
     }
 
     /// LangChain's `_prepare_request_gemini`.
-    fn body<'a>(&self, request: &'a ChatRequest) -> Result<GeminiRequest<'a>> {
+    /// The number of tokens of `text`, LangChain's `get_num_tokens`: the
+    /// `countTokens` API's `totalTokens` for a human message of the text.
+    ///
+    /// # Errors
+    ///
+    /// Transport and API errors.
+    pub async fn get_num_tokens(&self, text: &str) -> Result<u64> {
+        self.count_tokens(&[langchain_core::Message::human(text)]).await
+    }
+
+    /// `countTokens` on the contents `_parse_chat_history_gemini` gives for
+    /// `messages` (system messages go to the system instruction, which is
+    /// not sent), with the model's full name as `model`.
+    async fn count_tokens(&self, messages: &[langchain_core::Message]) -> Result<u64> {
+        #[derive(serde::Deserialize)]
+        struct Count {
+            #[serde(rename = "totalTokens", default)]
+            total_tokens: u64,
+        }
+        let request = ChatRequest::new(messages.to_vec());
+        let gcs = self.gcs_content_types(&request).await?;
+        let gemini = serde_json::to_value(GeminiRequest::new_with_downloads(
+            &request,
+            PROVIDER,
+            Some(&gcs),
+        )?)
+        .map_err(|e| langchain_core::Error::InvalidInput(e.to_string()))?;
+        let contents = gemini.get("contents").cloned().unwrap_or_else(|| Value::Array(Vec::new()));
+        let body = serde_json::json!({
+            "model": self.resource.trim_start_matches('/'),
+            "contents": contents,
+        });
+        let path = format!("{}:countTokens", self.resource);
+        let count: Count = self.http.post_json(&path, &body).await?;
+        Ok(count.total_tokens)
+    }
+
+    fn body<'a>(&self, request: &'a ChatRequest, gcs: &'a Downloads) -> Result<GeminiRequest<'a>> {
         let settings = self.settings.for_request(request, PROVIDER)?;
-        let mut body = GeminiRequest::new(request, PROVIDER)?
+        let mut body = GeminiRequest::new_with_downloads(request, PROVIDER, Some(gcs))?
             .with_settings(&settings, &self.model, true)?
             .with_single_tool();
         let mut thinking = Map::new();
@@ -202,9 +305,28 @@ impl ChatModel for ChatVertexAi {
         langchain_google_genai::gemini::supports_media(media_type)
     }
 
+    /// `ChatVertexAI.get_num_tokens_from_messages`: one `countTokens` call
+    /// for all the messages' contents, as
+    /// [`get_num_tokens`](Self::get_num_tokens). Tools are ignored, with
+    /// LangChain's warning when some are given.
+    async fn get_num_tokens_from_messages(
+        &self,
+        messages: &[langchain_core::Message],
+        tools: Option<&[langchain_core::tools::ToolDefinition]>,
+    ) -> Result<u64> {
+        if tools.is_some_and(|tools| !tools.is_empty()) {
+            tracing::warn!(
+                "Tool token counting is not yet supported for ChatVertexAI. The tools parameter \
+                 will be ignored."
+            );
+        }
+        self.count_tokens(messages).await
+    }
+
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
         let path = format!("{}:generateContent", self.resource);
-        let body = self.body(request)?;
+        let gcs = self.gcs_content_types(request).await?;
+        let body = self.body(request, &gcs)?;
         let top = self.settings.for_request(request, PROVIDER)?.logprobs_top();
         let response: GeminiResponse = self.http.post_json(&path, &body).await?;
         response.into_message_with_logprobs(PROVIDER, top, true)
@@ -213,7 +335,8 @@ impl ChatModel for ChatVertexAi {
     async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
         let path = format!("{}:streamGenerateContent?alt=sse", self.resource);
         // `_prepare_params(stream=True)` drops `candidate_count`.
-        let body = self.body(request)?.without_candidate_count();
+        let gcs = self.gcs_content_types(request).await?;
+        let body = self.body(request, &gcs)?.without_candidate_count();
         let bytes = self.http.post_stream(&path, &body).await?;
         let max = self.http.max_response_bytes();
         let top = self.settings.for_request(request, PROVIDER)?.logprobs_top();

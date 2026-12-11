@@ -3,8 +3,8 @@
 //! streaming shares.
 
 use langchain_core::messages::{
-    Annotation, Citation, ReasoningContent, RefusalContent, ServerToolCall, ServerToolResult,
-    ServerToolStatus,
+    Annotation, Citation, ReasoningContent, RefusalContent, ServerToolCall, ServerToolCallChunk,
+    ServerToolResult, ServerToolStatus,
 };
 use langchain_core::utils::python::truthy;
 use langchain_core::{AiMessage, ContentBlock, StopReason, ToolCall, Usage};
@@ -221,6 +221,39 @@ pub(super) fn server_tool_call(data: &Map<String, Value>) -> ServerToolCall {
     extras.extend(extras_of(data, &["type", "name", "input", "partial_json", "id", "index"]));
     let id = data.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
     ServerToolCall { id, index: None, name: name.to_owned(), args, extras }
+}
+
+/// The `server_tool_call_chunk` that `_convert_to_v1_from_anthropic` makes
+/// of the `server_tool_use` (or `mcp_tool_use`) block that opens a stream
+/// with an empty input: its name as [`server_tool_call`] has it, no
+/// arguments yet, and the other fields in the extras. `None` for a block
+/// whose input is already there (a whole call, sent when it ends).
+pub(super) fn first_server_tool_call_chunk(
+    data: &Map<String, Value>,
+    index: u32,
+) -> Option<ServerToolCallChunk> {
+    let empty = data.get("input").and_then(Value::as_object).is_some_and(Map::is_empty);
+    if !empty || data.contains_key("partial_json") {
+        return None;
+    }
+    let mcp = data.get("type").and_then(Value::as_str) == Some("mcp_tool_use");
+    let name = match data.get("name").and_then(Value::as_str) {
+        _ if mcp => "remote_mcp",
+        Some("code_execution") => "code_interpreter",
+        other => other.unwrap_or_default(),
+    };
+    let mut extras = Map::new();
+    if mcp && let Some(tool_name) = data.get("name") {
+        extras.insert("tool_name".into(), tool_name.clone());
+    }
+    extras.extend(extras_of(data, &["type", "name", "input", "id", "index"]));
+    Some(ServerToolCallChunk {
+        id: Some(data.get("id").and_then(Value::as_str).unwrap_or_default().to_owned()),
+        index: Some(index.into()),
+        name: Some(name.to_owned()),
+        args: Some(String::new()),
+        extras,
+    })
 }
 
 /// A server tool result as `_convert_to_v1_from_anthropic` translates it:

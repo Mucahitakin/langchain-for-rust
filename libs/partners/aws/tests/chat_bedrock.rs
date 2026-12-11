@@ -618,3 +618,33 @@ async fn nova_base_model_uses_converse_and_guardrail_signals_reach_the_handler()
         vec![json!({"signal": true, "reason": "GUARDRAIL_INTERVENED", "trace": {"guardrail": {}}})]
     );
 }
+
+#[tokio::test]
+async fn stop_key_map_and_converse_choice_can_be_replaced() {
+    let server = MockServer::start().await;
+    Mock::given(path("/model/meta.llama3-8b-instruct-v1/invoke-with-response-stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(Vec::<u8>::new()))
+        .mount(&server)
+        .await;
+    Mock::given(path("/model/meta.llama3-8b-instruct-v1/converse"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "output": {"message": {"role": "assistant", "content": [{"text": "conv"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            "metrics": {"latencyMs": 5}
+        })))
+        .mount(&server)
+        .await;
+    let mut request = ChatRequest::new(vec![Message::human("hi")]);
+    request.stop = vec!["END".into()];
+    // `provider_stop_sequence_key_name_map` names a key for meta.
+    let mut keys = serde_json::Map::new();
+    keys.insert("meta".into(), json!("stop"));
+    let chat = model(&server, "meta.llama3-8b-instruct-v1").with_stop_sequence_keys(keys);
+    let _ = collect_stream(chat.stream(&request).await.unwrap()).await;
+    assert_eq!(sent(&server).await["stop"], json!(["END"]));
+    // `beta_use_converse_api=True` sends any model through Converse.
+    let chat = model(&server, "meta.llama3-8b-instruct-v1").with_converse_api(true);
+    let reply = chat.generate(&ChatRequest::new(vec![Message::human("hi")])).await.unwrap();
+    assert_eq!(reply.text(), "conv");
+}

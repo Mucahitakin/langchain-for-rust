@@ -8,6 +8,8 @@
 //! | [`CloudflareVectorize`]            | Vectorize vector store, texts kept in a D1 table        | `CloudflareVectorize`              |
 //! | [`CloudflareAISearchRetriever`]    | AI Search (AutoRAG) retriever                           | `CloudflareAISearchRetriever`      |
 //! | [`D1Database`]                     | The D1 query API that [`CloudflareVectorize`] uses      | (SQLAlchemy D1 dialect in Python)  |
+//! | [`CloudflareBrowserRunLoader`]     | Browser Run pages (markdown, content, scrape, crawl) as documents | `CloudflareBrowserRunLoader` |
+//! | [`CloudflareBrowserRunTool`]       | Browser Run as a tool (markdown, JSON, links, screenshot, PDF, snapshot, accessibility tree) | `CloudflareBrowserRunTool` |
 //!
 //! Everything talks to the Cloudflare REST API (`https://api.cloudflare.com/client/v4`)
 //! through `langchain-http`: TLS, no redirects, deadlines, bounded replies,
@@ -25,6 +27,7 @@
 //! | Variable                     | Used by                                          |
 //! |------------------------------|--------------------------------------------------|
 //! | `CF_ACCOUNT_ID`              | everything                                       |
+//! | `CF_API_TOKEN`, `CF_AI_API_TOKEN` | Browser Run loader and tool (first one set)  |
 //! | `CF_AI_API_TOKEN`            | chat model, embeddings, reranker                 |
 //! | `AI_GATEWAY`                 | chat model, embeddings, reranker (optional)      |
 //! | `CF_API_TOKEN`               | Vectorize and D1 (global token), AI Search fallback |
@@ -39,10 +42,13 @@
 //!
 //! Workers bindings (`env.AI`, `env.VECTORIZE`, `env.D1`) exist only inside
 //! Python Workers, so every type here uses the REST API. The Browser Run
-//! loader and tool and the decision and extraction models of the Python
-//! package are not part of this crate.
+//! Worker binding (`env.BROWSER`, its `quickAction()`) is one of them: the
+//! Browser Run loader and tool use the REST endpoints, which cover every
+//! mode (the binding has no crawl). The decision and extraction models of
+//! the Python package are not part of this crate.
 
 mod ai_search;
+mod browser_run;
 mod chat_models;
 mod common;
 pub mod d1;
@@ -52,6 +58,10 @@ mod vectorize;
 
 pub use ai_search::{
     AI_SEARCH_DEFAULT_K, AI_SEARCH_MAX_NUM_RESULTS, AiSearchOptions, CloudflareAISearchRetriever,
+};
+pub use browser_run::{
+    BrowserRunLoaderMode, BrowserRunOptions, BrowserRunToolMode, CloudflareBrowserRunLoader,
+    CloudflareBrowserRunTool, DEFAULT_REQUEST_TIMEOUT,
 };
 pub use chat_models::{AiGateway, ChatCloudflareWorkersAI, EndpointFormat};
 pub use d1::D1Database;

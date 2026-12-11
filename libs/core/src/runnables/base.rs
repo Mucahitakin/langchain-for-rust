@@ -25,6 +25,21 @@ pub trait Runnable: Send + Sync {
 
     /// Runs the step.
     fn invoke(&self, input: Self::Input) -> impl Future<Output = Result<Self::Output>> + Send;
+
+    /// Runs many inputs with at most `max_concurrency` in flight, Python's
+    /// `batch(..., return_exceptions=True)`. Results keep the input order
+    /// and one failure does not affect the others. Steps whose Python
+    /// `batch` differs from running each input (a sequence, a retry)
+    /// override it.
+    fn batch(
+        &self,
+        inputs: Vec<Self::Input>,
+        max_concurrency: usize,
+    ) -> impl Future<Output = Vec<Result<Self::Output>>> + Send {
+        stream::iter(inputs.into_iter().map(|input| self.invoke(input)))
+            .buffered(max_concurrency.max(1))
+            .collect()
+    }
 }
 
 /// A step that can also produce its output incrementally.
@@ -116,18 +131,6 @@ pub trait RunnableExt: Runnable + Sized {
         Self: Runnable<Output = Dict>,
     {
         Pipe::new(self, RunnablePick::new(keys))
-    }
-
-    /// Runs many inputs with at most `max_concurrency` in flight. Results keep
-    /// the input order and one failure does not affect the others.
-    fn batch(
-        &self,
-        inputs: Vec<Self::Input>,
-        max_concurrency: usize,
-    ) -> impl Future<Output = Vec<Result<Self::Output>>> + Send {
-        stream::iter(inputs.into_iter().map(|input| self.invoke(input)))
-            .buffered(max_concurrency.max(1))
-            .collect()
     }
 
     /// Runs many inputs with at most `max_concurrency` in flight and yields

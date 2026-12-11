@@ -13,10 +13,11 @@ mod lines;
 mod multipart;
 mod signer;
 mod sse;
+pub mod ssrf;
 mod stream;
 mod token;
 
-pub use client::{ByteStream, HttpClient, RawResponse};
+pub use client::{ByteStream, HttpClient, RawResponse, download};
 pub use config::HttpConfig;
 pub use error::stream_error;
 pub use lines::decode_lines;

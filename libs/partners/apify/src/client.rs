@@ -13,9 +13,13 @@ const PROVIDER: &str = "apify";
 
 /// Message of the error when no token is given or set.
 pub(crate) const TOKEN_NOT_SET: &str = "APIFY_TOKEN environment variable is not set. Create an \
-     Apify API token at https://console.apify.com/settings/integrations and set APIFY_TOKEN, \
-     or pass the token explicitly (APIFY_API_TOKEN is also accepted for backwards \
-     compatibility).";
+     Apify API token at https://console.apify.com/settings/integrations\
+     ?createApiToken=true&for=LangChain&utm_source=langchain&utm_medium=integrations (it is \
+     shown only once). Please set it to your Apify API token by using \
+     `os.environ[\"APIFY_TOKEN\"] = \"YOUR_APIFY_TOKEN\"` in your code or pass it as \
+     environment variable. To pass it as environment variable, you can use the following \
+     command: `APIFY_TOKEN=\"YOUR_APIFY_TOKEN\" python your_script.py` (`APIFY_API_TOKEN` is \
+     also accepted for backwards compatibility).";
 
 /// Longest wait the API grants for one status request, in seconds.
 const WAIT_FOR_FINISH_SECS: u64 = 60;
@@ -151,6 +155,32 @@ impl ApifyClient {
         options: &RunOptions,
     ) -> Result<ActorRun> {
         let path = format!("/v2/acts/{}/runs{}", resource_id("Actor", actor_id)?, options.query()?);
+        let run = self.start_run(&path, Some(input)).await?;
+        self.wait_for_run(run).await
+    }
+
+    /// Like [`call_actor`](Self::call_actor), but without input sends no
+    /// body, as Python's client does for `run_input=None`.
+    pub(crate) async fn call_actor_opt(
+        &self,
+        actor_id: &str,
+        input: Option<&Value>,
+        options: &RunOptions,
+    ) -> Result<ActorRun> {
+        let path = format!("/v2/acts/{}/runs{}", resource_id("Actor", actor_id)?, options.query()?);
+        let run = self.start_run(&path, input).await?;
+        self.wait_for_run(run).await
+    }
+
+    /// Like [`call_task`](Self::call_task), but without input sends no body.
+    pub(crate) async fn call_task_opt(
+        &self,
+        task_id: &str,
+        input: Option<&Value>,
+        options: &RunOptions,
+    ) -> Result<ActorRun> {
+        let path =
+            format!("/v2/actor-tasks/{}/runs{}", resource_id("task", task_id)?, options.query()?);
         let run = self.start_run(&path, input).await?;
         self.wait_for_run(run).await
     }
@@ -165,15 +195,21 @@ impl ApifyClient {
     ) -> Result<ActorRun> {
         let path =
             format!("/v2/actor-tasks/{}/runs{}", resource_id("task", task_id)?, options.query()?);
-        let run = self.start_run(&path, input).await?;
+        let run = self.start_run(&path, Some(input)).await?;
         self.wait_for_run(run).await
     }
 
-    async fn start_run(&self, path: &str, input: &Value) -> Result<ActorRun> {
-        let body = serde_json::to_vec(input)
-            .map_err(|e| Error::InvalidInput(format!("the input cannot be encoded: {e}")))?;
-        let reply =
-            self.start.send_raw("POST", path, Some(("application/json", body.into()))).await?;
+    async fn start_run(&self, path: &str, input: Option<&Value>) -> Result<ActorRun> {
+        let body = match input {
+            Some(input) => Some((
+                "application/json",
+                serde_json::to_vec(input)
+                    .map_err(|e| Error::InvalidInput(format!("the input cannot be encoded: {e}")))?
+                    .into(),
+            )),
+            None => None,
+        };
+        let reply = self.start.send_raw("POST", path, body).await?;
         ActorRun::from_reply(&parse(&reply.body)?)
     }
 

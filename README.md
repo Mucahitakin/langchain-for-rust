@@ -558,13 +558,11 @@ Shell'in Docker modu. Model sağlayıcıları ve bulut servisleri sahte sunucuyl
 
 ## Henüz yok
 
-- **langgraph:** Python v3 akışının `run.values` / `run.messages` / alt graf görünümleri; düğüm
-  içinde yazılan `branch:to:X` kayıtları (kenarlar adım sonunda çözülür).
 - **langchain:** LangSmith'e gönderim (izleme `tracing` ve `CallbackHandler` ile yapılır).
-  Kütüphane URL indirmez: Python'un indirip gömdüğü Google URL'leri `fileData` olarak gider.
-- **Metin bölme:** NLTK, spaCy ve Konlpy bölücüleri (saf Rust karşılığı yok).
-- **langchain-community:** Cloudflare Browser Run, Apify'ın yeni yardımcıları; tarayıcı gerektiren
-  yükleyiciler eklenmeyecek.
+- **Metin bölme:** spaCy'nin sinir ağı modelleri (`SpacyTextSplitter` yalnız `sentencizer` ile
+  çalışır) ve Java gerektiren Konlpy bölücüsü.
+- **langchain-community:** tarayıcı gerektiren yükleyiciler eklenmeyecek. Cloudflare Browser Run'ın
+  Python Worker bağlaması (`env.BROWSER`) yalnız Worker içinde vardır; REST API kullanılır.
 - **deepagents:** Arka plan alt agent'ları aynı süreçte çalışır; Agent Server üzerinden uzak
   çalıştırma yoktur.
 - Sunucu, Studio ve LangSmith gibi platform ürünleri kapsam dışıdır.

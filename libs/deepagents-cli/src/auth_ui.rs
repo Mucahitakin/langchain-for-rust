@@ -244,11 +244,25 @@ pub enum AuthState {
     Other(String),
     /// Python's `UNKNOWN`.
     Unknown,
+    /// The ChatGPT sign-in of `openai_codex`: signed in (with the plan), or
+    /// not.
+    Codex {
+        /// A token is stored.
+        configured: bool,
+        /// The plan of the status detail.
+        plan: Option<String>,
+    },
 }
 
 impl AuthState {
     /// From [`resolution_label`].
     pub fn of(paths: &Paths, config: &Config, env: &Env, provider: &str) -> Self {
+        if provider == CODEX_PROVIDER {
+            let store = crate::openai_codex::default_store_path(paths);
+            let (configured, detail) = crate::openai_codex::auth_detail(&store);
+            let plan = crate::openai_codex::plan_from_detail(&detail).map(str::to_owned);
+            return Self::Codex { configured, plan: plan.filter(|_| configured) };
+        }
         let label = resolution_label(paths, config, env, provider);
         match label.as_str() {
             "stored" => Self::Stored,
@@ -263,12 +277,12 @@ impl AuthState {
 
     /// Python's `CONFIGURED`.
     pub fn configured(&self) -> bool {
-        matches!(self, Self::Stored | Self::Env(_))
+        matches!(self, Self::Stored | Self::Env(_) | Self::Codex { configured: true, .. })
     }
 
     /// Python's `blocks_start`.
     pub fn blocks_start(&self) -> bool {
-        matches!(self, Self::Missing)
+        matches!(self, Self::Missing | Self::Codex { configured: false, .. })
     }
 
     /// Python's `format_auth_badge` text.
@@ -279,6 +293,10 @@ impl AuthState {
             Self::Missing => "[missing]".into(),
             Self::Other(detail) => format!("[{detail}]"),
             Self::Unknown => "[? credentials unknown]".into(),
+            // `_format_codex_badge`.
+            Self::Codex { configured: true, plan: Some(plan) } => format!("[chatgpt: {plan}]"),
+            Self::Codex { configured: true, plan: None } => "[chatgpt]".into(),
+            Self::Codex { configured: false, .. } => "[sign in to chatgpt]".into(),
         }
     }
 }
@@ -303,6 +321,9 @@ impl AuthRow {
     pub fn action(&self) -> &'static str {
         if self.extra.is_some() {
             return "install";
+        }
+        if let Some(AuthState::Codex { configured, .. }) = &self.state {
+            return if *configured { "manage" } else { "sign in" };
         }
         if self.stored || self.state == Some(AuthState::Stored) {
             return "replace/delete";
@@ -347,9 +368,11 @@ pub fn manager_rows(paths: &Paths, config: &Config, env: &Env) -> (Vec<AuthRow>,
             .into_iter()
             .filter(|p| config_str(config, p, "api_key_env").is_some()),
     );
-    // No ChatGPT-OAuth integration in this build: `openai_codex` is never
-    // installed.
-    shown.retain(|p| p != CODEX_PROVIDER || stored.contains(p));
+    // `openai_codex` is shown whenever `openai` is, having no variable of
+    // its own.
+    if shown.iter().any(|p| p == "openai") && provider_enabled(config, CODEX_PROVIDER) {
+        shown.push(CODEX_PROVIDER.to_owned());
+    }
     shown.sort();
     shown.dedup();
     let extras: Vec<(String, String)> = PROVIDER_API_KEY_ENV

@@ -82,17 +82,29 @@ impl Decoder {
     }
 
     /// LangChain's `subtract_usage(cumulative, prev_usage)`, every count
-    /// floored at zero, and the sum of what was sent updated.
-    fn increment(&mut self, total: Usage) -> Usage {
-        let increment = match &self.sent_usage {
-            Some(sent) => subtract_usage(&total, sent),
-            None => total,
+    /// floored at zero, and the sum of what was sent updated (`add_usage`).
+    /// The second value is what Python's increments take off the sum that
+    /// unsigned counts cannot (the chunk's `usage_decrease`): when the
+    /// running input count drops (Gemini 2.0's last chunk) Python sends a
+    /// negative input increment, taken as ground truth, and a total
+    /// increment of zero adds nothing in Python while here a total of zero
+    /// means "not reported".
+    fn increment(&mut self, total: Usage) -> (Usage, Option<Usage>) {
+        let Some(sent) = &mut self.sent_usage else {
+            self.sent_usage = Some(total.clone());
+            return (total, None);
         };
-        match &mut self.sent_usage {
-            Some(sent) => sent.accumulate(&increment),
-            None => self.sent_usage = Some(increment.clone()),
+        let increment = subtract_usage(&total, sent);
+        let mut decrease = Usage {
+            input_tokens: sent.input_tokens.saturating_sub(total.input_tokens),
+            ..Usage::default()
+        };
+        if increment.total_tokens == 0 && sent.total_tokens != 0 {
+            decrease.total_tokens = increment.input_tokens.saturating_add(increment.output_tokens);
         }
-        increment
+        sent.accumulate(&increment);
+        sent.decrease(&decrease);
+        (increment, (decrease != Usage::default()).then_some(decrease))
     }
 
     fn next_index(&mut self) -> u32 {
@@ -205,10 +217,12 @@ impl ChunkDecoder for Decoder {
             return Err(stream_error(self.provider, message, retryable));
         }
 
+        let usage = usage_of(wire.usage_metadata).map(|total| self.increment(total));
         let mut chunk = AiMessageChunk {
             id: wire.response_id,
             model: wire.model_version,
-            usage: usage_of(wire.usage_metadata).map(|total| self.increment(total)),
+            usage: usage.as_ref().map(|(increment, _)| increment.clone()),
+            usage_decrease: usage.and_then(|(_, decrease)| decrease).map(Box::new),
             ..Default::default()
         };
         chunk.response_metadata.insert("model_provider".into(), self.provider.into());

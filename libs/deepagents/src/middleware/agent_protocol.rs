@@ -469,12 +469,13 @@ pub fn message_to_python(message: &Message) -> Value {
         Message::System {
             content: text,
             content_blocks,
+            list_content,
             name,
             id,
             additional_kwargs,
             response_metadata,
         } => {
-            let content = if content_blocks.is_empty() {
+            let content = if content_blocks.is_empty() && !list_content {
                 Value::String(text.clone())
             } else {
                 self::content_blocks(content_blocks)
@@ -535,7 +536,7 @@ pub fn message_to_python(message: &Message) -> Value {
             value
         }
         Message::Tool(result) => {
-            let content = if result.content_blocks.is_empty() {
+            let content = if !result.is_multimodal() {
                 Value::String(result.content.clone())
             } else {
                 content_blocks(&result.content_blocks)
@@ -611,6 +612,8 @@ pub fn message_from_python(value: &Value) -> Option<Message> {
         return Some(message);
     }
     let content = blocks_from_python(object.get("content"));
+    // A list stays one (`[]` included); a string is plain text.
+    let list = object.get("content").is_some_and(Value::is_array);
     let message = match kind {
         "human" | "user" => Message::Human {
             content,
@@ -649,7 +652,8 @@ pub fn message_from_python(value: &Value) -> Option<Message> {
             let joined = content.iter().filter_map(ContentBlock::as_text).collect::<String>();
             Message::System {
                 content: joined,
-                content_blocks: if plain && content.len() <= 1 { Vec::new() } else { content },
+                content_blocks: if plain && !list { Vec::new() } else { content },
+                list_content: list,
                 name: text("name"),
                 id: text("id"),
                 additional_kwargs: map("additional_kwargs"),
@@ -663,7 +667,8 @@ pub fn message_from_python(value: &Value) -> Option<Message> {
                 tool_call_id: text("tool_call_id").unwrap_or_default(),
                 name: text("name").unwrap_or_default(),
                 content: joined,
-                content_blocks: if plain && content.len() <= 1 { Vec::new() } else { content },
+                content_blocks: if plain && !list { Vec::new() } else { content },
+                list_content: list,
                 is_error: text("status").as_deref() == Some("error"),
                 artifact: None,
                 id: text("id"),

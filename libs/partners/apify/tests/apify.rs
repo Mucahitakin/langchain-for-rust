@@ -271,7 +271,7 @@ async fn actor_tool_describes_runs_and_marks_output() {
         r#"{"run_input":{"query":{"description":"What to search","type":"string","prefill":"apify"},"maxResults":{"type":"integer","default":3}}}"#
     ), "{described}");
     assert!(described.ends_with("Required fields:\nquery"));
-    assert!(tool.requires_approval());
+    assert!(!tool.requires_approval());
 
     let output = tool.call(json!({"run_input": "{\"query\": \"what is Apify?\"}"})).await.unwrap();
     let lines: Vec<&str> = output.lines().collect();
@@ -280,8 +280,8 @@ async fn actor_tool_describes_runs_and_marks_output() {
     assert_eq!(lines[3], r#"[{"z": 1, "a": "é [marker removed]"}]"#);
     assert!(lines[4].starts_with("<<<END_EXTERNAL_UNTRUSTED_CONTENT id="));
 
-    let plain = tool.clone().with_mark_output_untrusted(false).with_approval(false);
-    assert!(!plain.requires_approval());
+    let plain = tool.clone().with_mark_output_untrusted(false).with_approval(true);
+    assert!(plain.requires_approval());
     let output = plain.call(json!({"run_input": {"query": "what is Apify?"}})).await.unwrap();
     assert!(output.starts_with(r#"[{"z": 1, "a": "#), "{output}");
 }

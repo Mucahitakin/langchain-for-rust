@@ -33,11 +33,10 @@ pub mod credentials;
 mod embeddings;
 pub mod eventstream;
 pub mod llm;
-mod openai_messages;
 pub mod profiles;
 pub(crate) mod util;
 
-pub use auth::BedrockAuth;
+pub use auth::{BedrockAuth, resolve_region};
 pub use bedrock::ChatBedrock;
 pub use converse::ChatBedrockConverse;
 pub use embeddings::{

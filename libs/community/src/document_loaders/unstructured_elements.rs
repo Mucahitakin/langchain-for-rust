@@ -2,12 +2,18 @@
 //! modes of langchain's `UnstructuredBaseLoader` that turn them into
 //! documents (`single`, `elements`, `paged`).
 //!
-//! The text classifiers follow `unstructured.partition.text_type`. Its NLTK
-//! sentence tokenizer and part-of-speech tagger are not available here:
+//! The text classifiers follow `unstructured.partition.text_type`. The
+//! sentence tokenizer and part-of-speech tagger it uses are those of the
+//! neural spaCy model `en_core_web_sm`, which is not available here:
 //! sentences split at `.`, `!` or `?` followed by white space, and a verb
 //! is detected from a list of common verbs and the `-ed` / `-ing` endings.
+//!
+//! The `languages` metadata is detected as `apply_lang_metadata` and
+//! `detect_languages` of `unstructured.partition.common.lang` do it, with
+//! the port of `langdetect` in [`super::langdetect`].
 
 use std::path::Path;
+use std::sync::Arc;
 
 use langchain_core::{Document, Error, Result};
 use serde_json::{Map, Value};
@@ -48,12 +54,15 @@ pub struct Element {
     pub text: String,
     /// The element metadata (`metadata.to_dict()`).
     pub metadata: Map<String, Value>,
+    /// The hash id `apply_metadata` gave it (computed in `to_documents`
+    /// when unset).
+    pub element_id: Option<String>,
 }
 
 impl Element {
     /// An element of `category`.
     pub fn new(category: &'static str, text: impl Into<String>) -> Self {
-        Self { category, text: text.into(), metadata: Map::new() }
+        Self { category, text: text.into(), metadata: Map::new(), element_id: None }
     }
 }
 
@@ -233,35 +242,48 @@ pub fn is_possible_title(text: &str) -> bool {
     sentence_count(text, Some(5)) <= 1
 }
 
-const UNAMBIGUOUS_BULLETS: &[char] = &[
+/// The bullets of `UNICODE_BULLETS` other than the ambiguous `-` and `–`.
+pub(crate) const UNAMBIGUOUS_BULLETS: &[char] = &[
     '\u{0095}', '\u{2022}', '\u{2023}', '\u{2043}', '\u{3164}', '\u{204c}', '\u{204d}', '\u{2219}',
     '\u{25cb}', '\u{25cf}', '\u{25d8}', '\u{25e6}', '\u{2619}', '\u{2765}', '\u{2767}', '\u{29be}',
-    '\u{29bf}', '\u{2013}', '\u{f0b7}', '·',
+    '\u{29bf}', '\u{f0b7}', '*', '·',
 ];
 
-/// `is_bulleted_text`: a bullet starts the stripped text (`-` and `*` only
-/// before white space).
-pub fn is_bulleted_text(text: &str) -> bool {
-    let text = text.trim();
+/// `-` and `–`, bullets only before white space or the end.
+pub(crate) const AMBIGUOUS_BULLETS: &[char] = &['-', '\u{2013}'];
+
+/// The length of the bullet `UNICODE_BULLETS_RE` matches at the start of
+/// `text`: an unambiguous bullet, or an ambiguous one followed by white
+/// space or the end, not followed by another bullet.
+fn bullet_match(text: &str) -> Option<usize> {
     let mut chars = text.chars();
-    match chars.next() {
-        Some(c) if UNAMBIGUOUS_BULLETS.contains(&c) => {
-            chars.next().is_none_or(|n| !UNAMBIGUOUS_BULLETS.contains(&n) && n != '-' && n != '*')
+    let first = chars.next()?;
+    let next = chars.next();
+    if AMBIGUOUS_BULLETS.contains(&first) {
+        if !next.is_none_or(is_py_space) {
+            return None;
         }
-        Some('-' | '*') => chars.next().is_some_and(char::is_whitespace),
-        _ => false,
+    } else if !UNAMBIGUOUS_BULLETS.contains(&first) {
+        return None;
     }
+    if next.is_some_and(|n| UNAMBIGUOUS_BULLETS.contains(&n) || AMBIGUOUS_BULLETS.contains(&n)) {
+        return None;
+    }
+    Some(first.len_utf8())
 }
 
-/// `clean_bullets`: drops the leading bullet and the white space after it.
+/// `is_bulleted_text`: `UNICODE_BULLETS_RE.match(text.strip())`.
+pub fn is_bulleted_text(text: &str) -> bool {
+    bullet_match(py_strip(text)).is_some()
+}
+
+/// `clean_bullets`: drops the bullet `UNICODE_BULLETS_RE` matches at the
+/// start of `text` and strips the rest.
 pub fn clean_bullets(text: &str) -> String {
-    if !is_bulleted_text(text) {
-        return text.to_owned();
+    match bullet_match(text) {
+        Some(len) => py_strip(&text[len..]).to_owned(),
+        None => text.to_owned(),
     }
-    let text = text.trim();
-    let mut chars = text.chars();
-    chars.next();
-    chars.as_str().trim().to_owned()
 }
 
 /// `is_possible_numbered_list`: `^\d+(\.|\))\s(.+)`.
@@ -289,8 +311,67 @@ pub fn classify(text: &str) -> Element {
     } else if is_possible_title(text) {
         Element::new("Title", text)
     } else {
-        Element::new("Text", text)
+        Element::new("UncategorizedText", text)
     }
+}
+
+/// `US_CITY_STATE_ZIP_PATTERN` of `unstructured.nlp.patterns`.
+const US_CITY_STATE_ZIP_PATTERN: &str = concat!(
+    r"(?i)\b(?:[A-Z][a-z.-]{1,15}[ ]?){1,5},\s?",
+    r"(?:Alabama|Alaska|Arizona|Arkansas|California|Colorado|Connecticut|Delaware|Florida",
+    r"|Georgia|Hawaii|Idaho|Illinois|Indiana|Iowa|Kansas|Kentucky|Louisiana|Maine|Maryland",
+    r"|Massachusetts|Michigan|Minnesota|Mississippi|Missouri|Montana|Nebraska|Nevada|",
+    r"New[ ]Hampshire|New[ ]Jersey|New[ ]Mexico|New[ ]York|North[ ]Carolina|North[ ]Dakota",
+    r"|Ohio|Oklahoma|Oregon|Pennsylvania|Rhode[ ]Island|South[ ]Carolina|South[ ]Dakota",
+    r"|Tennessee|Texas|Utah|Vermont|Virginia|Washington|West[ ]Virginia|Wisconsin|Wyoming",
+    r"|AL|AK|AS|AZ|AR|CA|CO|CT|DE|DC|FM|FL|GA|GU|HI|ID|IL|IN|IA|KS|KY|LA|ME|MH|MD|MA|MI|MN",
+    r"|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|MP|OH|OK|OR|PW|PA|PR|RI|SC|SD|TN|TX|UT|VT|VI|VA|",
+    r"WA|WV|WI|WY)(, |\s)?(?:\b\d{5}(?:-\d{4})?\b)"
+);
+
+/// `is_us_city_state_zip`: `US_CITY_STATE_ZIP_RE.fullmatch(text.strip())`.
+pub fn is_us_city_state_zip(text: &str) -> bool {
+    static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(&format!("^(?:{US_CITY_STATE_ZIP_PATTERN})$")).ok())
+        .as_ref()
+        .is_some_and(|re| re.is_match(py_strip(text)))
+}
+
+/// `is_email_address`: `[a-z0-9\.\-+_]+@[a-z0-9\.\-+_]+\.[a-z]+` matches
+/// all of `text.strip()`.
+pub fn is_email_address(text: &str) -> bool {
+    static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"^(?:[a-z0-9\.\-+_]+@[a-z0-9\.\-+_]+\.[a-z]+)$").ok())
+        .as_ref()
+        .is_some_and(|re| re.is_match(py_strip(text)))
+}
+
+/// `derive_element_type_from_text` of the HTML parser: the category of a
+/// paragraph, `None` for a single character that is not a list item.
+pub fn derive_element_type_from_text(text: &str) -> Option<&'static str> {
+    if is_bulleted_text(text) {
+        Some("ListItem")
+    } else if is_us_city_state_zip(text) {
+        Some("Address")
+    } else if is_email_address(text) {
+        Some("EmailAddress")
+    } else if text.chars().count() < 2 {
+        None
+    } else if is_possible_narrative_text(text) {
+        Some("NarrativeText")
+    } else {
+        Some("UncategorizedText")
+    }
+}
+
+/// Python's `str.strip()`.
+pub fn py_strip(text: &str) -> &str {
+    text.trim_matches(is_py_space)
+}
+
+/// `" ".join(text.split())`.
+pub fn py_split_join(text: &str) -> String {
+    text.split(is_py_space).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// HTML-escapes cell text as `lxml` serializes it.
@@ -313,8 +394,317 @@ pub fn file_metadata(path: &Path, filetype: &str) -> Map<String, Value> {
         m.insert("last_modified".into(), Value::from(time.format("%Y-%m-%dT%H:%M:%S").to_string()));
     }
     m.insert("filetype".into(), Value::from(filetype));
-    m.insert("languages".into(), Value::from(vec!["eng"]));
     m
+}
+
+/// Python's `str.isspace()` for one character.
+pub fn is_py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// A `language_fallback` callable: the ISO 639-3 codes of short text, or
+/// `None` to leave its language unspecified.
+pub type LanguageFallback = Arc<dyn Fn(&str) -> Option<Vec<String>> + Send + Sync>;
+
+/// The language keyword arguments every partitioner takes (`languages`,
+/// `detect_language_per_element`, `language_fallback`).
+#[derive(Clone, Default)]
+pub struct LanguageOptions {
+    /// `languages`: `None` (or `["auto"]`) detects the languages, `[""]`
+    /// skips detection, other codes are used as they are.
+    pub languages: Option<Vec<String>>,
+    /// `detect_language_per_element`.
+    pub detect_language_per_element: bool,
+    /// `language_fallback`: called for short ASCII text when detecting.
+    pub language_fallback: Option<LanguageFallback>,
+}
+
+impl std::fmt::Debug for LanguageOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanguageOptions")
+            .field("languages", &self.languages)
+            .field("detect_language_per_element", &self.detect_language_per_element)
+            .field("language_fallback", &self.language_fallback.as_ref().map(|_| "<fn>"))
+            .finish()
+    }
+}
+
+/// `_get_iso639_language_object(lang[:3]).part3`: `iso639.Language.match`
+/// of the first three characters, lower-cased, with a warning when no
+/// language matches.
+pub fn iso639_part3(lang: &str) -> Option<String> {
+    let prefix: String = lang.chars().take(3).collect::<String>().to_lowercase();
+    let key = py_strip(&prefix);
+    let codes = super::unstructured_lang_tables::ISO639_3_CODES.as_bytes();
+    let is_code = key.len() == 3 && {
+        let (mut lo, mut hi) = (0, codes.len() / 3);
+        let mut found = false;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match codes.get(mid * 3..mid * 3 + 3).unwrap_or(&[]).cmp(key.as_bytes()) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        found
+    };
+    let found = if is_code {
+        Some(key.to_owned())
+    } else {
+        super::unstructured_lang_tables::ISO639_OTHER
+            .binary_search_by(|(k, _)| (*k).cmp(key))
+            .ok()
+            .and_then(|i| super::unstructured_lang_tables::ISO639_OTHER.get(i))
+            .map(|(_, part3)| (*part3).to_owned())
+    };
+    if found.is_none() {
+        tracing::warn!("{prefix} is not a valid standard language code.");
+    }
+    found
+}
+
+/// `_validate_fallback_languages`.
+fn validate_fallback_languages(value: Option<Vec<String>>) -> Option<Vec<String>> {
+    let mut validated = Vec::new();
+    for item in value? {
+        let lang = py_strip(&item);
+        if lang.is_empty() {
+            continue;
+        }
+        if lang == "zho" {
+            validated.push("zho".to_owned());
+        } else if let Some(part3) = iso639_part3(lang) {
+            validated.push(part3);
+        }
+    }
+    if validated.is_empty() { None } else { Some(validated) }
+}
+
+/// `detect_languages(text, languages, language_fallback)`: `None` for blank
+/// text or `languages=[""]`; with `"auto"` in `languages` (the default),
+/// English (or the fallback's answer) for short ASCII text (fewer than five
+/// words), else the ISO 639-3 codes of the languages `langdetect.detect_langs`
+/// gives with seed 0, Chinese variants as `zho`, without duplicates; other
+/// `languages` as ISO 639-3 codes.
+pub fn detect_languages(
+    text: &str,
+    languages: Option<&[String]>,
+    fallback: Option<&LanguageFallback>,
+) -> Option<Vec<String>> {
+    let auto = ["auto".to_owned()];
+    let languages = match languages {
+        Some(l) if !l.is_empty() => l,
+        _ => &auto[..],
+    };
+    if languages.first().is_some_and(String::is_empty) || py_strip(text).is_empty() {
+        return None;
+    }
+    let is_auto = languages.iter().any(|l| l == "auto");
+    if is_auto && text.is_ascii() && text.split(is_py_space).filter(|w| !w.is_empty()).count() < 5 {
+        if let Some(fallback) = fallback {
+            return validate_fallback_languages(fallback(text));
+        }
+        return Some(vec!["eng".to_owned()]);
+    }
+    let mut doc_languages: Vec<String> = Vec::new();
+    if !is_auto {
+        for lang in languages {
+            let lower = lang.to_lowercase();
+            let mapped = super::unstructured_lang_tables::TESSERACT_LANGUAGES_AND_CODES
+                .iter()
+                .find(|(name, _)| *name == lower)
+                .map_or(lang.as_str(), |(_, code)| code);
+            if let Some(part3) = iso639_part3(mapped) {
+                doc_languages.push(part3);
+            }
+        }
+        return Some(doc_languages);
+    }
+    if languages.len() > 1 {
+        tracing::warn!(
+            "Since \"auto\" is present in the input languages provided ({languages:?}), the \
+             language will be auto detected and the rest of the inputted languages will be \
+             ignored."
+        );
+    }
+    let detected = super::langdetect::default_factory().and_then(|factory| {
+        let mut detector = factory.create(None)?;
+        // `DetectorFactory.seed = 0` for deterministic outputs.
+        detector.seed = Some(0);
+        detector.append(text);
+        detector.get_probabilities()
+    });
+    let detected = match detected {
+        Ok(detected) => detected,
+        Err(e) => {
+            tracing::warn!("{e}");
+            return None;
+        }
+    };
+    for language in detected {
+        let code = if language.lang.starts_with("zh") {
+            Some("zho".to_owned())
+        } else {
+            iso639_part3(&language.lang)
+        };
+        if let Some(code) = code
+            && !doc_languages.contains(&code)
+        {
+            doc_languages.push(code);
+        }
+    }
+    Some(doc_languages)
+}
+
+fn set_languages(element: &mut Element, languages: Option<Vec<String>>) {
+    match languages {
+        // `to_dict()` drops `None` and empty lists.
+        Some(languages) if !languages.is_empty() => {
+            element.metadata.insert("languages".into(), Value::from(languages));
+        }
+        _ => {
+            element.metadata.remove("languages");
+        }
+    }
+}
+
+/// `apply_lang_metadata(elements, languages, detect_language_per_element,
+/// language_fallback)`: the languages of the text of all elements (joined
+/// by spaces) when one language is found and not detecting per element,
+/// else the languages of each element's own text; nothing with
+/// `languages=[""]`.
+pub fn apply_lang_metadata(elements: &mut [Element], options: &LanguageOptions) {
+    let languages = options.languages.as_deref();
+    if languages.is_some_and(|l| l.len() == 1 && l[0].is_empty()) {
+        return;
+    }
+    let fallback = options.language_fallback.as_ref();
+    let full_text =
+        elements.iter().map(|e| e.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>();
+    let detected = detect_languages(&full_text.join(" "), languages, fallback);
+    match detected {
+        Some(detected) if detected.len() == 1 && !options.detect_language_per_element => {
+            for element in elements.iter_mut() {
+                set_languages(element, Some(detected.clone()));
+            }
+        }
+        _ => {
+            for element in elements.iter_mut() {
+                let detected = detect_languages(&element.text, languages, fallback);
+                set_languages(element, detected);
+            }
+        }
+    }
+}
+
+/// `HIERARCHY_RULE_SET`: the categories each category is a parent of.
+fn hierarchy_children(category: &str) -> &'static [&'static str] {
+    const UNDER_TITLE: &[&str] = &[
+        "Text",
+        "UncategorizedText",
+        "NarrativeText",
+        "ListItem",
+        "BulletedText",
+        "Table",
+        "FigureCaption",
+        "CheckBox",
+        "Image",
+        "PageBreak",
+        "Formula",
+        "CodeSnippet",
+        "Address",
+        "EmailAddress",
+        "PageNumber",
+        "Footer",
+    ];
+    const UNDER_HEADER: &[&str] = &[
+        "Title",
+        "Text",
+        "UncategorizedText",
+        "NarrativeText",
+        "ListItem",
+        "BulletedText",
+        "Table",
+        "FigureCaption",
+        "CheckBox",
+        "Image",
+        "PageBreak",
+        "Formula",
+        "CodeSnippet",
+        "Address",
+        "EmailAddress",
+        "PageNumber",
+        "Footer",
+    ];
+    match category {
+        "Title" => UNDER_TITLE,
+        "Header" => UNDER_HEADER,
+        _ => &[],
+    }
+}
+
+/// `set_element_hierarchy`: the `parent_id` of each element without one,
+/// from its category and `category_depth`.
+pub fn set_element_hierarchy(elements: &mut [Element]) {
+    let depth = |e: &Element| e.metadata.get("category_depth").and_then(Value::as_i64).unwrap_or(0);
+    let mut stack: Vec<usize> = Vec::new();
+    for i in 0..elements.len() {
+        if elements[i].metadata.get("parent_id").is_some_and(|p| !p.is_null()) {
+            continue;
+        }
+        let category = elements[i].category;
+        let element_depth = depth(&elements[i]);
+        let mut parent = None;
+        while let Some(&top) = stack.last() {
+            let top_category = elements[top].category;
+            if (top_category == category && depth(&elements[top]) < element_depth)
+                || (top_category != category
+                    && hierarchy_children(top_category).contains(&category))
+            {
+                parent = elements[top].element_id.clone();
+                break;
+            }
+            stack.pop();
+        }
+        match parent {
+            Some(parent) => {
+                elements[i].metadata.insert("parent_id".into(), Value::from(parent));
+            }
+            None => {
+                elements[i].metadata.remove("parent_id");
+            }
+        }
+        stack.push(i);
+    }
+}
+
+/// The `apply_metadata` decorator of the partitioners: languages, the
+/// common metadata (`filetype`, `filename`, `file_directory`,
+/// `last_modified`, `url`; not on elements of attachments), element ids as
+/// hashes and the `parent_id` hierarchy.
+pub fn apply_metadata(
+    elements: &mut [Element],
+    languages: &LanguageOptions,
+    common: &Map<String, Value>,
+) {
+    apply_lang_metadata(elements, languages);
+    for element in elements.iter_mut() {
+        if element.metadata.get("attached_to_filename").is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        for (key, value) in common {
+            element.metadata.insert(key.clone(), value.clone());
+        }
+    }
+    let ids = assign_ids(elements);
+    for (element, id) in elements.iter_mut().zip(ids) {
+        element.element_id = Some(id);
+    }
+    set_element_hierarchy(elements);
 }
 
 /// Gives every element its `element_id`, as `assign_and_map_hash_ids`:
@@ -357,7 +747,12 @@ pub fn to_documents(
             vec![document]
         }
         UnstructuredMode::Elements => {
-            let ids = assign_ids(&mut elements);
+            let computed = assign_ids(&mut elements);
+            let ids: Vec<String> = elements
+                .iter()
+                .zip(computed)
+                .map(|(e, computed)| e.element_id.clone().unwrap_or(computed))
+                .collect();
             elements
                 .into_iter()
                 .zip(ids)
@@ -411,10 +806,107 @@ mod tests {
         assert_eq!(classify("1. Install it").category, "ListItem");
         assert_eq!(classify("Quarterly Report").category, "Title");
         assert_eq!(classify("The team has won the cup in 2019.").category, "NarrativeText");
-        assert_eq!(classify("12345").category, "Text");
+        assert_eq!(classify("12345").category, "UncategorizedText");
+        assert!(is_bulleted_text("* starred"));
+        assert!(is_bulleted_text("*starred"));
+        assert!(!is_bulleted_text("-not a bullet"));
+        assert!(is_bulleted_text("\u{2013} dash"));
+        assert!(!is_bulleted_text("\u{2022}\u{2022} double"));
+        assert_eq!(clean_bullets("  \u{2022} kept"), "  \u{2022} kept");
+        assert_eq!(clean_bullets("\u{2022}  x "), "x");
+        assert!(is_us_city_state_zip("Doylestown, PA 18901"));
+        assert!(is_us_city_state_zip("DOYLESTOWN, PENNSYLVANIA 18901"));
+        assert!(is_email_address(" a.b@c.org "));
+        assert!(!is_email_address("A@b.org"));
+        assert_eq!(derive_element_type_from_text("x"), None);
+        assert_eq!(derive_element_type_from_text("- x"), Some("ListItem"));
         assert!(!is_possible_title("ENDS WITH PUNCT!"));
         assert!(is_python_title("Hello"));
         assert!(!is_python_title("HeLLo"));
+    }
+
+    #[test]
+    fn detects_languages_as_unstructured() {
+        let detect = |t: &str| detect_languages(t, None, None);
+        assert_eq!(detect("   "), None);
+        assert_eq!(detect("Short text"), Some(vec!["eng".to_owned()]));
+        assert_eq!(
+            detect("Ceci est un document rédigé en français, assez long pour le test."),
+            Some(vec!["fra".to_owned()])
+        );
+        assert_eq!(
+            detect("这是一个用中文写的句子，用来测试语言检测。"),
+            Some(vec!["zho".to_owned()])
+        );
+        assert_eq!(detect("1 2 3 4 5 6"), None);
+        let mut elements = vec![
+            Element::new("Title", "Der Bericht"),
+            Element::new(
+                "NarrativeText",
+                "Das ist ein kurzer deutscher Satz über das Wetter heute.",
+            ),
+        ];
+        apply_lang_metadata(&mut elements, &LanguageOptions::default());
+        assert_eq!(elements[0].metadata["languages"], serde_json::json!(["deu"]));
+        assert_eq!(elements[1].metadata["languages"], serde_json::json!(["deu"]));
+        let mut numbers = vec![Element::new("Text", "12 34 56 78 90 12")];
+        apply_lang_metadata(&mut numbers, &LanguageOptions::default());
+        assert!(!numbers[0].metadata.contains_key("languages"));
+    }
+
+    #[test]
+    fn explicit_languages_and_fallback() {
+        let langs = |l: &[&str]| l.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        // -- explicit codes are kept for short text and mapped to ISO 639-3 --
+        let explicit = langs(&["en", "French", "chi_sim", "xx"]);
+        assert_eq!(
+            detect_languages("Hi", Some(&explicit), None),
+            Some(langs(&["eng", "fra", "zho"]))
+        );
+        assert_eq!(iso639_part3("deu"), Some("deu".into()));
+        assert_eq!(iso639_part3("ger"), Some("deu".into()));
+        assert_eq!(iso639_part3("Spanish"), Some("spa".into()));
+        assert_eq!(detect_languages("Hi", Some(&langs(&[""])), None), None);
+        let fallback: LanguageFallback =
+            Arc::new(|_| Some(vec!["de".into(), " ".into(), "zz".into()]));
+        assert_eq!(detect_languages("Hallo Welt", None, Some(&fallback)), Some(langs(&["deu"])));
+        let none: LanguageFallback = Arc::new(|_| None);
+        assert_eq!(detect_languages("Hallo Welt", None, Some(&none)), None);
+        let mut elements = vec![Element::new("Title", "A"), Element::new("Title", "B")];
+        let options = LanguageOptions {
+            languages: Some(langs(&["spa"])),
+            detect_language_per_element: true,
+            language_fallback: None,
+        };
+        apply_lang_metadata(&mut elements, &options);
+        assert_eq!(elements[1].metadata["languages"], serde_json::json!(["spa"]));
+        let mut skipped = vec![Element::new("Title", "A")];
+        let options = LanguageOptions { languages: Some(langs(&[""])), ..Default::default() };
+        apply_lang_metadata(&mut skipped, &options);
+        assert!(!skipped[0].metadata.contains_key("languages"));
+    }
+
+    #[test]
+    fn hierarchy_as_set_element_hierarchy() {
+        let mut elements = vec![
+            Element::new("Title", "A"),
+            Element::new("NarrativeText", "a"),
+            Element::new("Title", "B"),
+            Element::new("Title", "C"),
+            Element::new("ListItem", "c"),
+            Element::new("ListItem", "d"),
+        ];
+        elements[2].metadata.insert("category_depth".into(), Value::from(0));
+        elements[3].metadata.insert("category_depth".into(), Value::from(1));
+        elements[5].metadata.insert("category_depth".into(), Value::from(1));
+        apply_metadata(&mut elements, &LanguageOptions::default(), &Map::new());
+        let id = |i: usize| Value::from(elements[i].element_id.clone().unwrap());
+        assert!(!elements[0].metadata.contains_key("parent_id"));
+        assert_eq!(elements[1].metadata["parent_id"], id(0));
+        assert!(!elements[2].metadata.contains_key("parent_id"));
+        assert_eq!(elements[3].metadata["parent_id"], id(2));
+        assert_eq!(elements[4].metadata["parent_id"], id(3));
+        assert_eq!(elements[5].metadata["parent_id"], id(4));
     }
 
     #[test]

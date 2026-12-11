@@ -12,7 +12,7 @@
 //! | `deepinfra`  | `ChatDeepInfra`  | `DeepInfraEmbeddings`  |                | `DEEPINFRA_API_TOKEN` |
 //! | `fireworks`  | `ChatFireworks`  | `FireworksEmbeddings`  |                | `FIREWORKS_API_KEY`   |
 //! | `huggingface`| `ChatHuggingFace`| `HuggingFaceInferenceEmbeddings` |      | `HF_TOKEN`            |
-//! | `ibm`        | `ChatWatsonx`    | `WatsonxEmbeddings`    |                | `WATSONX_AI_APIKEY`   |
+//! | `ibm`        | `ChatWatsonx`    | `WatsonxEmbeddings`    |                | `WATSONX_API_KEY`     |
 //! | `jina`       |                  | `JinaEmbeddings`       | `JinaRerank`   | `JINA_API_KEY`        |
 //! | `litellm`    | `ChatLiteLLM` (proxy) |                   |                | `LITELLM_API_KEY`     |
 //! | `databricks` | `ChatDatabricks`      |                   |                | `DATABRICKS_TOKEN`    |
@@ -102,6 +102,7 @@
 //! | `google-scholar`  | `GoogleScholarQueryRun` (`GoogleScholarAPIWrapper`)       | Google Scholar through SerpApi (`SERP_API_KEY`)     |
 //! | `google-search`   | `GoogleSearchRun`, `GoogleSearchResults` (`GoogleSearchAPIWrapper`) | Custom Search JSON API (`GOOGLE_API_KEY`, `GOOGLE_CSE_ID`) |
 //! | `google-trends`   | `GoogleTrendsQueryRun` (`GoogleTrendsAPIWrapper`)         | Google Trends through SerpApi (`SERPAPI_API_KEY`)   |
+//! | `python-repl`     | `PythonREPLTool`, `PythonAstREPLTool` (`PythonREPL`)      | none: a local Python interpreter (`python`/`python3` on `PATH`) runs the code |
 //! | `requests`        | `RequestsGetTool`, `RequestsPostTool`, `RequestsPatchTool`, `RequestsPutTool`, `RequestsDeleteTool` (`RequestsToolkit`) | Any URL; needs `allow_dangerous_requests` |
 //! | `searchapi`       | `SearchApiRun`, `SearchApiResults` (`SearchApiAPIWrapper`) | SearchApi.io (`SEARCHAPI_API_KEY`)                 |
 //! | `searxng`         | `SearxngSearch`                                           | A SearxNG instance (`SEARXNG_API_BASE`)             |

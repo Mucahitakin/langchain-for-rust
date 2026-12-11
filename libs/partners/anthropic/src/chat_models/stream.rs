@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use langchain_core::messages::{AiMessageChunk, ContentDelta};
+use langchain_core::messages::{AiMessageChunk, ContentBlock, ContentDelta, ServerToolCallChunk};
 use langchain_core::utils::python::truthy;
 use langchain_core::{Error, Result};
 use langchain_http::{ChunkDecoder, SseEvent, stream_error};
@@ -10,7 +10,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::response::{
-    WireUsage, block, citation, finish_reason_fields, refusal_from_stop_details, stop_reason,
+    WireUsage, block, citation, finish_reason_fields, first_server_tool_call_chunk,
+    refusal_from_stop_details, stop_reason,
 };
 use crate::PROVIDER;
 
@@ -137,9 +138,22 @@ impl Decoder {
                 let reasoning = field("thinking").unwrap_or_default();
                 vec![ContentDelta::Reasoning { index, reasoning, extras }]
             }
-            _ => {
+            kind => {
+                // Python streams a server tool call as it comes: the call
+                // without arguments first, then each piece of its input
+                // (`server_tool_call_chunk`); the whole call is sent when
+                // the block ends.
+                let first = matches!(kind, Some("server_tool_use" | "mcp_tool_use"))
+                    .then(|| data.as_object().and_then(|d| first_server_tool_call_chunk(d, index)))
+                    .flatten();
                 self.open.insert(index, OpenBlock { data, input: String::new() });
-                Vec::new()
+                first
+                    .map(|chunk| ContentDelta::Block {
+                        index,
+                        block: ContentBlock::ServerToolCallChunk(chunk),
+                    })
+                    .into_iter()
+                    .collect()
             }
         }
     }
@@ -188,6 +202,16 @@ impl Decoder {
         }
         if key == "input" {
             open.input.push_str(&part);
+            let kind = open.data.get("type").and_then(Value::as_str);
+            if matches!(kind, Some("server_tool_use" | "mcp_tool_use")) {
+                let chunk = ServerToolCallChunk {
+                    index: Some(index.into()),
+                    args: Some(part),
+                    ..ServerToolCallChunk::default()
+                };
+                let block = ContentBlock::ServerToolCallChunk(chunk);
+                return Ok(Some(ContentDelta::Block { index, block }));
+            }
         } else if let Some(object) = open.data.as_object_mut() {
             match object.get_mut(key) {
                 Some(Value::String(text)) => text.push_str(&part),

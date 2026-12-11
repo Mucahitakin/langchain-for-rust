@@ -17,7 +17,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::threads::ThreadFilter;
-use crate::tui::app::{App, Background, Effect, TurnInput};
+use crate::tui::app::{App, Background, CodexEvent, Effect, TurnInput};
 use crate::tui::view;
 
 /// The agent after `/model`.
@@ -199,6 +199,17 @@ pub struct McpHost {
     pub trust_project_mcp: Option<bool>,
     /// The working directory.
     pub cwd: PathBuf,
+}
+
+/// The ChatGPT sign-in screen as the sign-in's interaction.
+struct TuiCodex(mpsc::UnboundedSender<Background>);
+
+#[async_trait::async_trait]
+impl crate::openai_codex::CodexLoginInteraction for TuiCodex {
+    async fn show_authorize_url(&mut self, url: &str, opened_in_browser: bool) {
+        let event = CodexEvent::Url { url: url.to_owned(), opened: opened_in_browser };
+        let _ = self.0.send(Background::Codex(event));
+    }
 }
 
 /// The `/mcp` login screen as the OAuth flow's interaction.
@@ -536,6 +547,8 @@ pub struct Runtime<'a> {
     handoff_task: Option<(tokio::task::JoinHandle<()>, String)>,
     /// The running `/mcp login` and its prompt input.
     mcp_login: Option<(tokio::task::JoinHandle<()>, mpsc::UnboundedSender<String>)>,
+    /// The running ChatGPT sign-in and its cancel flag.
+    codex_login: Option<(tokio::task::JoinHandle<()>, langchain_openai::chatgpt_oauth::CancelFlag)>,
     /// The `/reload` or `/restart` running off the event loop (Python's
     /// detached reload task), with whether it is a restart.
     reload: Option<(bool, futures::future::BoxFuture<'a, ReloadOutcome>)>,
@@ -622,6 +635,7 @@ impl<'a> Runtime<'a> {
             shell: None,
             goal: None,
             mcp_login: None,
+            codex_login: None,
             plugin_baseline: None,
             reload: None,
             offload_task: None,
@@ -1633,6 +1647,51 @@ impl<'a> Runtime<'a> {
             }
             Effect::McpLogin { server } => self.start_mcp_login(server),
             Effect::Plugins(op) => self.run_plugin_effect(op).await,
+            Effect::CodexLogin => {
+                let Some(auth) = &self.host.auth else { return Vec::new() };
+                let (paths, _, env) = (auth.context)();
+                let store = crate::openai_codex::default_store_path(&paths);
+                let tx = self.shell_tx.clone();
+                let cancel = langchain_openai::chatgpt_oauth::CancelFlag::new();
+                let flag = cancel.clone();
+                let task = tokio::spawn(async move {
+                    let mut ui = TuiCodex(tx.clone());
+                    let mut options = crate::openai_codex::BrowserLoginOptions::new(store);
+                    // Python's `webbrowser.open`, `BROWSER` included.
+                    options.open_browser = Some(std::sync::Arc::new(move |url: &str| {
+                        crate::mcp::auth::open_browser(url, &env)
+                    }));
+                    let result =
+                        crate::openai_codex::run_browser_login(&mut ui, options, Some(&flag)).await;
+                    let _ = tx.send(Background::Codex(CodexEvent::Finished(result)));
+                });
+                if let Some((old, flag)) = self.codex_login.replace((task, cancel)) {
+                    flag.cancel();
+                    old.abort();
+                }
+                Vec::new()
+            }
+            Effect::CodexLoginCancel => {
+                if let Some((task, flag)) = self.codex_login.take() {
+                    flag.cancel();
+                    task.abort();
+                }
+                Vec::new()
+            }
+            Effect::CodexStatus => {
+                let Some(auth) = &self.host.auth else { return Vec::new() };
+                let (paths, _, _) = (auth.context)();
+                let store = crate::openai_codex::default_store_path(&paths);
+                let status = crate::openai_codex::get_status(&store);
+                self.app.on_background(Background::Codex(CodexEvent::Status(status)))
+            }
+            Effect::CodexLogout => {
+                let Some(auth) = &self.host.auth else { return Vec::new() };
+                let (paths, _, _) = (auth.context)();
+                let store = crate::openai_codex::default_store_path(&paths);
+                let result = crate::openai_codex::logout(&store).map_err(|e| e.to_string());
+                self.app.on_background(Background::Codex(CodexEvent::LoggedOut(result)))
+            }
             Effect::McpLoginCancel => {
                 if let Some((task, _)) = self.mcp_login.take() {
                     task.abort();

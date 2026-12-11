@@ -24,7 +24,7 @@ const SERVICE_FALLBACK_ENV: [(&str, &[&str]); 1] = [(LANGSMITH_SERVICE, &["LANGC
 pub const CODEX_PROVIDER: &str = "openai_codex";
 /// The providers this build can create, Python's `get_available_models`
 /// keys (the integrations compiled in).
-const INSTALLED_PROVIDERS: [&str; 10] = [
+const INSTALLED_PROVIDERS: [&str; 11] = [
     "anthropic",
     "cohere",
     "deepseek",
@@ -33,6 +33,8 @@ const INSTALLED_PROVIDERS: [&str; 10] = [
     "mistralai",
     "ollama",
     "openai",
+    // ChatGPT OAuth through `langchain-openai`, installed with `openai`.
+    "openai_codex",
     "openrouter",
     "xai",
 ];
@@ -335,7 +337,11 @@ pub fn apply_stored_credentials(paths: &Paths, config: &Config, env: &mut Env) {
 /// over `get_provider_auth_status` / `get_service_auth_status`.
 pub fn resolution_label(paths: &Paths, config: &Config, env: &Env, provider: &str) -> String {
     if provider == CODEX_PROVIDER {
-        return "sign in to chatgpt".into();
+        // `_get_codex_auth_status`: `CONFIGURED` with the `STORED` source
+        // when a token is stored.
+        let store = crate::openai_codex::default_store_path(paths);
+        let (configured, _) = crate::openai_codex::auth_detail(&store);
+        return if configured { "stored".into() } else { "missing".into() };
     }
     let has_stored = stored(paths, provider).ok().flatten().is_some();
     let resolved_name = |canonical: &str| {
@@ -404,6 +410,8 @@ pub fn known_providers(paths: &Paths, config: &Config) -> (Vec<String>, Option<S
         .map(|(p, _)| *p)
         .filter(|p| INSTALLED_PROVIDERS.contains(p))
         .chain(SERVICE_API_KEY_ENV.iter().map(|(s, _)| *s))
+        // `openai_codex` when the OpenAI integration is installed.
+        .chain(INSTALLED_PROVIDERS.contains(&"openai").then_some(CODEX_PROVIDER))
         .map(str::to_owned)
         .chain(stored)
         .chain(
@@ -467,8 +475,24 @@ pub fn run_auth_command(
         "auth remove" => {
             let provider = ns.text("provider").unwrap_or_default();
             if provider == CODEX_PROVIDER {
-                let _ = writeln!(stdout, "No stored credential for {provider}.");
-                return 0;
+                let store = crate::openai_codex::default_store_path(paths);
+                return match crate::openai_codex::logout(&store) {
+                    Ok(true) => {
+                        let _ = writeln!(stdout, "Removed stored credential for {provider}.");
+                        0
+                    }
+                    Ok(false) => {
+                        let _ = writeln!(stdout, "No stored credential for {provider}.");
+                        0
+                    }
+                    Err(e) => {
+                        let _ = writeln!(
+                            stderr,
+                            "Error: failed to remove stored credential for {provider}: {e}"
+                        );
+                        1
+                    }
+                };
             }
             match delete_stored_key(paths, provider) {
                 Ok((true, warnings)) => {

@@ -12,11 +12,14 @@ mod html;
 mod json;
 mod language;
 mod markdown;
+#[cfg(feature = "nltk")]
+mod nltk;
 mod py_str;
 mod pyregex;
 mod recursive;
 mod semantic;
 mod sentence_transformers;
+mod spacy;
 #[cfg(feature = "tiktoken")]
 mod token;
 
@@ -36,10 +39,19 @@ pub use html::{
 pub use json::RecursiveJsonSplitter;
 pub use language::Language;
 pub use markdown::{ExperimentalMarkdownSyntaxTextSplitter, LineType, MarkdownHeaderTextSplitter};
+#[cfg(feature = "nltk")]
+pub use nltk::{
+    NLTKTextSplitter, PunktParameters, PunktSentenceTokenizer, PunktTokenizer, nltk_data_path,
+    sent_tokenize, word_tokenize,
+};
 pub use recursive::RecursiveCharacterTextSplitter;
 pub use semantic::{BreakpointThresholdType, DEFAULT_SENTENCE_SPLIT_REGEX, SemanticChunker};
 pub use sentence_transformers::{
     SentenceTransformersTokenTextSplitter, SentenceTransformersTokenizer,
+};
+pub use spacy::{
+    SENTENCIZER_DEFAULT_PUNCT_CHARS, SPACY_DEFAULT_MAX_LENGTH, SpacyDoc, SpacyPipeline,
+    SpacyTextSplitter,
 };
 #[cfg(feature = "tiktoken")]
 pub use token::{SpecialTokens, TiktokenEncoder, TiktokenOptions, TokenTextSplitter};

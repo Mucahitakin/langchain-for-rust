@@ -90,6 +90,13 @@ impl HttpClient {
         if loopback {
             builder = builder.no_proxy();
         }
+        if config.accept_invalid_certs {
+            builder = builder.tls_danger_accept_invalid_certs(true);
+        }
+        if let Some(pem) = &config.ca_bundle_pem {
+            let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(from_reqwest)?;
+            builder = builder.tls_certs_only(certs);
+        }
         let client = builder.build().map_err(from_reqwest)?;
         Ok(Self {
             provider,
@@ -106,6 +113,16 @@ impl HttpClient {
     /// Adds a header to every request.
     pub fn with_header(mut self, name: &'static str, value: &str) -> Result<Self> {
         self.headers.insert(HeaderName::from_static(name), header_value(name, value)?);
+        Ok(self)
+    }
+
+    /// As [`with_header`](Self::with_header), for a name known only at run
+    /// time, such as one of a user's `default_headers`. It replaces a header
+    /// of the same name.
+    pub fn with_named_header(mut self, name: &str, value: &str) -> Result<Self> {
+        let header = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| Error::InvalidInput(format!("`{name}` is not a valid header name")))?;
+        self.headers.insert(header, header_value(name, value)?);
         Ok(self)
     }
 
@@ -442,6 +459,11 @@ impl HttpClient {
         .boxed()
     }
 
+    /// The retries of failed requests.
+    pub fn retry_policy(&self) -> langchain_core::utils::RetryPolicy {
+        self.config.retry
+    }
+
     /// Largest accepted body or stream event.
     pub fn max_response_bytes(&self) -> usize {
         self.config.max_response_bytes
@@ -529,7 +551,7 @@ fn encode(body: &impl Serialize) -> Result<Bytes> {
         .map_err(|e| Error::InvalidInput(format!("request cannot be encoded: {e}")))
 }
 
-async fn read_body(mut response: Response, max: usize) -> Result<BytesMut> {
+pub(crate) async fn read_body(mut response: Response, max: usize) -> Result<BytesMut> {
     let too_large = || Error::LimitExceeded(format!("response is larger than {max} bytes"));
     if response.content_length().is_some_and(|n| n > max as u64) {
         return Err(too_large());
@@ -552,4 +574,49 @@ async fn read_prefix(mut response: Response, max: usize) -> BytesMut {
         body.extend_from_slice(&chunk[..chunk.len().min(max - body.len())]);
     }
     body
+}
+
+/// Fetches `url` with a plain GET, as Python's `requests.get(url)` followed
+/// by `raise_for_status()`: redirects are followed (up to 30), nothing is
+/// retried, and a status of 400 or more is an error such as
+/// `404 Client Error: Not Found for url: …`. `config` gives the timeouts,
+/// the size limit and the TLS settings; its `base_url` is not used, and
+/// unencrypted `http://` URLs are fetched as `requests` fetches them.
+pub async fn download(url: &str, config: &HttpConfig) -> Result<Bytes> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| Error::InvalidInput(format!("Invalid URL '{url}': {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(Error::InvalidInput(format!("No connection adapters were found for '{url}'")));
+    }
+    let mut builder = Client::builder()
+        .redirect(redirect::Policy::limited(30))
+        .connect_timeout(config.connect_timeout)
+        .timeout(config.timeout)
+        .user_agent(concat!("langchain-rust/", env!("CARGO_PKG_VERSION")));
+    if config.accept_invalid_certs {
+        builder = builder.tls_danger_accept_invalid_certs(true);
+    }
+    if let Some(pem) = &config.ca_bundle_pem {
+        let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(from_reqwest)?;
+        builder = builder.tls_certs_only(certs);
+    }
+    let client = builder.build().map_err(from_reqwest)?;
+    let response = client.get(parsed).send().await.map_err(from_reqwest)?;
+    let status = response.status();
+    if status.as_u16() >= 400 {
+        let kind = if status.is_client_error() { "Client" } else { "Server" };
+        let reason = status.canonical_reason().unwrap_or_default();
+        return Err(Error::Provider {
+            provider: "http".into(),
+            status: Some(status.as_u16()),
+            message: format!(
+                "{} {kind} Error: {reason} for url: {}",
+                status.as_u16(),
+                response.url()
+            ),
+            retryable: false,
+            retry_after: None,
+        });
+    }
+    read_body(response, config.max_response_bytes).await.map(BytesMut::freeze)
 }

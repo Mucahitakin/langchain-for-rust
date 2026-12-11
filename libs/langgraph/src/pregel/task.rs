@@ -373,6 +373,17 @@ async fn run_one<S: State>(
         async move { attempt(node, input?, context, timeout).await }.instrument(span)
     })
     .await;
+    // Python's writes made during the node (`push_message`) come before
+    // its update, and its conditional edges see them.
+    if let (Ok(Outcome::Finished(command)), Some(cell)) = (&mut result, &last_cell) {
+        let pushed =
+            std::mem::take(&mut cell.lock().unwrap_or_else(PoisonError::into_inner).pushed);
+        if !pushed.is_empty()
+            && let Err(error) = merge_pushed::<S>(&mut command.update, pushed)
+        {
+            result = Err(error);
+        }
+    }
     // Python runs the conditional edges of a node as part of its task, once
     // it has finished: what they choose is written with its update.
     if let (Ok(Outcome::Finished(command)), Some(context)) = (&mut result, &last_context) {
@@ -554,6 +565,76 @@ fn emit_task_event(scope: &Scope, node: &str, step: u64, event: TaskEvent) -> Re
             TaskEvent::Result(payload) => EventKind::TaskResult(payload),
         })
     })
+}
+
+/// Puts the writes a node made with
+/// [`Context::push_message`](crate::Context::push_message) before its
+/// update: for each key, the pushed messages, then what the update holds
+/// for it (a list, or one value). A state with one key whose update is
+/// that key's value (such as [`MessagesState`](crate::prebuilt::MessagesState))
+/// takes the pushed messages for that key in front of its update.
+fn merge_pushed<S: State>(
+    update: &mut Option<S::Update>,
+    pushed: Vec<(String, Value)>,
+) -> Result<()> {
+    let prepend = |merged: &mut Vec<Value>, existing: Option<Value>| match existing {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => merged.extend(items),
+        Some(other) => merged.push(other),
+    };
+    let decode = |value: Value| {
+        serde_json::from_value::<S::Update>(value)
+            .map_err(|e| Error::InvalidUpdate(format!("push_message wrote to the state: {e}")))
+    };
+    let current = update.as_ref().map(to_json).transpose()?;
+    // The one key of a state whose update is not keyed.
+    let single_key = match to_json(&S::default())? {
+        Value::Object(fields) if fields.len() == 1 => fields.keys().next().cloned(),
+        _ => None,
+    };
+    let unkeyed = |pushed: &[(String, Value)]| {
+        single_key.as_ref().is_some_and(|key| pushed.iter().all(|(k, _)| k == key))
+    };
+    let keyed = match &current {
+        Some(Value::Object(_)) => true,
+        None | Some(Value::Null) => true,
+        Some(_) => false,
+    };
+    if keyed {
+        let mut object = match current.clone() {
+            Some(Value::Object(object)) => object,
+            _ => serde_json::Map::new(),
+        };
+        let mut keys: Vec<String> = Vec::new();
+        for (key, _) in &pushed {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        for key in keys {
+            let mut merged: Vec<Value> =
+                pushed.iter().filter(|(k, _)| *k == key).map(|(_, v)| v.clone()).collect();
+            prepend(&mut merged, object.remove(&key));
+            object.insert(key, Value::Array(merged));
+        }
+        match decode(Value::Object(object)) {
+            Ok(merged) => {
+                *update = Some(merged);
+                return Ok(());
+            }
+            Err(error) if current.is_some() || !unkeyed(&pushed) => return Err(error),
+            Err(_) => {}
+        }
+    }
+    if !unkeyed(&pushed) {
+        return Err(Error::InvalidUpdate(
+            "push_message wrote to a key this state's update does not have".into(),
+        ));
+    }
+    let mut merged: Vec<Value> = pushed.into_iter().map(|(_, value)| value).collect();
+    prepend(&mut merged, current);
+    *update = Some(decode(Value::Array(merged))?);
+    Ok(())
 }
 
 /// Whether a node that returned no update still wrote something in Python:

@@ -196,6 +196,18 @@ fn decode(value: &Value, field: &Field) -> Value {
             .and_then(|f| serde_json::Number::from_f64(f).map(Value::Number))
             .unwrap_or_else(|| Value::String(s.clone())),
         (Value::String(s), "BOOLEAN" | "BOOL") => Value::Bool(s == "true"),
+        // google-cloud-bigquery's row types where JSON can carry them:
+        // `datetime` values as their `isoformat()`, `JSON` parsed; `DATE`,
+        // `NUMERIC` (`Decimal`), `BYTES` (base64) and `GEOGRAPHY` stay text.
+        (Value::String(s), "TIMESTAMP") => {
+            timestamp_isoformat(s).map_or_else(|| value.clone(), Value::String)
+        }
+        (Value::String(s), "DATETIME") => {
+            let (date, time) = s.split_once(['T', ' ']).unwrap_or((s, "00:00:00"));
+            Value::String(format!("{date}T{}", time_isoformat(time)))
+        }
+        (Value::String(s), "TIME") => Value::String(time_isoformat(s)),
+        (Value::String(s), "JSON") => serde_json::from_str(s).unwrap_or_else(|_| value.clone()),
         (Value::Object(obj), "RECORD" | "STRUCT") => {
             let cells = obj.get("f").and_then(Value::as_array).cloned().unwrap_or_default();
             Value::Object(
@@ -209,6 +221,52 @@ fn decode(value: &Value, field: &Field) -> Value {
         }
         (other, _) => other.clone(),
     }
+}
+
+/// `time.isoformat()` of `HH:MM:SS[.f]`: the fraction as six digits, none
+/// when zero.
+fn time_isoformat(time: &str) -> String {
+    match time.split_once('.') {
+        Some((hms, frac)) => {
+            let mut micros: String = frac.chars().take(6).collect();
+            while micros.len() < 6 {
+                micros.push('0');
+            }
+            if micros.chars().all(|c| c == '0') {
+                hms.to_owned()
+            } else {
+                format!("{hms}.{micros}")
+            }
+        }
+        None => time.to_owned(),
+    }
+}
+
+/// `_timestamp_from_json`: microseconds since the epoch (the
+/// `useInt64Timestamp` format, or float seconds) as the UTC `datetime`'s
+/// `isoformat()`.
+fn timestamp_isoformat(value: &str) -> Option<String> {
+    let micros: i64 = match value.parse::<i64>() {
+        Ok(m) => m,
+        Err(_) => (value.parse::<f64>().ok()? * 1e6).round() as i64,
+    };
+    let secs = micros.div_euclid(1_000_000);
+    let frac = micros.rem_euclid(1_000_000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    let time = format!("{:02}:{:02}:{:02}", rem / 3600, (rem / 60) % 60, rem % 60);
+    let time = if frac == 0 { time } else { format!("{time}.{frac:06}") };
+    Some(format!("{y:04}-{m:02}-{d:02}T{time}+00:00"))
 }
 
 /// Python's `str` of a scalar.
@@ -332,12 +390,30 @@ impl BigQueryVectorStore {
     /// table has at least [`MIN_INDEX_ROWS`] rows and none exists.
     pub async fn with_http(
         embeddings: Arc<dyn Embeddings>,
-        mut config: BigQueryConfig,
+        config: BigQueryConfig,
         http: HttpConfig,
         token: Arc<dyn TokenSource>,
     ) -> Result<Self> {
         let http =
             HttpClient::new(PROVIDER, http)?.with_token_source("authorization", "Bearer ", token);
+        Self::from_client(embeddings, config, http).await
+    }
+
+    /// `BigQueryVectorStore(**params)` on this store's endpoint and
+    /// credentials: the validators run again for `config`.
+    pub async fn with_config(
+        &self,
+        embeddings: Arc<dyn Embeddings>,
+        config: BigQueryConfig,
+    ) -> Result<Self> {
+        Self::from_client(embeddings, config, self.http.clone()).await
+    }
+
+    async fn from_client(
+        embeddings: Arc<dyn Embeddings>,
+        mut config: BigQueryConfig,
+        http: HttpClient,
+    ) -> Result<Self> {
         if config.embedding_dimension.is_none() {
             config.embedding_dimension = Some(embeddings.embed_query("test").await?.len());
         }
@@ -539,6 +615,7 @@ impl BigQueryVectorStore {
             "useLegacySql": false,
             "useQueryCache": true,
             "location": self.config.location,
+            "formatOptions": {"useInt64Timestamp": true},
         });
         if !params.is_empty() {
             body["parameterMode"] = json!("NAMED");
@@ -586,7 +663,7 @@ impl BigQueryVectorStore {
                     Some(token) => {
                         let Some(job) = &job_id else { break };
                         let page = format!(
-                            "{}/queries/{}?location={}&pageToken={}",
+                            "{}/queries/{}?location={}&formatOptions.useInt64Timestamp=true&pageToken={}",
                             self.project_path(),
                             encode(job),
                             encode(&location),
@@ -600,7 +677,7 @@ impl BigQueryVectorStore {
                     return Err(Error::Parse("BigQuery returned no job reference".into()));
                 };
                 let wait = format!(
-                    "{}/queries/{}?location={}&timeoutMs=10000",
+                    "{}/queries/{}?location={}&formatOptions.useInt64Timestamp=true&timeoutMs=10000",
                     self.project_path(),
                     encode(job),
                     encode(&location)
@@ -1316,6 +1393,26 @@ mod tests {
         assert_eq!(decode(&json!("5"), &field("INTEGER", "NULLABLE")), json!(5));
         assert_eq!(decode(&json!("0.5"), &field("FLOAT", "NULLABLE")), json!(0.5));
         assert_eq!(decode(&json!("true"), &field("BOOLEAN", "NULLABLE")), json!(true));
+        assert_eq!(
+            decode(&json!("1704067200000000"), &field("TIMESTAMP", "NULLABLE")),
+            json!("2024-01-01T00:00:00+00:00")
+        );
+        assert_eq!(
+            decode(&json!("-1500"), &field("TIMESTAMP", "NULLABLE")),
+            json!("1969-12-31T23:59:59.998500+00:00")
+        );
+        assert_eq!(
+            decode(&json!("1.7040672E9"), &field("TIMESTAMP", "NULLABLE")),
+            json!("2024-01-01T00:00:00+00:00")
+        );
+        assert_eq!(
+            decode(&json!("2024-02-29T10:01:02.5"), &field("DATETIME", "NULLABLE")),
+            json!("2024-02-29T10:01:02.500000")
+        );
+        assert_eq!(decode(&json!("10:01:02.000"), &field("TIME", "NULLABLE")), json!("10:01:02"));
+        assert_eq!(decode(&json!("2024-02-29"), &field("DATE", "NULLABLE")), json!("2024-02-29"));
+        assert_eq!(decode(&json!("{\"a\": [1]}"), &field("JSON", "NULLABLE")), json!({"a": [1]}));
+        assert_eq!(decode(&json!("1.50"), &field("NUMERIC", "NULLABLE")), json!("1.50"));
         assert_eq!(
             decode(&json!([{"v": "1.5"}, {"v": "2"}]), &field("FLOAT", "REPEATED")),
             json!([1.5, 2.0])

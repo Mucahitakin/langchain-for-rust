@@ -12,12 +12,16 @@ use std::io::Cursor;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use calamine::{Data, Reader, open_workbook_auto_from_rs};
+use calamine::{Reader, open_workbook_auto_from_rs};
 use langchain_core::{BaseLoader, Document, Error, Result};
 use serde_json::Value;
 
+use super::excel_pandas::{
+    Cell, Dtype, cell_text, format_column, header_labels, infer_column, py_float_repr, value_str,
+};
 use super::unstructured_elements::{
-    Element, UnstructuredMode, classify, escape_html, file_metadata, to_documents,
+    Element, LanguageOptions, UnstructuredMode, apply_metadata, classify, escape_html,
+    file_metadata, to_documents,
 };
 
 const XLSX_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -32,149 +36,69 @@ pub struct UnstructuredExcelLoader {
     include_header: bool,
     infer_table_structure: bool,
     starting_page_number: i64,
+    languages: LanguageOptions,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum Cell {
-    Empty,
-    Int(i64),
-    Float(f64),
-    Bool(bool),
-    Text(String),
-}
-
-impl Cell {
-    fn from_data(data: &Data) -> Self {
-        match data {
-            Data::Empty | Data::Error(_) => Self::Empty,
-            Data::String(s) if s.is_empty() => Self::Empty,
-            Data::String(s) => Self::Text(s.clone()),
-            Data::Int(i) => Self::Int(*i),
-            // openpyxl reads numbers without a fraction as `int`.
-            #[allow(clippy::cast_possible_truncation)]
-            Data::Float(f) if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 => {
-                Self::Int(*f as i64)
-            }
-            Data::Float(f) => Self::Float(*f),
-            Data::Bool(b) => Self::Bool(*b),
-            Data::DateTime(dt) => match dt.as_datetime() {
-                Some(dt) => Self::Text(dt.format("%Y-%m-%d %H:%M:%S").to_string()),
-                None => Self::Float(dt.as_f64()),
-            },
-            Data::DateTimeIso(s) | Data::DurationIso(s) => Self::Text(s.replace('T', " ")),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
-    }
-}
-
-/// Python's `repr(float)`: the shortest round-trip text.
-fn py_float(f: f64) -> String {
-    if f.is_nan() {
-        return "nan".into();
-    }
-    if f.is_infinite() {
-        return if f > 0.0 { "inf".into() } else { "-inf".into() };
-    }
-    let text = format!("{f}");
-    if text.contains('.') || text.contains('e') { text } else { format!("{text}.0") }
-}
-
-/// How pandas types a column: integers, floats (integers with missing
-/// values become floats) or objects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Dtype {
-    Int,
-    Float,
-    Object,
-}
-
-fn column_dtype(column: &[&Cell]) -> Dtype {
-    let mut any_float = false;
-    let mut any_missing = false;
-    for cell in column {
-        match cell {
-            Cell::Empty => any_missing = true,
-            Cell::Int(_) => {}
-            Cell::Float(_) => any_float = true,
-            Cell::Bool(_) | Cell::Text(_) => return Dtype::Object,
-        }
-    }
-    if column.iter().all(|c| c.is_empty()) {
-        Dtype::Object
-    } else if any_float || any_missing {
-        Dtype::Float
-    } else {
-        Dtype::Int
-    }
-}
-
-/// Formats a float column as pandas does (six digits of precision, one
-/// common number of decimals).
-fn format_float_column(values: &[Option<f64>]) -> Vec<String> {
-    let decimals = values
-        .iter()
-        .flatten()
-        .map(|v| {
-            let text = format!("{v:.6}");
-            let trimmed = text.trim_end_matches('0');
-            trimmed.split('.').nth(1).map_or(0, str::len)
-        })
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    values.iter().map(|v| v.map_or_else(String::new, |v| format!("{v:.decimals$}"))).collect()
-}
-
+/// A worksheet as `read_excel` types it.
 struct Sheet {
+    /// Converted values, every row as wide as the sheet.
     cells: Vec<Vec<Cell>>,
-    /// Display text of every cell, by the dtype of its column.
-    text: Vec<Vec<String>>,
+    /// The dtype of every column.
+    dtypes: Vec<Dtype>,
 }
 
 impl Sheet {
     fn new(cells: Vec<Vec<Cell>>) -> Self {
         let width = cells.iter().map(Vec::len).max().unwrap_or(0);
-        let mut text = vec![vec![String::new(); width]; cells.len()];
+        let mut out = vec![Vec::with_capacity(width); cells.len()];
+        let mut dtypes = Vec::with_capacity(width);
         for col in 0..width {
-            let column: Vec<&Cell> =
-                cells.iter().map(|r| r.get(col).unwrap_or(&Cell::Empty)).collect();
-            match column_dtype(&column) {
-                Dtype::Float => {
-                    let values: Vec<Option<f64>> = column
-                        .iter()
-                        .map(|c| match c {
-                            #[allow(clippy::cast_precision_loss)]
-                            Cell::Int(i) => Some(*i as f64),
-                            Cell::Float(f) => Some(*f),
-                            _ => None,
-                        })
-                        .collect();
-                    for (row, value) in format_float_column(&values).into_iter().enumerate() {
-                        text[row][col] = value;
-                    }
-                }
-                Dtype::Int | Dtype::Object => {
-                    for (row, cell) in column.iter().enumerate() {
-                        text[row][col] = match cell {
-                            Cell::Empty => String::new(),
-                            Cell::Int(i) => i.to_string(),
-                            Cell::Float(f) => py_float(*f),
-                            Cell::Bool(true) => "True".into(),
-                            Cell::Bool(false) => "False".into(),
-                            Cell::Text(s) => s.clone(),
-                        };
-                    }
-                }
+            let column: Vec<Cell> =
+                cells.iter().map(|r| r.get(col).cloned().unwrap_or(Cell::Empty)).collect();
+            let (dtype, converted) = infer_column(&column);
+            for (row, value) in out.iter_mut().zip(converted) {
+                row.push(value);
             }
+            dtypes.push(dtype);
         }
-        Self { cells, text }
+        Self { cells: out, dtypes }
     }
 
     fn filled(&self, row: usize, col: usize) -> bool {
         self.cells.get(row).and_then(|r| r.get(col)).is_some_and(|c| !c.is_empty())
+    }
+
+    /// `format_col` of every column of the frame `rows` x `cols`, as
+    /// `HtmlTable` normalizes each cell.
+    fn texts(
+        &self,
+        rows: std::ops::Range<usize>,
+        cols: std::ops::Range<usize>,
+    ) -> Vec<Vec<String>> {
+        let mut text = vec![vec![String::new(); cols.len()]; rows.len()];
+        for (j, col) in cols.enumerate() {
+            let values: Vec<&Cell> = rows.clone().map(|r| &self.cells[r][col]).collect();
+            for (i, value) in format_column(&values, self.dtypes[col]).into_iter().enumerate() {
+                text[i][j] = cell_text(&value);
+            }
+        }
+        text
+    }
+
+    /// `str(frame.iloc[row].dropna().iloc[0])` over the columns `cols`: a
+    /// row of integer and float columns is a float row.
+    fn single_cell_text(&self, row: usize, cols: std::ops::Range<usize>) -> String {
+        let dtypes = &self.dtypes[cols.clone()];
+        let float_row = dtypes.iter().all(|d| matches!(d, Dtype::Int | Dtype::Float))
+            && dtypes.contains(&Dtype::Float);
+        cols.map(|c| (&self.cells[row][c], self.dtypes[c]))
+            .find(|(cell, _)| !cell.is_empty())
+            .map(|(cell, dtype)| match cell {
+                #[allow(clippy::cast_precision_loss)]
+                Cell::Int(i) if float_row => py_float_repr(*i as f64),
+                other => value_str(other, dtype),
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -252,7 +176,7 @@ fn render(rows: &[Vec<String>], header: Option<&[String]>) -> (String, String) {
                 html.push_str(&format!("<{tag}/>"));
             } else {
                 html.push_str(&format!("<{tag}>{}</{tag}>", escape_html(cell)));
-                row_text.push(cell.trim().to_owned());
+                row_text.push(cell.clone());
             }
         }
         html.push_str("</tr>");
@@ -281,6 +205,7 @@ impl UnstructuredExcelLoader {
             include_header: false,
             infer_table_structure: true,
             starting_page_number: 1,
+            languages: LanguageOptions::default(),
         }
     }
 
@@ -309,6 +234,13 @@ impl UnstructuredExcelLoader {
     #[must_use]
     pub fn with_starting_page_number(mut self, number: i64) -> Self {
         self.starting_page_number = number;
+        self
+    }
+
+    /// `languages`, `detect_language_per_element` and `language_fallback`.
+    #[must_use]
+    pub fn with_languages(mut self, languages: LanguageOptions) -> Self {
+        self.languages = languages;
         self
     }
 
@@ -355,9 +287,8 @@ impl UnstructuredExcelLoader {
                 (None, cells)
             };
             let sheet = Sheet::new(cells);
-            let header_text: Option<Vec<String>> = header.map(|h| {
-                h.iter().map(|c| Sheet::new(vec![vec![c.clone()]]).text[0][0].clone()).collect()
-            });
+            let header_text: Option<Vec<String>> =
+                header.map(|h| header_labels(&h).iter().map(|l| cell_text(l)).collect());
             let i64_index = i64::try_from(index).unwrap_or(i64::MAX);
             let mut meta = file_meta.clone();
             meta.insert("page_name".into(), Value::from(name.clone()));
@@ -371,13 +302,15 @@ impl UnstructuredExcelLoader {
                 }
                 element
             };
+            let width = sheet.dtypes.len();
             if !self.find_subtable {
-                elements.push(table(sheet.text.clone(), header_text.as_deref()));
+                elements.push(table(
+                    sheet.texts(0..sheet.cells.len(), 0..width),
+                    header_text.as_deref(),
+                ));
                 continue;
             }
             for (r0, r1, c0, c1) in subtables(&sheet) {
-                let rows: Vec<Vec<String>> =
-                    (r0..=r1).map(|r| sheet.text[r][c0..=c1].to_vec()).collect();
                 let single: Vec<bool> = (r0..=r1)
                     .map(|r| (c0..=c1).filter(|c| sheet.filled(r, *c)).count() == 1)
                     .collect();
@@ -387,24 +320,28 @@ impl UnstructuredExcelLoader {
                 } else {
                     single.iter().rev().take_while(|s| **s).count()
                 };
-                let line = |row: &[String]| {
-                    let text = row.iter().find(|t| !t.is_empty()).cloned().unwrap_or_default();
-                    let mut element = classify(&text);
+                let line = |row: usize| {
+                    let mut element = classify(&sheet.single_cell_text(row, c0..c1 + 1));
                     element.metadata = meta.clone();
                     element
                 };
-                for row in &rows[..leading] {
+                for row in r0..r0 + leading {
                     elements.push(line(row));
                 }
-                let core = &rows[leading..rows.len() - trailing];
+                let core = r0 + leading..r1 + 1 - trailing;
                 if !core.is_empty() {
-                    elements.push(table(core.to_vec(), header_text.as_deref()));
+                    let header = header_text.as_ref().map(|h| &h[c0..=c1]);
+                    elements.push(table(sheet.texts(core, c0..c1 + 1), header));
                 }
-                for row in &rows[rows.len() - trailing..] {
+                for row in r1 + 1 - trailing..=r1 {
                     elements.push(line(row));
                 }
             }
         }
+        // -- `@apply_metadata(FileType.XLSX)`: the XLSX type for `.xls` files too --
+        let mut common = serde_json::Map::new();
+        common.insert("filetype".into(), Value::from(XLSX_TYPE));
+        apply_metadata(&mut elements, &self.languages, &common);
         Ok(elements)
     }
 }

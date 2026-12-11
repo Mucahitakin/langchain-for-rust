@@ -368,3 +368,33 @@ async fn messages_a_node_returns_are_streamed_once() {
     assert_eq!(got[0][0]["id"], "m-1");
     assert_eq!(got[0][1]["langgraph_node"], "say");
 }
+
+fn pushing_graph() -> Graph<MessagesState> {
+    StateGraph::<MessagesState>::new()
+        .add_node("agent", |_state: Arc<MessagesState>, context: Context| async move {
+            let pushed =
+                context.push_message(Message::ai("pushed").with_id("p1"), Some("messages"))?;
+            assert_eq!(pushed.id(), Some("p1"));
+            context.push_message(Message::ai("stream only").with_id("p2"), None)?;
+            let error = context.push_message(Message::ai("no id"), None).unwrap_err();
+            assert_eq!(error.to_string(), "Message ID is required");
+            Ok(vec![Message::ai("returned").with_id("r1")])
+        })
+        .add_edge(START, "agent")
+        .compile()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn push_message_streams_and_writes_before_the_update() {
+    let graph = pushing_graph();
+    let got = messages(&graph, RunConfig::default()).await;
+    let texts: Vec<&Value> = got.iter().map(|item| &item[0]["content"]).collect();
+    assert_eq!(got.len(), 3, "{got:#?}");
+    assert_eq!(got[0][1]["langgraph_node"], json!("agent"));
+    assert!(texts.iter().all(|text| !text.to_string().contains("no id")));
+
+    let output = graph.invoke(vec![Message::human("hi")], &RunConfig::default()).await.unwrap();
+    let ids: Vec<Option<&str>> = output.state.messages.iter().map(Message::id).collect();
+    assert_eq!(ids[1..], [Some("p1"), Some("r1")]);
+}

@@ -10,6 +10,9 @@ use langchain_core::{Error, Result, SecretString};
 use langchain_http::{HttpClient, HttpConfig, TokenCache, TokenSource};
 use serde_json::Value;
 
+mod keys;
+mod shared_cache;
+
 use crate::oauth::{
     CliError, StaticHeaders, parse_token_reply, run_cli, split_url, until_unix, which,
 };
@@ -139,9 +142,11 @@ const ORDER: [Link; 9] = [
 ///
 /// Client certificates of the environment (PEM or PKCS#12, RSA keys) and
 /// the Service Fabric, Azure Arc, Azure ML and Cloud Shell managed
-/// identities are supported. Always unavailable: the shared MSAL token
-/// cache, Visual Studio Code and the WAM broker, whose tokens live in
-/// OS-encrypted stores this port cannot read.
+/// identities are supported. The shared MSAL token cache is read from its
+/// DPAPI file (Windows), the Keychain (macOS) or libsecret (Linux, else
+/// its plain file); the tokens it redeems are not written back. Visual
+/// Studio Code and the WAM broker are unavailable, as in Python without
+/// `azure-identity-broker`.
 pub struct DefaultAzureCredential {
     scope: String,
     links: Vec<Link>,
@@ -207,18 +212,21 @@ impl DefaultAzureCredential {
             Link::AzureCli => azure_cli(&self.scope).await,
             Link::AzurePowerShell => azure_powershell(&self.scope).await,
             Link::AzureDeveloperCli => azd(&self.scope).await,
-            // These read tokens kept by MSAL's encrypted persistence (DPAPI
-            // on Windows, the Keychain on macOS, libsecret on Linux) or by
-            // the WAM broker (VS Code signs in through it); none is
-            // reachable here, so they are unavailable as on machines
-            // without those stores.
-            Link::SharedTokenCache | Link::VisualStudioCode | Link::Broker => {
-                Err(Failure::Unavailable(format!(
-                    "{} authentication unavailable: the MSAL token cache and the broker are not \
-                     readable by this port.",
-                    link.name()
-                )))
-            }
+            Link::SharedTokenCache => shared_cache::shared_token_cache(&self.scope).await,
+            // Both sign in through the WAM broker of `azure-identity-broker`
+            // (`InteractiveBrowserBrokerCredential`), which this port does
+            // not have: the messages of Python without that package.
+            Link::VisualStudioCode => Err(Failure::Unavailable(
+                "VisualStudioCodeCredential requires the 'azure-identity-broker' package to be \
+                 installed. You must also ensure you have the Azure Resources extension installed \
+                 and have signed in to Azure via Visual Studio Code."
+                    .into(),
+            )),
+            Link::Broker => Err(Failure::Unavailable(
+                "InteractiveBrowserBrokerCredential unavailable. The 'azure-identity-broker' \
+                 package is required to use brokered authentication."
+                    .into(),
+            )),
         }
     }
 
@@ -733,27 +741,6 @@ async fn cloud_shell(endpoint: &str, resource: &str, client_id: Option<&str>) ->
     mi_reply("Cloud Shell managed identity", status, &body)
 }
 
-/// The DER blocks of a PEM file, by label.
-fn pem_blocks(text: &str) -> Vec<(String, Vec<u8>)> {
-    use base64::Engine as _;
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("-----BEGIN ") {
-        let after = &rest[start + 11..];
-        let Some(label_end) = after.find("-----") else { break };
-        let label = after[..label_end].to_owned();
-        let body_start = &after[label_end + 5..];
-        let end_marker = format!("-----END {label}-----");
-        let Some(end) = body_start.find(&end_marker) else { break };
-        let b64: String = body_start[..end].chars().filter(|c| !c.is_whitespace()).collect();
-        if let Ok(der) = base64::engine::general_purpose::STANDARD.decode(b64) {
-            out.push((label, der));
-        }
-        rest = &body_start[end + end_marker.len()..];
-    }
-    out
-}
-
 /// `CertificateCredential` of `EnvironmentCredential`: a client assertion
 /// (RS256, `x5t` = SHA-1 thumbprint of the certificate, `x5c` with
 /// `AZURE_CLIENT_SEND_CERTIFICATE_CHAIN`) as MSAL signs it, for the token
@@ -787,56 +774,42 @@ async fn certificate(
 
 /// `load_pem_certificate` / `load_pkcs12_certificate`: the RSA key and
 /// the certificates (the signing one first). PEM keys may be PKCS#8
-/// (encrypted with `password`) or PKCS#1; PKCS#12 files are opened with
-/// `password` (empty when `None`).
+/// (encrypted with `password`), PKCS#1 or traditional OpenSSL-encrypted
+/// PKCS#1; PKCS#12 files are opened as `PKCS12_parse` opens them (with no
+/// password, the `NULL` and the empty one).
 fn load_certificate(
     data: &[u8],
     password: Option<&str>,
 ) -> std::result::Result<(aws_lc_rs::signature::RsaKeyPair, Vec<Vec<u8>>), Failure> {
-    let rsa_error = || {
-        failed(
-            "CertificateCredential: The certificate must have an RSA private key because RS256 is \
-             used for signing",
-        )
-    };
-    let text = String::from_utf8_lossy(data);
-    if !text.contains("-----BEGIN") {
-        let store = p12_keystore::KeyStore::from_pkcs12(data, password.unwrap_or_default())
-            .map_err(|e| failed(format!("CertificateCredential: cannot load PKCS#12: {e}")))?;
-        let Some((_, chain)) = store.private_key_chain() else {
-            return Err(failed(
-                "CertificateCredential: The certificate must include its private key",
-            ));
-        };
-        let key =
-            aws_lc_rs::signature::RsaKeyPair::from_pkcs8(chain.key()).map_err(|_| rsa_error())?;
-        let mut certs: Vec<Vec<u8>> = chain.chain().iter().map(|c| c.as_der().to_vec()).collect();
-        for (_, entry) in store.entries() {
-            if let p12_keystore::KeyStoreEntry::Certificate(cert) = entry
-                && !certs.iter().any(|c| c.as_slice() == cert.as_der())
-            {
-                certs.push(cert.as_der().to_vec());
-            }
-        }
-        return Ok((key, certs));
+    let cert_error = |e: &str| failed(format!("CertificateCredential: {e}"));
+    let rsa_error = || cert_error(keys::NOT_RSA);
+    if !data.windows(10).any(|w| w == b"-----BEGIN") {
+        return keys::load_pkcs12(data, password).map_err(cert_error);
     }
-    let blocks = pem_blocks(&text);
+    let text = String::from_utf8_lossy(data);
+    let blocks = keys::pem_blocks(&text);
+    let password = password.filter(|p| !p.is_empty());
     let mut key = None;
-    for (label, der) in &blocks {
-        key = match label.as_str() {
+    for block in &blocks {
+        key = match block.label.as_str() {
             "PRIVATE KEY" => {
-                Some(aws_lc_rs::signature::RsaKeyPair::from_pkcs8(der).map_err(|_| rsa_error())?)
+                if password.is_some() {
+                    return Err(cert_error("Password was given but private key is not encrypted."));
+                }
+                Some(
+                    aws_lc_rs::signature::RsaKeyPair::from_pkcs8(&block.der)
+                        .map_err(|_| rsa_error())?,
+                )
             }
             "RSA PRIVATE KEY" => {
-                Some(aws_lc_rs::signature::RsaKeyPair::from_der(der).map_err(|_| rsa_error())?)
+                let der = keys::decrypt_traditional(block, password).map_err(|e| cert_error(&e))?;
+                Some(aws_lc_rs::signature::RsaKeyPair::from_der(&der).map_err(|_| rsa_error())?)
             }
             "ENCRYPTED PRIVATE KEY" => {
-                let Some(password) = password.filter(|p| !p.is_empty()) else {
-                    return Err(failed(
-                        "CertificateCredential: Password was not given but private key is encrypted",
-                    ));
+                let Some(password) = password else {
+                    return Err(cert_error("Password was not given but private key is encrypted"));
                 };
-                let info = pkcs8::EncryptedPrivateKeyInfo::try_from(der.as_slice())
+                let info = pkcs8::EncryptedPrivateKeyInfo::try_from(block.der.as_slice())
                     .map_err(|e| failed(format!("CertificateCredential: {e}")))?;
                 let document = info.decrypt(password).map_err(|_| {
                     failed("CertificateCredential: Bad decrypt. Incorrect password?")
@@ -846,12 +819,14 @@ fn load_certificate(
                         .map_err(|_| rsa_error())?,
                 )
             }
+            // Other keys (EC, DSA) are not RSA.
+            label if label.ends_with("PRIVATE KEY") => return Err(rsa_error()),
             _ => continue,
         };
         break;
     }
     let Some(key) = key else { return Err(rsa_error()) };
-    let certs = blocks.into_iter().filter(|(l, _)| l == "CERTIFICATE").map(|(_, d)| d).collect();
+    let certs = blocks.into_iter().filter(|b| b.label == "CERTIFICATE").map(|b| b.der).collect();
     Ok((key, certs))
 }
 

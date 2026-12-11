@@ -396,18 +396,25 @@ fn create(
         "azure_openai" => {
             #[cfg(feature = "openai")]
             {
-                let azure = crate::chat_models::azure_target(
-                    rest,
-                    conn,
-                    model,
-                    &["azure_deployment", "deployment"],
-                )?;
-                let mut embeddings = langchain_openai::AzureOpenAiEmbeddings::with_config(
-                    azure.deployment,
-                    azure.api,
-                    &azure.credential,
-                    azure.http,
-                )?;
+                let mut embeddings = match conn.base_url.clone() {
+                    Some(base_url) => {
+                        crate::chat_models::azure_base_url_embeddings(rest, conn, model, &base_url)?
+                    }
+                    None => {
+                        let azure = crate::chat_models::azure_target(
+                            rest,
+                            conn,
+                            model,
+                            &["azure_deployment", "deployment"],
+                        )?;
+                        langchain_openai::AzureOpenAiEmbeddings::with_config(
+                            azure.deployment,
+                            azure.api,
+                            &azure.credential,
+                            azure.http,
+                        )?
+                    }
+                };
                 if let Some(dimensions) = take_u32(rest, &["dimensions"])? {
                     embeddings = embeddings.with_dimensions(dimensions);
                 }

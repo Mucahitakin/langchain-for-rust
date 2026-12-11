@@ -3,6 +3,7 @@
 mod ai;
 mod chunk;
 mod content;
+mod openai;
 pub mod python;
 mod tool;
 mod utils;
@@ -16,9 +17,13 @@ pub use content::{
 };
 pub use python::{message_from_dict, message_to_dict, messages_from_dict, messages_to_dict};
 // LangChain Python's serialized form (`dumps`), for caches shared with Python.
+pub use openai::{
+    convert_to_message, convert_to_messages, convert_to_openai_messages,
+    create_message_from_message_type,
+};
 pub use python::{
     cache_prompt, cache_prompt_of, dumps_generations, loads_generations, message_from_lc,
-    message_to_lc, python_json_dumps,
+    message_to_lc, python_json_dumps, python_json_dumps_with,
 };
 pub use tool::ToolMessage;
 pub use utils::{
@@ -72,6 +77,11 @@ pub enum Message {
         /// [`Message::system_blocks`].
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         content_blocks: Vec<ContentBlock>,
+        /// LangChain's `content` is a list even when `content_blocks` is
+        /// empty: `[]`, not `""` ([`Message::system_blocks`] sets it). See
+        /// [`Message::is_list_content`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        list_content: bool,
         /// Optional name of the author, LangChain's `name`. Providers that
         /// support it (such as OpenAI) send it with the message.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +129,7 @@ impl Message {
         Self::System {
             content: text.into(),
             content_blocks: Vec::new(),
+            list_content: false,
             name: None,
             id: None,
             additional_kwargs: Map::new(),
@@ -132,6 +143,7 @@ impl Message {
         Self::System {
             content: join_text(&content),
             content_blocks: content,
+            list_content: true,
             name: None,
             id: None,
             additional_kwargs: Map::new(),
@@ -252,6 +264,20 @@ impl Message {
             Self::Ai(m) => Some(&m.response_metadata),
             Self::Tool(m) => Some(&m.response_metadata),
             Self::Remove(_) => None,
+        }
+    }
+
+    /// Whether LangChain's `content` is a list (possibly empty) rather than a
+    /// string: always for human and AI messages, for system and tool
+    /// messages when built from blocks.
+    pub fn is_list_content(&self) -> bool {
+        match self {
+            Self::System { content_blocks, list_content, .. } => {
+                *list_content || !content_blocks.is_empty()
+            }
+            Self::Tool(m) => m.is_multimodal(),
+            Self::Human { .. } | Self::Ai(_) => true,
+            Self::Remove(_) => false,
         }
     }
 

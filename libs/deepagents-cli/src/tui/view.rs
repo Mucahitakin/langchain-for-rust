@@ -2059,7 +2059,43 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         Some(Modal::AuthManager(manager)) => {
             let g = app.glyphs;
             let width = usize::from(area.width.min(80).saturating_sub(4)).max(1);
-            if let Some((provider, extra)) = &manager.install {
+            if let Some(codex) = &manager.codex {
+                // Python's `CodexAuthScreen` and `CodexSignedInScreen`.
+                let (title, body, help) = match codex {
+                    crate::tui::app::CodexScreen::SignIn { url, expanded, .. } => {
+                        let mut body = vec![
+                            Line::from(
+                                "Authorize Deep Agents to call ChatGPT Codex models on your \
+                                 behalf. We will open your default browser to openai.com to sign \
+                                 in.",
+                            ),
+                            Line::default(),
+                            Line::from(codex.status_text()),
+                        ];
+                        // Python's collapsed "Browser URL" `Collapsible`.
+                        body.push(Line::default());
+                        let symbol =
+                            if *expanded { g.disclosure_expanded } else { g.disclosure_collapsed };
+                        body.push(Line::styled(format!("{symbol} Browser URL"), theme::dim()));
+                        if *expanded && let Some(url) = url {
+                            body.push(Line::styled(
+                                url.clone(),
+                                theme::fg(theme::primary()).add_modifier(Modifier::UNDERLINED),
+                            ));
+                        }
+                        let help =
+                            format!("Esc cancel {} a browser window will open shortly", g.bullet);
+                        ("Sign in with ChatGPT", body, help)
+                    }
+                    crate::tui::app::CodexScreen::SignedIn(_) => {
+                        let help =
+                            format!("S sign out {b} R sign in again {b} Esc close", b = g.bullet);
+                        ("ChatGPT sign-in", vec![Line::from(codex.status_text())], help)
+                    }
+                };
+                let body = crate::tui::text::wrap_lines(&body, width.min(76), &[]);
+                modal_panel(area, frame.buffer_mut(), title, body, &help, g, 80);
+            } else if let Some((provider, extra)) = &manager.install {
                 let label = crate::auth_ui::builtin_display_name(provider);
                 let package = crate::auth_ui::provider_package_name(provider)
                     .unwrap_or_else(|| extra.clone());
@@ -2104,8 +2140,12 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
                                 crate::auth_ui::AuthState::Stored => {
                                     theme::fg(theme::success()).add_modifier(Modifier::BOLD)
                                 }
-                                crate::auth_ui::AuthState::Missing => {
+                                crate::auth_ui::AuthState::Missing
+                                | crate::auth_ui::AuthState::Codex { configured: false, .. } => {
                                     theme::fg(theme::warning()).add_modifier(Modifier::BOLD)
+                                }
+                                crate::auth_ui::AuthState::Codex { configured: true, .. } => {
+                                    theme::fg(theme::success()).add_modifier(Modifier::BOLD)
                                 }
                                 _ => theme::fg(theme::muted()),
                             };

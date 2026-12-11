@@ -403,7 +403,9 @@ fn user_block(block: &ContentBlock) -> Result<Value> {
 
 fn content_value(blocks: &[ContentBlock]) -> Result<Value> {
     match blocks {
-        [] => Ok(Value::String(String::new())),
+        // No blocks is the empty list (`Message::human("")` is one empty text
+        // block, the empty string).
+        [] => Ok(Value::Array(Vec::new())),
         [ContentBlock::Text { text, annotations, extras, .. }]
             if annotations.is_empty() && extras.is_empty() =>
         {
@@ -449,10 +451,11 @@ fn ai_content(blocks: &[ContentBlock]) -> Result<Value> {
 fn message_to_dict(message: &Message) -> Result<Value> {
     Ok(match message {
         Message::System { content, content_blocks, .. } => {
-            let content = if content_blocks.is_empty() {
-                Value::String(content.clone())
+            // `message.content` as it is: a list (`[]` included) stays one.
+            let content = if message.is_list_content() {
+                Value::Array(content_blocks.iter().map(user_block).collect::<Result<_>>()?)
             } else {
-                content_value(content_blocks)?
+                Value::String(content.clone())
             };
             json!({"content": content, "role": "system"})
         }
@@ -503,14 +506,16 @@ fn message_to_dict(message: &Message) -> Result<Value> {
             dict
         }
         Message::Tool(tool) => {
-            let content = if tool.content_blocks.is_empty() {
-                Value::String(tool.content.clone())
-            } else {
-                match content_value(&tool.content_blocks)? {
-                    Value::Array(items) => Value::Array(
-                        items
-                            .into_iter()
-                            .map(|item| match (&item.get("type"), item.get("text")) {
+            // `message.content` as it is (a list, `[]` included, stays one),
+            // text blocks narrowed to `type` and `text`.
+            let content = if tool.is_multimodal() {
+                Value::Array(
+                    tool.content_blocks
+                        .iter()
+                        .map(user_block)
+                        .map(|item| {
+                            let item = item?;
+                            Ok(match (&item.get("type"), item.get("text")) {
                                 (Some(Value::String(t)), Some(Value::String(text)))
                                     if t == "text" =>
                                 {
@@ -518,10 +523,11 @@ fn message_to_dict(message: &Message) -> Result<Value> {
                                 }
                                 _ => item,
                             })
-                            .collect(),
-                    ),
-                    other => other,
-                }
+                        })
+                        .collect::<Result<_>>()?,
+                )
+            } else {
+                Value::String(tool.content.clone())
             };
             json!({"content": content, "role": "tool", "tool_call_id": tool.tool_call_id})
         }
@@ -1391,6 +1397,26 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn system_and_tool_send_an_empty_list_as_a_list() {
+        let tool = langchain_core::ToolMessage::new("c", "t", "");
+        let cases = [
+            (Message::system(""), json!("")),
+            (Message::system_blocks(Vec::new()), json!([])),
+            (
+                Message::system_blocks(vec![ContentBlock::text("x")]),
+                json!([{"type": "text", "text": "x"}]),
+            ),
+            (Message::Tool(tool.clone()), json!("")),
+            (Message::Tool(tool.with_blocks(Vec::new())), json!([])),
+            (Message::human(""), json!("")),
+            (Message::human_blocks(Vec::new()), json!([])),
+        ];
+        for (message, content) in cases {
+            assert_eq!(message_to_dict(&message).unwrap()["content"], content, "{message:?}");
+        }
+    }
 
     #[test]
     fn makes_request_ids() {

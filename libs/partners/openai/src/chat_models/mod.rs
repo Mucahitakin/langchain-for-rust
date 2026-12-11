@@ -4,6 +4,8 @@ mod request;
 mod response;
 pub(crate) mod responses;
 mod stream;
+#[cfg(feature = "tiktoken")]
+mod tokens;
 mod typed_content;
 
 use std::borrow::Cow;
@@ -56,7 +58,15 @@ pub struct ChatOpenAi {
     include_response_headers: bool,
     /// `BaseChatOpenAI`'s `stream_chunk_timeout`; `None` turns it off.
     stream_chunk_timeout: Option<std::time::Duration>,
+    /// LangChain's `tiktoken_model_name`.
+    tiktoken_model_name: Option<String>,
+    /// LangChain's `custom_get_token_ids`.
+    custom_get_token_ids: Option<TokenIdsFn>,
 }
+
+/// A tokenizer replacing tiktoken in [`ChatOpenAi::get_token_ids`],
+/// LangChain's `custom_get_token_ids`.
+pub type TokenIdsFn = std::sync::Arc<dyn Fn(&str) -> Vec<u32> + Send + Sync>;
 
 /// Body fields of `BaseChatOpenAI` settings that are not sent: they choose
 /// how requests are made.
@@ -145,6 +155,8 @@ impl ChatOpenAi {
             } else {
                 None
             },
+            tiktoken_model_name: None,
+            custom_get_token_ids: None,
         }
     }
 
@@ -432,6 +444,89 @@ impl ChatOpenAi {
         responses::request::payload(&parts)
     }
 
+    /// LangChain's `tiktoken_model_name`: the model name whose tiktoken
+    /// encoding and message format token counts use instead of the model's
+    /// own, for names tiktoken does not know (such as Azure deployments).
+    #[must_use]
+    pub fn with_tiktoken_model_name(mut self, name: impl Into<String>) -> Self {
+        self.tiktoken_model_name = Some(name.into());
+        self
+    }
+
+    /// LangChain's `custom_get_token_ids`: the tokenizer
+    /// [`get_token_ids`](Self::get_token_ids) uses instead of tiktoken.
+    #[must_use]
+    pub fn with_custom_get_token_ids(mut self, tokenizer: TokenIdsFn) -> Self {
+        self.custom_get_token_ids = Some(tokenizer);
+        self
+    }
+
+    /// The model name token counts use, `_get_encoding_model`'s.
+    fn encoding_model(&self) -> &str {
+        self.tiktoken_model_name.as_deref().unwrap_or(&self.model)
+    }
+
+    /// The tokens of `text`, LangChain's `get_token_ids`: the custom
+    /// tokenizer's, or else tiktoken's for the model (the model name's
+    /// encoding, else `o200k_base` for `gpt-4o`, `gpt-4.1`, `gpt-5` and
+    /// `gpt-6` models and `cl100k_base` for others).
+    ///
+    /// # Errors
+    ///
+    /// Text with a special token such as `<|endoftext|>`, which tiktoken
+    /// refuses.
+    #[cfg(feature = "tiktoken")]
+    pub fn get_token_ids(&self, text: &str) -> Result<Vec<u32>> {
+        if let Some(custom) = &self.custom_get_token_ids {
+            return Ok(custom(text));
+        }
+        tokens::encode(tokens::encoding_for_model(self.encoding_model())?, text)
+    }
+
+    /// The number of tokens of `text`, LangChain's `get_num_tokens`.
+    ///
+    /// # Errors
+    ///
+    /// As [`get_token_ids`](Self::get_token_ids).
+    #[cfg(feature = "tiktoken")]
+    pub fn get_num_tokens(&self, text: &str) -> Result<usize> {
+        self.get_token_ids(text).map(|ids| ids.len())
+    }
+
+    /// LangChain's `get_num_tokens_from_messages(messages, tools,
+    /// allow_fetching_images=...)`: OpenAI's per-message formula over the
+    /// messages as Chat Completions receives them, with tiktoken. Tool
+    /// schemas are not counted (with LangChain's warning); tool call names
+    /// and arguments are. An image costs 85 tokens at `detail: "low"`,
+    /// else is sized (fetched through an SSRF-safe client when
+    /// `allow_fetching_images`, failures ignored, or decoded from a
+    /// `data:image` URL) and counted by OpenAI's tiling rule. Files are not
+    /// counted, with a warning. The custom tokenizer is not used, as in
+    /// LangChain.
+    ///
+    /// # Errors
+    ///
+    /// Models other than `gpt-3.5-turbo…`, `gpt-4…`, `gpt-5…`, `gpt-6…`,
+    /// `o1…`, `o3…` and `o4…`; content blocks LangChain does not count
+    /// (such as audio); text with a special token; an inline image that
+    /// cannot be read.
+    #[cfg(feature = "tiktoken")]
+    pub async fn get_num_tokens_from_messages_with(
+        &self,
+        messages: &[langchain_core::Message],
+        tools: Option<&[langchain_core::tools::ToolDefinition]>,
+        allow_fetching_images: bool,
+    ) -> Result<u64> {
+        if tools.is_some() {
+            tracing::warn!("Counting tokens in tool schemas is not yet supported. Ignoring tools.");
+        }
+        let dicts = messages
+            .iter()
+            .map(|m| request::message_dict(m, &self.compat))
+            .collect::<Result<Vec<_>>>()?;
+        tokens::count_message_dicts(self.encoding_model(), &dicts, allow_fetching_images).await
+    }
+
     /// Replaces the model's [profile](ChatModel::profile), LangChain's
     /// `profile=` argument. Without it, the profile is OpenAI's data for the
     /// model name, with `mid_conversation_tools` off since requests go
@@ -593,6 +688,17 @@ impl ChatModel for ChatOpenAi {
         self.compat.media_types.contains(&media_type)
     }
 
+    /// [`get_num_tokens_from_messages_with`](Self::get_num_tokens_from_messages_with),
+    /// images fetched.
+    #[cfg(feature = "tiktoken")]
+    async fn get_num_tokens_from_messages(
+        &self,
+        messages: &[langchain_core::Message],
+        tools: Option<&[langchain_core::tools::ToolDefinition]>,
+    ) -> Result<u64> {
+        self.get_num_tokens_from_messages_with(messages, tools, true).await
+    }
+
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
         if self.routing(request)? {
             let payload = self.responses_payload(request, false)?;
@@ -634,6 +740,24 @@ impl ChatModel for ChatOpenAi {
         let (events, headers) = self.open_events(&self.http, path, &body).await?;
         let max = self.http.max_response_bytes();
         let decoder = Decoder::new(self.compat, max);
+        Ok(chunk_stream(events, WithHeaders { decoder, headers }))
+    }
+}
+
+impl ChatOpenAi {
+    /// A streamed Responses API request whose payload `edit` changes
+    /// before it is sent, for models built on this one.
+    pub(crate) async fn stream_responses_with(
+        &self,
+        request: &ChatRequest,
+        edit: impl FnOnce(&mut Map<String, Value>),
+    ) -> Result<ChunkStream> {
+        let mut payload = self.responses_payload(request, true)?;
+        edit(&mut payload);
+        let http = self.responses_http.as_ref().unwrap_or(&self.http);
+        let (events, headers) = self.open_events(http, &self.responses_path, &payload).await?;
+        let decoder =
+            responses::stream::Decoder::new(self.compat.provider, request.output_schema.is_some());
         Ok(chunk_stream(events, WithHeaders { decoder, headers }))
     }
 }

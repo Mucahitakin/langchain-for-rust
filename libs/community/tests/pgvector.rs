@@ -29,7 +29,7 @@ fn url() -> Option<String> {
     url
 }
 
-/// Creates the `vector` extension once, before any test touches the
+/// Creates the `vector` extension and the shared tables once, before any test touches the
 /// database: on a fresh database, concurrent `CREATE EXTENSION IF NOT
 /// EXISTS` calls race (the v2 store, like Python's, takes no lock).
 async fn extension_ready(url: &str) {
@@ -39,11 +39,13 @@ async fn extension_ready(url: &str) {
             let pool = connect_pool(url, &ConnectOptions::default().with_max_connections(1))
                 .await
                 .unwrap();
-            PGVector::new(pool, Arc::new(HashEmbeddings::new(4)), PGVectorOptions::default())
-                .unwrap()
-                .create_vector_extension()
-                .await
-                .unwrap();
+            let setup =
+                PGVector::new(pool, Arc::new(HashEmbeddings::new(4)), PGVectorOptions::default())
+                    .unwrap();
+            setup.create_vector_extension().await.unwrap();
+            // The shared collection/embedding tables race the same way
+            // (Python's `create_all` takes no lock either).
+            setup.create_tables_if_not_exists().await.unwrap();
         })
         .await;
 }

@@ -476,7 +476,7 @@ impl From<RunOutput<AgentState>> for AgentOutcome {
 /// compiled graph Python's `create_agent` returns: `invoke` runs it with the
 /// default config (call it as `Runnable::invoke(&agent, input)`, since
 /// [`Agent::invoke`] takes messages and a config), and
-/// [`RunnableExt::batch`](langchain_core::runnables::RunnableExt::batch)
+/// [`Runnable::batch`](langchain_core::runnables::Runnable::batch)
 /// runs many inputs. [`Agent::with_config`] binds a config.
 impl langchain_core::runnables::Runnable for Agent {
     type Input = Input<AgentUpdate>;

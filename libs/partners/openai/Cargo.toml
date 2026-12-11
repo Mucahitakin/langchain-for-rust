@@ -11,11 +11,30 @@ publish.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 tracing.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "net", "sync", "io-util"] }
 langchain-core.workspace = true
 langchain-http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+base64 = "0.22"
+# ChatGPT OAuth: token expiry times, PKCE, `secrets`, the token endpoint
+# (all MIT OR Apache-2.0).
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = "0.3"
+reqwest.workspace = true
+sha2 = "0.11"
+url.workspace = true
+uuid = { version = "1", features = ["v4"] }
+# Image sizes for token counts, as Pillow reads them.
+imagesize = { version = "0.14", optional = true }
+# BPE ranks compiled into the crate; nothing is downloaded.
+tiktoken-rs = { version = "0.12", optional = true }
+
+[features]
+default = ["tiktoken"]
+# `get_num_tokens_from_messages` and `get_token_ids` with tiktoken, as
+# langchain-openai counts.
+tiktoken = ["dep:tiktoken-rs", "dep:imagesize"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

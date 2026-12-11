@@ -27,6 +27,66 @@ pub struct AuthManager {
     pub index: usize,
     /// Python's `InstallProviderConfirmScreen`: provider and extra.
     pub install: Option<(String, String)>,
+    /// Python's `CodexAuthScreen` or `CodexSignedInScreen` over the list.
+    pub codex: Option<CodexScreen>,
+}
+
+/// The ChatGPT sign-in screens of `openai_codex`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexScreen {
+    /// Python's `CodexAuthScreen`: the browser sign-in in progress, with
+    /// the authorize URL once known and whether a browser opened.
+    SignIn {
+        /// The authorize URL.
+        url: Option<String>,
+        /// A browser was opened.
+        opened: bool,
+        /// The "Browser URL" disclosure is open: collapsed at first,
+        /// opened when no browser started; Enter or Space toggles it.
+        expanded: bool,
+    },
+    /// Python's `CodexSignedInScreen`.
+    SignedIn(crate::openai_codex::CodexAuthStatus),
+}
+
+impl CodexScreen {
+    /// The status line of the sign-in screen.
+    pub fn status_text(&self) -> String {
+        match self {
+            Self::SignIn { url: None, .. } => "Preparing OAuth flow...".into(),
+            Self::SignIn { opened: true, .. } => "Waiting for you to finish signing in...".into(),
+            Self::SignIn { opened: false, .. } => {
+                "Could not launch a browser \u{2014} open this URL manually:".into()
+            }
+            Self::SignedIn(status) => match (&status.plan_type, &status.account_id) {
+                (Some(plan), Some(account)) => {
+                    format!("Signed in to ChatGPT ({plan}) as account {account}.")
+                }
+                (Some(plan), None) => format!("Signed in to ChatGPT ({plan})."),
+                _ => "Signed in to ChatGPT.".into(),
+            },
+        }
+    }
+}
+
+/// The ChatGPT sign-in's progress.
+#[derive(Debug, Clone)]
+pub enum CodexEvent {
+    /// The authorize URL, and whether a browser was opened.
+    Url {
+        /// The URL.
+        url: String,
+        /// A browser opened.
+        opened: bool,
+    },
+    /// The sign-in ended.
+    Finished(
+        Result<crate::openai_codex::CodexAuthStatus, langchain_openai::chatgpt_oauth::OAuthError>,
+    ),
+    /// The stored sign-in, for the signed-in screen.
+    Status(crate::openai_codex::CodexAuthStatus),
+    /// Signed out: whether a token was removed.
+    LoggedOut(Result<bool, String>),
 }
 
 /// The focusable fields of the prompt.
@@ -198,9 +258,11 @@ impl App {
                         warning,
                         index: 0,
                         install: None,
+                        codex: None,
                     }));
                 }
             }
+            Background::Codex(event) => return self.on_codex_event(event),
             Background::AuthProbed { provider, env_var, origin, probe } => {
                 self.auth_prompt = Some(AuthPrompt::new(provider, env_var, probe, origin));
             }
@@ -449,7 +511,103 @@ impl App {
     }
 
     /// The manager's keys (and its install confirmation).
+    /// The ChatGPT sign-in's progress, Python's `CodexAuthScreen` and
+    /// `_on_codex_signed_in_closed`.
+    fn on_codex_event(&mut self, event: CodexEvent) -> Vec<Effect> {
+        let Some(manager) = self.manager() else { return Vec::new() };
+        match event {
+            CodexEvent::Url { url, opened } => {
+                if let Some(CodexScreen::SignIn { expanded, .. }) = manager.codex {
+                    let expanded = expanded || !opened;
+                    manager.codex = Some(CodexScreen::SignIn { url: Some(url), opened, expanded });
+                }
+                Vec::new()
+            }
+            CodexEvent::Finished(result) => {
+                if !matches!(manager.codex, Some(CodexScreen::SignIn { .. })) {
+                    return Vec::new();
+                }
+                manager.codex = None;
+                match result {
+                    Ok(status) => {
+                        let detail = match &status.plan_type {
+                            Some(plan) => format!("Signed in to ChatGPT ({plan})."),
+                            None => "Signed in to ChatGPT.".into(),
+                        };
+                        self.notify(detail, Severity::Information, 5);
+                    }
+                    Err(langchain_openai::chatgpt_oauth::OAuthError::Cancelled(_)) => {
+                        self.notify("Sign-in cancelled.", Severity::Information, 5);
+                    }
+                    Err(error) => {
+                        let detail = error.to_string();
+                        let detail =
+                            if detail.is_empty() { "Sign-in failed.".into() } else { detail };
+                        tracing::warn!("ChatGPT OAuth sign-in failed: {detail}");
+                        self.notify(format!("Sign-in failed: {detail}"), Severity::Error, 5);
+                    }
+                }
+                vec![Effect::LoadAuthRows]
+            }
+            CodexEvent::Status(status) => {
+                manager.codex = Some(CodexScreen::SignedIn(status));
+                Vec::new()
+            }
+            CodexEvent::LoggedOut(result) => {
+                manager.codex = None;
+                match result {
+                    Ok(true) => self.notify("Signed out of ChatGPT.", Severity::Information, 5),
+                    Ok(false) => {}
+                    Err(error) => {
+                        self.notify(format!("Could not sign out: {error}"), Severity::Error, 5);
+                    }
+                }
+                vec![Effect::LoadAuthRows]
+            }
+        }
+    }
+
+    /// Keys of the ChatGPT screens: Esc (or Ctrl+C) cancels the sign-in;
+    /// on the signed-in screen S signs out, R signs in again, Esc closes.
+    fn codex_screen_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(manager) = self.manager() else { return Vec::new() };
+        let ctrl_c =
+            key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+        match &manager.codex {
+            Some(CodexScreen::SignIn { .. })
+                if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) =>
+            {
+                if let Some(CodexScreen::SignIn { expanded, .. }) = &mut manager.codex {
+                    *expanded = !*expanded;
+                }
+                Vec::new()
+            }
+            Some(CodexScreen::SignIn { .. }) if key.code == KeyCode::Esc || ctrl_c => {
+                manager.codex = None;
+                self.notify("Sign-in cancelled.", Severity::Information, 5);
+                vec![Effect::CodexLoginCancel, Effect::LoadAuthRows]
+            }
+            Some(CodexScreen::SignedIn(_)) => match key.code {
+                KeyCode::Char('s' | 'S') => vec![Effect::CodexLogout],
+                KeyCode::Char('r' | 'R') => {
+                    manager.codex =
+                        Some(CodexScreen::SignIn { url: None, opened: false, expanded: false });
+                    vec![Effect::CodexLogin]
+                }
+                KeyCode::Esc => {
+                    manager.codex = None;
+                    vec![Effect::LoadAuthRows]
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
     pub(super) fn auth_manager_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if self.manager().is_some_and(|m| m.codex.is_some()) {
+            return self.codex_screen_key(key);
+        }
         let Some(manager) = self.manager() else { return Vec::new() };
         if let Some((_, extra)) = &manager.install {
             match key.code {
@@ -486,6 +644,16 @@ impl App {
                 if let Some(extra) = row.extra {
                     manager.install = Some((row.provider, extra));
                     return Vec::new();
+                }
+                if row.provider == crate::auth::CODEX_PROVIDER {
+                    // Python's `_open_codex_screen`: an OAuth browser flow,
+                    // not a key prompt.
+                    if row.state.as_ref().is_some_and(crate::auth_ui::AuthState::configured) {
+                        return vec![Effect::CodexStatus];
+                    }
+                    manager.codex =
+                        Some(CodexScreen::SignIn { url: None, opened: false, expanded: false });
+                    return vec![Effect::CodexLogin];
                 }
                 return vec![Effect::ProbeAuth {
                     env_var: None,

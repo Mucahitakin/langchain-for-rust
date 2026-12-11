@@ -358,13 +358,15 @@ pub(crate) fn input(
         match message {
             Message::Ai(reply) => assistant(reply, store, &mut items)?,
             Message::Tool(result) => items.push(tool_output(result, compat)?),
-            Message::System { content, content_blocks, additional_kwargs, .. } => {
+            Message::System {
+                content, content_blocks, list_content, additional_kwargs, ..
+            } => {
                 let role = additional_kwargs
                     .get("__openai_role__")
                     .and_then(Value::as_str)
                     .unwrap_or("system")
                     .to_owned();
-                if content_blocks.is_empty() {
+                if content_blocks.is_empty() && !list_content {
                     items.push(json!({"content": content, "role": role, "type": "message"}));
                 } else {
                     user_or_system(content_blocks, &role, true, compat, &mut items)?;

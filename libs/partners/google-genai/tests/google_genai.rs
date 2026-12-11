@@ -4,7 +4,7 @@
 
 use futures::StreamExt;
 use langchain_core::language_models::{ToolChoice, collect_stream};
-use langchain_core::messages::{DataContent, PlainTextContent};
+use langchain_core::messages::{AiMessageChunk, DataContent, PlainTextContent};
 use langchain_core::tools::ToolDefinition;
 use langchain_core::utils::OutputSchema;
 use langchain_core::*;
@@ -83,6 +83,11 @@ async fn sends_a_tool_conversation_and_replays_signatures() {
         {"functionCall": {"name": "t", "args": [1], "id": "given"}}
     ]);
     let (server, model) = serve(GENERATE, reply(parts, "STOP")).await;
+    Mock::given(method("GET"))
+        .and(path("/a.JPG"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(&b"JPG"[..]))
+        .mount(&server)
+        .await;
 
     let earlier = AiMessage {
         content: vec![
@@ -106,7 +111,7 @@ async fn sends_a_tool_conversation_and_replays_signatures() {
             content: vec![
                 ContentBlock::text("look"),
                 ContentBlock::image_base64("image/png", "AAA"),
-                ContentBlock::image_url("https://x.test/a.JPG?s=1"),
+                ContentBlock::image_url(format!("{}/a.JPG?s=1", server.uri())),
             ],
             name: None,
             additional_kwargs: Default::default(),
@@ -131,7 +136,7 @@ async fn sends_a_tool_conversation_and_replays_signatures() {
                 {"role": "user", "parts": [
                     {"text": "look"},
                     {"inlineData": {"mimeType": "image/png", "data": "AAA"}},
-                    {"fileData": {"mimeType": "image/jpeg", "fileUri": "https://x.test/a.JPG?s=1"}}
+                    {"inlineData": {"mimeType": "image/jpeg", "data": "SlBH"}}
                 ]},
                 {"role": "model", "parts": [
                     {"text": "a"},
@@ -404,7 +409,8 @@ async fn embeds_in_order_across_batches() {
     let vectors = embeddings.embed_documents(&texts).await.unwrap();
     assert_eq!(vectors.len(), 250);
     assert!(vectors.iter().enumerate().all(|(i, v)| v == &[i as f32]));
-    let sizes: Vec<_> = server
+    // Batches may arrive in any order: each holds its own run of texts.
+    let mut batches: Vec<Vec<u32>> = server
         .received_requests()
         .await
         .unwrap()
@@ -412,10 +418,18 @@ async fn embeds_in_order_across_batches() {
         .map(|r| {
             let body: Value = r.body_json().unwrap();
             assert_eq!(body["requests"][0]["taskType"], "RETRIEVAL_DOCUMENT");
-            body["requests"].as_array().unwrap().len()
+            body["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["content"]["parts"][0]["text"].as_str().unwrap().parse().unwrap())
+                .collect()
         })
         .collect();
-    assert_eq!(sizes, [100, 100, 50]);
+    batches.sort_by_key(|batch| batch[0]);
+    let expected: Vec<Vec<u32>> =
+        vec![(0..100).collect(), (100..200).collect(), (200..250).collect()];
+    assert_eq!(batches, expected);
 
     assert_eq!(embeddings.embed_query("7").await.unwrap(), [1007.0]);
     let clustering = embeddings.clone().with_task_type(TaskType::Clustering);
@@ -467,10 +481,13 @@ async fn a_multimodal_result_sends_its_media_before_the_function_response() {
     );
 }
 
-fn media_blocks() -> Vec<ContentBlock> {
+fn media_blocks(base: &str) -> Vec<ContentBlock> {
     vec![
-        ContentBlock::image_url("https://x.test/a.png"),
-        ContentBlock::image_url("data:image/png;base64,AAAA"),
+        ContentBlock::image_url(format!("{base}/a.png")),
+        // A Chat Completions block: `data:` URLs are only read there.
+        ContentBlock::try_from(json!({"type": "image_url",
+                                      "image_url": {"url": "data:image/png;base64,AAAA"}}))
+        .unwrap(),
         ContentBlock::Image(DataContent {
             base64: Some("iVBORw0KGgoAAAA".into()),
             ..Default::default()
@@ -483,18 +500,26 @@ fn media_blocks() -> Vec<ContentBlock> {
         ContentBlock::Video(DataContent::from_url("https://www.youtube.com/watch?v=x")),
         ContentBlock::File(DataContent::from_base64("application/pdf", "JVBE")),
         ContentBlock::File(DataContent::from_file_id("files/abc")),
-        ContentBlock::File(DataContent::from_url("https://x.test/doc.pdf")),
+        ContentBlock::File(DataContent::from_url(format!("{base}/doc.pdf"))),
     ]
 }
 
 #[tokio::test]
 async fn data_blocks_go_as_inline_and_file_data_in_user_messages_and_tool_results() {
     let (server, model) = serve(GENERATE, reply(json!([{"text": "ok"}]), "STOP")).await;
+    // LangChain downloads URLs Gemini does not fetch itself and inlines them.
+    for (at, bytes) in [("/a.png", &b"PNG"[..]), ("/doc.pdf", &b"%PDF-"[..])] {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .mount(&server)
+            .await;
+    }
     let call =
         ToolCall { extras: Default::default(), id: "c1".into(), name: "t".into(), args: json!({}) };
-    let result = ToolMessage::new("c1", "t", "").with_blocks(media_blocks());
+    let result = ToolMessage::new("c1", "t", "").with_blocks(media_blocks(&server.uri()));
     let request = ChatRequest::new(vec![
-        Message::human_blocks(media_blocks()),
+        Message::human_blocks(media_blocks(&server.uri())),
         Message::Ai(AiMessage {
             content: vec![ContentBlock::ToolCall(call)],
             ..AiMessage::default()
@@ -504,7 +529,7 @@ async fn data_blocks_go_as_inline_and_file_data_in_user_messages_and_tool_result
     model.generate(&request).await.unwrap();
     let body = sent(&server).await;
     let expected = json!([
-        {"fileData": {"mimeType": "image/png", "fileUri": "https://x.test/a.png"}},
+        {"inlineData": {"mimeType": "image/png", "data": "UE5H"}},
         {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
         {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgoAAAA"}},
         {"fileData": {"fileUri": "https://generativelanguage.googleapis.com/v1beta/files/f1"}},
@@ -513,7 +538,7 @@ async fn data_blocks_go_as_inline_and_file_data_in_user_messages_and_tool_result
         {"fileData": {"fileUri": "https://www.youtube.com/watch?v=x"}},
         {"inlineData": {"mimeType": "application/pdf", "data": "JVBE"}},
         {"fileData": {"mimeType": "application/octet-stream", "fileUri": "files/abc"}},
-        {"fileData": {"mimeType": "application/pdf", "fileUri": "https://x.test/doc.pdf"}},
+        {"inlineData": {"mimeType": "application/pdf", "data": "JVBERi0="}},
     ]);
     assert_eq!(body["contents"][0]["parts"], expected);
     let mut tool = expected.as_array().unwrap().clone();
@@ -533,6 +558,54 @@ async fn data_blocks_without_a_usable_source_fail_before_sending() {
         assert!(error.contains("must contain 'url', 'base64'"), "{error}");
     }
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn only_chat_completions_image_blocks_take_data_urls() {
+    let (server, model) = serve(GENERATE, reply(json!([{"text": "ok"}]), "STOP")).await;
+    Mock::given(method("GET"))
+        .and(path("/b.gif"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(&b"GIF89a"[..]))
+        .mount(&server)
+        .await;
+    // A v1 block's URL is fetched (`requests.get`), which a `data:` URL is not.
+    let v1 = ContentBlock::image_url("data:image/png;base64,AAAA");
+    let request = ChatRequest::new(vec![Message::human_blocks(vec![v1])]);
+    let error = model.generate(&request).await.unwrap_err().to_string();
+    assert!(error.contains("No connection adapters were found for 'data:image/png"), "{error}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let block = |url: String| {
+        ContentBlock::try_from(json!({"type": "image_url", "image_url": {"url": url}})).unwrap()
+    };
+    let blocks = vec![
+        block(format!("{}/b.gif", server.uri())),
+        // `extras["signature"]` is the part's thought signature.
+        ContentBlock::try_from(json!({"type": "image_url", "image_url": {"url": "gs://b/c.png"},
+                                      "extras": {"signature": "c2ln"}}))
+        .unwrap(),
+        ContentBlock::try_from(
+            json!({"type": "image_url", "image_url": "data:image/jpeg;base64,/9j/"}),
+        )
+        .unwrap(),
+    ];
+    model.generate(&ChatRequest::new(vec![Message::human_blocks(blocks)])).await.unwrap();
+    let body = sent(&server).await;
+    assert_eq!(
+        body["contents"][0]["parts"],
+        json!([
+            {"inlineData": {"mimeType": "image/gif", "data": "R0lGODlh"}},
+            {"fileData": {"mimeType": "image/png", "fileUri": "gs://b/c.png"},
+             "thoughtSignature": "c2ln"},
+            {"inlineData": {"mimeType": "image/jpeg", "data": "/9j/"}},
+        ])
+    );
+    let bad = block("not a url".into());
+    let error = model
+        .generate(&ChatRequest::new(vec![Message::human_blocks(vec![bad])]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Instead got 'not a url'."), "{error}");
 }
 
 #[tokio::test]
@@ -846,4 +919,58 @@ async fn function_responses_are_langchain_payloads() {
         body["contents"][2]["parts"][0]["functionResponse"]["response"],
         json!({"output": r##"[{"type": "text", "text": "s", "extras": {"$ref": "#/x"}}]"##})
     );
+}
+
+#[tokio::test]
+async fn a_lower_final_prompt_count_is_the_streamed_input_like_python() {
+    // Gemini 2.0 reports a lower running prompt count in its last chunk;
+    // Python sends a negative input increment, so the sum is that count.
+    let mut first = fragment(json!([{"text": "a"}]), None);
+    first["usageMetadata"] =
+        json!({"promptTokenCount": 12, "candidatesTokenCount": 1, "totalTokenCount": 13});
+    let mut last = fragment(json!([{"text": "b"}]), Some("STOP"));
+    last["usageMetadata"] =
+        json!({"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12});
+    let server = MockServer::start().await;
+    Mock::given(path(STREAM)).respond_with(sse(&[first, last])).mount(&server).await;
+    let model =
+        ChatGoogleGenerativeAi::with_config("m", &KEY.into(), HttpConfig::new(server.uri()))
+            .unwrap();
+    let request = ChatRequest::new(vec![Message::human("h")]);
+    let chunks: Vec<AiMessageChunk> =
+        model.stream(&request).await.unwrap().map(Result::unwrap).collect().await;
+    assert_eq!(chunks[1].usage_decrease.as_ref().map(|d| d.input_tokens), Some(2));
+    let reply = collect_stream(model.stream(&request).await.unwrap()).await.unwrap();
+    let usage = reply.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens, usage.total_tokens), (10, 2, 13));
+}
+
+#[tokio::test]
+async fn counts_tokens_with_the_count_tokens_api() {
+    let (server, model) = serve(
+        "/models/m:countTokens",
+        ResponseTemplate::new(200).set_body_json(json!({"totalTokens": 4})),
+    )
+    .await;
+    assert_eq!(model.get_num_tokens("Hello, world!").await.unwrap(), 4);
+    assert_eq!(sent(&server).await, json!({"contents": [{"parts": [{"text": "Hello, world!"}]}]}));
+    // Messages: one call per message, with its buffer string.
+    let messages = [Message::system("Be brief."), Message::human("Hi"), Message::ai("Hello")];
+    assert_eq!(model.get_num_tokens_from_messages(&messages, None).await.unwrap(), 12);
+    let texts: Vec<Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .skip(1)
+        .map(|r| r.body_json::<Value>().unwrap()["contents"][0]["parts"][0]["text"].clone())
+        .collect();
+    assert_eq!(texts, [json!("System: Be brief."), json!("Human: Hi"), json!("AI: Hello")]);
+}
+
+#[tokio::test]
+async fn a_count_without_total_tokens_is_zero() {
+    let (_server, model) =
+        serve("/models/m:countTokens", ResponseTemplate::new(200).set_body_json(json!({}))).await;
+    assert_eq!(model.get_num_tokens("").await.unwrap(), 0);
 }

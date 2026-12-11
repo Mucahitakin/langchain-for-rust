@@ -62,7 +62,7 @@ impl<'t> PyMatch<'t> {
 
 /// Iterates matches like Python's `re.finditer` (3.7+): an empty match is
 /// allowed right after a non-empty one, but never twice at one position.
-fn python_matches<'t>(regex: &Regex, text: &'t str) -> Result<Vec<PyMatch<'t>>> {
+pub(crate) fn python_matches<'t>(regex: &Regex, text: &'t str) -> Result<Vec<PyMatch<'t>>> {
     let mut out = Vec::new();
     let mut pos = 0;
     let mut forbid_empty_at = None;

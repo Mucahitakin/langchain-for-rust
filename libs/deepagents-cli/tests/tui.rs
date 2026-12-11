@@ -2047,6 +2047,45 @@ fn auth_manager_saves_replaces_and_deletes_like_python() {
 }
 
 #[test]
+fn codex_sign_in_screen_shows_a_collapsible_browser_url() {
+    use deepagents_cli::tui::app::{CodexEvent, Modal};
+    on_main_stack(|| async {
+        let mut h = Harness::new("codex", vec![text("hello")]);
+        h.submit("/auth").await;
+        let Some(Modal::AuthManager(manager)) = &mut h.runtime.app.modal else {
+            panic!("no auth manager");
+        };
+        manager.index = manager.rows.iter().position(|r| r.provider == "openai_codex").unwrap();
+        // The sign-in effect is not run: no browser, no network.
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let effects = h.runtime.app.on_key(enter);
+        assert!(matches!(effects.as_slice(), [Effect::CodexLogin]), "{effects:?}");
+        let screen = h.screen();
+        assert!(screen.contains("Sign in with ChatGPT"), "{screen}");
+        assert!(screen.contains("Preparing OAuth flow..."), "{screen}");
+        assert!(screen.contains("\u{25b8} Browser URL"), "{screen}");
+        let url = "https://auth.example/authorize?x=1".to_owned();
+        let event = CodexEvent::Url { url: url.clone(), opened: true };
+        h.runtime.app.on_background(Background::Codex(event));
+        let screen = h.screen();
+        assert!(screen.contains("Waiting for you to finish signing in..."), "{screen}");
+        assert!(!screen.contains(&url), "{screen}");
+        h.runtime.app.on_key(enter);
+        let screen = h.screen();
+        assert!(screen.contains("\u{25be} Browser URL") && screen.contains(&url), "{screen}");
+        // Without a browser the section opens by itself.
+        h.runtime.app.on_key(enter);
+        let event = CodexEvent::Url { url: url.clone(), opened: false };
+        h.runtime.app.on_background(Background::Codex(event));
+        let screen = h.screen();
+        assert!(screen.contains("open this URL manually:") && screen.contains(&url), "{screen}");
+        let effects = h.runtime.app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(effects.first(), Some(Effect::CodexLoginCancel)), "{effects:?}");
+        assert!(h.screen().contains("Sign-in cancelled."), "{}", h.screen());
+    });
+}
+
+#[test]
 fn notification_enter_api_key_opens_the_auth_prompt_in_place() {
     use deepagents_cli::notifications::build_missing_tool_notification;
     on_main_stack(|| async {

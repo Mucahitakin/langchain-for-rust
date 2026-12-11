@@ -16,6 +16,8 @@ use langchain_http::{
 };
 use serde_json::{Map, Value, json};
 
+use super::session_token::VectorSessionToken;
+
 const PROVIDER: &str = "azure-cosmosdb";
 /// `http_constants.Versions.CurrentVersion`.
 const API_VERSION: &str = "2020-07-15";
@@ -291,20 +293,36 @@ impl CosmosClient {
     /// `SessionContainer.set_session_token`: only replies naming their
     /// container in `x-ms-alt-content-path` (document operations) update
     /// it.
-    fn update_session(&self, response: &RawResponse) {
-        let Some(tokens) = response.header("x-ms-session-token") else { return };
-        let Some(container) = response.header("x-ms-alt-content-path") else { return };
-        let Ok(mut guard) = self.session.lock() else { return };
-        let Some(containers) = guard.as_mut() else { return };
-        let map = containers.entry(container_key(container)).or_default();
-        for token in tokens.split(',') {
-            let Some((range, value)) = token.split_once(':') else { continue };
-            let lsn = |v: &str| v.split('#').nth(1).and_then(|n| n.parse::<i64>().ok());
-            let newer = map.get(range).is_none_or(|old| lsn(value) >= lsn(old));
-            if newer {
-                map.insert(range.to_owned(), value.to_owned());
-            }
+    fn update_session(&self, response: &RawResponse) -> Result<()> {
+        let Some(tokens) = response.header("x-ms-session-token") else { return Ok(()) };
+        let Some(container) = response.header("x-ms-alt-content-path") else { return Ok(()) };
+        // `parse_session_token`.
+        let mut parsed = Vec::new();
+        for pair in tokens.split(',').filter(|_| !tokens.is_empty()) {
+            let parts: Vec<&str> = pair.split(':').collect();
+            let [range, value] = parts.as_slice() else { continue };
+            let Some(token) = VectorSessionToken::create(value) else {
+                return Err(Error::Provider {
+                    provider: PROVIDER.into(),
+                    status: Some(500),
+                    message: format!("Could not parse the received session token: {value}"),
+                    retryable: false,
+                    retry_after: None,
+                });
+            };
+            parsed.push(((*range).to_owned(), token));
         }
+        let Ok(mut guard) = self.session.lock() else { return Ok(()) };
+        let Some(containers) = guard.as_mut() else { return Ok(()) };
+        let map = containers.entry(container_key(container)).or_default();
+        for (range, token) in parsed {
+            let merged = match map.get(&range).and_then(|old| VectorSessionToken::create(old)) {
+                Some(old) => token.merge(&old)?.session_token,
+                None => token.session_token,
+            };
+            map.insert(range, merged);
+        }
+        Ok(())
     }
 
     /// `SessionContainer.get_session_token` for a range, or (with no range)
@@ -335,7 +353,7 @@ impl CosmosClient {
             http = http.with_header(name, value)?;
         }
         let response = http.send_raw(method, path, body.map(|(ct, b)| (ct, b.into()))).await?;
-        self.update_session(&response);
+        self.update_session(&response)?;
         Ok(response)
     }
 
@@ -534,8 +552,11 @@ impl CosmosClient {
             return Ok(None);
         };
         let ranges = self.partition_key_ranges(container, false).await?;
+        // `_Range` and the routing map compare upper-cased keys.
+        let epk = epk.to_uppercase();
         let Some(range) = ranges.iter().find(|r| {
-            text(r, "minInclusive") <= epk.as_str() && epk.as_str() < text(r, "maxExclusive")
+            text(r, "minInclusive").to_uppercase() <= epk
+                && epk < text(r, "maxExclusive").to_uppercase()
         }) else {
             return Ok(None);
         };
@@ -550,10 +571,22 @@ impl CosmosClient {
         let Some(tokens) = guard.as_ref().and_then(|m| m.get(&container_key(container))) else {
             return Ok(None);
         };
-        let token = ids.iter().filter_map(|i| tokens.get(i)).fold(None, |merged, t| match merged {
-            None => Some(t.clone()),
-            Some(m) => Some(merge_session_tokens(&m, t)),
-        });
+        // `_resolve_partition_local_session_token`; a token that does not
+        // parse resolves to none.
+        let mut token: Option<String> = None;
+        for t in ids.iter().filter_map(|i| tokens.get(i)) {
+            token = Some(match token {
+                None => t.clone(),
+                Some(m) => {
+                    let (Some(a), Some(b)) =
+                        (VectorSessionToken::create(&m), VectorSessionToken::create(t))
+                    else {
+                        return Ok(None);
+                    };
+                    a.merge(&b)?.session_token
+                }
+            });
+        }
         Ok(token.map(|t| format!("{id}:{t}")))
     }
 
@@ -790,12 +823,6 @@ impl CosmosClient {
                 retry_after: None,
             });
         }
-        let distinct = info.get("distinctType").and_then(Value::as_str).unwrap_or("None");
-        if has_aggregates || distinct != "None" {
-            return Err(Error::InvalidInput(
-                "aggregate and DISTINCT cross-partition queries are not supported here".into(),
-            ));
-        }
         let query_ranges =
             plan.get("queryRanges").and_then(Value::as_array).cloned().unwrap_or_default();
         let rewritten = info.get("rewrittenQuery").and_then(Value::as_str).map(|q| {
@@ -933,17 +960,7 @@ impl CosmosClient {
             }
             out
         };
-        let mut items: Box<dyn Iterator<Item = Value>> = Box::new(items.into_iter());
-        if let Some(offset) = offset {
-            items = Box::new(items.skip(usize::try_from(offset).unwrap_or(usize::MAX)));
-        }
-        if let Some(top) = top {
-            items = Box::new(items.take(usize::try_from(top).unwrap_or(usize::MAX)));
-        }
-        if let Some(limit) = limit {
-            items = Box::new(items.take(usize::try_from(limit).unwrap_or(usize::MAX)));
-        }
-        Ok(items.collect())
+        super::pipeline::apply(items, &info)
     }
 
     /// `_HybridSearchContextAggregator._run_hybrid_search`.
@@ -1041,18 +1058,6 @@ fn is_gone(error: &Error) -> bool {
     matches!(error, Error::Provider { status: Some(410), message, .. } if message.starts_with("1002"))
 }
 
-/// `VectorSessionToken.merge`, kept to its outcome: the token of the
-/// higher version, then of the higher global LSN.
-fn merge_session_tokens(a: &str, b: &str) -> String {
-    let key = |t: &str| {
-        let mut parts = t.split('#');
-        let version = parts.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-        let lsn = parts.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-        (version, lsn)
-    };
-    if key(b) > key(a) { b.to_owned() } else { a.to_owned() }
-}
-
 /// MurmurHash3 x64 128 (`_murmurhash3_128`) with seed 0: the low and
 /// the high halves.
 pub(crate) fn murmurhash3_128(data: &[u8]) -> (u64, u64) {
@@ -1138,7 +1143,7 @@ fn epk_hash(bytes: &[u8]) -> String {
 }
 
 /// `PartitionKey._get_effective_partition_key_string` for V2 `Hash` and
-/// `MultiHash` definitions; `None` for V1 hashing (not ported).
+/// `MultiHash` definitions and V1 `Hash` ones; `None` for other kinds.
 pub(crate) fn effective_partition_key(definition: &Value, value: &Value) -> Option<String> {
     let components: Vec<Value> = match value {
         Value::Array(items) => items.clone(),
@@ -1167,8 +1172,144 @@ pub(crate) fn effective_partition_key(definition: &Value, value: &Value) -> Opti
             }
             Some(epk_hash(&bytes))
         }
+        "Hash" => Some(effective_partition_key_v1(&components)),
         _ => None,
     }
+}
+
+/// MurmurHash3 x86 32 (`murmurhash3_32`) with seed 0.
+pub(crate) fn murmurhash3_32(data: &[u8]) -> u32 {
+    const C1: u32 = 0xcc9e_2d51;
+    const C2: u32 = 0x1b87_3593;
+    let mut h1 = 0u32;
+    let (blocks, tail) = data.as_chunks::<4>();
+    for block in blocks {
+        let k1 = u32::from_le_bytes(*block).wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+        h1 ^= k1;
+        h1 = h1.rotate_left(13).wrapping_mul(5).wrapping_add(0xe654_6b64);
+    }
+    let mut k1 = 0u32;
+    for (i, byte) in tail.iter().enumerate() {
+        k1 ^= u32::from(*byte) << (8 * i);
+    }
+    if !tail.is_empty() {
+        h1 ^= k1.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let len = data.len() as u32;
+    h1 ^= len;
+    h1 ^= h1 >> 16;
+    h1 = h1.wrapping_mul(0x85eb_ca6b);
+    h1 ^= h1 >> 13;
+    h1 = h1.wrapping_mul(0xc2b2_ae35);
+    h1 ^ (h1 >> 16)
+}
+
+/// A JSON integer (not a bool) as Python's `int`.
+fn json_int(value: &Value) -> Option<i128> {
+    let Value::Number(n) = value else { return None };
+    n.as_i64().map(i128::from).or_else(|| n.as_u64().map(i128::from))
+}
+
+/// `_truncate_for_v1_hashing` after `_normalize_undefined_component`:
+/// strings to their first 100 characters, `{}` to Undefined.
+fn truncate_v1(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(s.chars().take(100).collect()),
+        other => other.clone(),
+    }
+}
+
+/// `_UInt64.encode_double_as_uint64`.
+fn encode_double_as_uint64(value: f64) -> u64 {
+    let bits = value.to_bits();
+    const MASK: u64 = 0x8000_0000_0000_0000;
+    if bits < MASK { bits ^ MASK } else { bits.wrapping_neg() }
+}
+
+/// `_write_for_binary_encoding_v1` of a number.
+fn write_number_v1(value: f64, out: &mut Vec<u8>) {
+    out.push(0x05);
+    let mut payload = encode_double_as_uint64(value);
+    out.push((payload >> 56) as u8);
+    payload <<= 8;
+    let mut byte_to_write = 0u8;
+    let mut first_iteration = true;
+    while payload != 0 {
+        if first_iteration {
+            first_iteration = false;
+        } else {
+            out.push(byte_to_write);
+        }
+        byte_to_write = ((payload >> 56) as u8) | 0x01;
+        payload <<= 7;
+    }
+    out.push(byte_to_write & 0xFE);
+}
+
+/// `_write_for_binary_encoding_v1` of a component; `None` writes nothing.
+#[allow(clippy::cast_precision_loss)]
+fn write_binary_v1(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Bool(b) => out.push(if *b { 0x03 } else { 0x02 }),
+        Value::Number(n) => {
+            let number = json_int(value).map_or_else(|| n.as_f64().unwrap_or(0.0), |i| i as f64);
+            write_number_v1(number, out);
+        }
+        Value::String(s) => {
+            out.push(0x08);
+            let bytes = s.as_bytes();
+            let short_string = bytes.len() <= 100;
+            let count = if short_string { bytes.len() } else { 101 };
+            out.extend(bytes[..count].iter().map(|b| b.wrapping_add(1)));
+            if short_string {
+                out.push(0x00);
+            }
+        }
+        Value::Object(map) if map.is_empty() => out.push(0x00),
+        _ => {}
+    }
+}
+
+/// `_get_effective_partition_key_for_hash_partitioning` (Hash V1): the
+/// MurmurHash3 32 of the components (integers as their `UInt32` float,
+/// strings ending in 0x00), then the hash and the components in the V1
+/// binary encoding, as lower-case hex.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn effective_partition_key_v1(components: &[Value]) -> String {
+    let truncated: Vec<Value> = components.iter().map(truncate_v1).collect();
+    let mut bytes = Vec::new();
+    for component in &truncated {
+        match component {
+            Value::Bool(true) => bytes.push(0x03),
+            Value::Bool(false) => bytes.push(0x02),
+            Value::Null => bytes.push(0x01),
+            Value::Object(map) if map.is_empty() => bytes.push(0x00),
+            Value::Number(n) => {
+                let number = match json_int(component) {
+                    // `float(int(_UInt32(component)))`.
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    Some(i) => f64::from(i as u32),
+                    None => n.as_f64().unwrap_or(0.0),
+                };
+                bytes.push(0x05);
+                bytes.extend_from_slice(&number.to_le_bytes());
+            }
+            Value::String(s) => {
+                bytes.push(0x08);
+                bytes.extend_from_slice(s.as_bytes());
+                bytes.push(0x00);
+            }
+            _ => {}
+        }
+    }
+    let hash = f64::from(murmurhash3_32(&bytes));
+    let mut out = Vec::new();
+    write_number_v1(hash, &mut out);
+    for component in &truncated {
+        write_binary_v1(component, &mut out);
+    }
+    out.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn to_vec(value: &impl serde::Serialize) -> Result<Vec<u8>> {
@@ -1356,7 +1497,7 @@ pub(crate) fn rank_results(results: &mut [Value], info: &Value) -> Result<()> {
 }
 
 /// `_OrderByHelper.getTypeOrd`.
-fn type_ord(item: &Value) -> Result<u8> {
+pub(crate) fn type_ord(item: &Value) -> Result<u8> {
     let Some(value) = item.get("item") else { return Ok(0) };
     Ok(match value {
         Value::Null => 1,
@@ -1647,10 +1788,17 @@ mod tests {
         assert!(epk.as_bytes()[0] <= b'3');
         let multi = json!({"paths": ["/a", "/b"], "kind": "MultiHash", "version": 2});
         assert_eq!(effective_partition_key(&multi, &json!(["a", 1])).unwrap().len(), 64);
-        assert!(
-            effective_partition_key(&json!({"kind": "Hash", "version": 1}), &json!("a")).is_none()
+        assert_eq!(murmurhash3_32(b"hello"), 0x248b_fa47);
+        assert_eq!(murmurhash3_32(b""), 0);
+        let v1 = json!({"kind": "Hash", "version": 1});
+        let epk = effective_partition_key(&v1, &json!("a")).unwrap();
+        assert_eq!(epk, "05c1d78593652c086200");
+        assert_eq!(effective_partition_key_v1(&[json!(-1)]), "05c1d7039da9c4054010");
+        assert_eq!(
+            effective_partition_key_v1(&[json!(1.5), json!(true), Value::Null]),
+            "05c1cf3df3f7c805bff803"
         );
-        assert_eq!(merge_session_tokens("1#5", "1#9"), "1#9");
+        assert_eq!(epk, effective_partition_key(&json!({"kind": "Hash"}), &json!(["a"])).unwrap());
     }
 
     #[test]

@@ -41,6 +41,10 @@ mod atlassian;
 pub mod azure_blob;
 #[cfg(feature = "confluence")]
 pub mod confluence;
+#[cfg(feature = "docling")]
+pub mod docling;
+#[cfg(feature = "unstructured-excel")]
+mod excel_pandas;
 #[cfg(feature = "web")]
 pub mod fetcher;
 #[cfg(feature = "figma")]
@@ -55,14 +59,20 @@ pub mod gitbook;
 pub mod github;
 #[cfg(feature = "google-drive")]
 pub mod google_drive;
+#[cfg(feature = "unstructured-email")]
+pub(crate) mod html_libxml;
 #[cfg(feature = "jira")]
 pub mod jira;
+#[cfg(any(feature = "unstructured-excel", feature = "unstructured-email"))]
+pub mod langdetect;
 #[cfg(feature = "notion-api")]
 pub mod notion_api;
 #[cfg(feature = "openai-whisper")]
 pub mod openai_whisper;
 #[cfg(feature = "outlook-message")]
 pub mod outlook_message;
+#[cfg(feature = "outlook-message")]
+mod outlook_rtf;
 #[cfg(feature = "recursive-url")]
 pub mod recursive_url;
 #[cfg(feature = "s3")]
@@ -77,6 +87,10 @@ pub mod unstructured_elements;
 pub mod unstructured_email;
 #[cfg(feature = "unstructured-excel")]
 pub mod unstructured_excel;
+#[cfg(feature = "unstructured-email")]
+pub mod unstructured_html;
+#[cfg(any(feature = "unstructured-excel", feature = "unstructured-email"))]
+mod unstructured_lang_tables;
 #[cfg(feature = "web")]
 pub mod web_base;
 #[cfg(feature = "youtube")]
@@ -97,6 +111,8 @@ pub use azure_blob::{
 };
 #[cfg(feature = "confluence")]
 pub use confluence::ConfluencePagesLoader;
+#[cfg(feature = "docling")]
+pub use docling::{DoclingLoader, ExportType as DoclingExportType};
 #[cfg(feature = "web")]
 pub use fetcher::{FetchedPage, WebFetcher, WebFetcherBuilder, is_public_ip};
 #[cfg(feature = "figma")]

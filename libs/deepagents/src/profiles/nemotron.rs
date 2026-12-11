@@ -713,6 +713,7 @@ impl Middleware for NemotronToolCallShim {
         if is_plain_result(&output) && tool_output_is_empty(&output) {
             output.content = EMPTY_TOOL_PLACEHOLDER.to_owned();
             output.content_blocks.clear();
+            output.list_content = false;
         }
         Ok(output)
     }
@@ -772,6 +773,7 @@ impl Middleware for ReadFileContinuationNotice {
             offset + limit
         );
         output.content_blocks.clear();
+        output.list_content = false;
         Ok(output)
     }
 }

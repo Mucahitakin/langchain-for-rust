@@ -24,7 +24,12 @@ const TOKEN: &str = "ya29.test-access-token-0123";
 
 fn model(server: &MockServer, credentials: &GoogleCredentials) -> ChatVertexAi {
     let config = HttpConfig::new(server.uri());
-    ChatVertexAi::with_config("gemini-x", "my-proj", "us-central1", credentials, config).unwrap()
+    // Cloud Storage on the same mock server, never the real one.
+    let storage = HttpConfig::new(format!("{}/storage/v1", server.uri()));
+    ChatVertexAi::with_config("gemini-x", "my-proj", "us-central1", credentials, config)
+        .unwrap()
+        .with_storage_config(storage)
+        .unwrap()
 }
 
 fn static_token() -> GoogleCredentials {
@@ -401,9 +406,17 @@ fn rejects_names_that_would_change_the_url() {
 async fn data_blocks_go_as_chat_vertex_ai_sends_them() {
     use langchain_core::messages::DataContent;
     let server = serve_chat(TOKEN, text_reply("ok")).await;
+    // `load_gapic_part` types a `gs://` image from its GCS metadata.
+    Mock::given(method("GET"))
+        .and(path("/storage/v1/b/b/o/dir%2Fa.png"))
+        .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "bucket": "b", "name": "dir/a.png", "contentType": "image/webp"})))
+        .mount(&server)
+        .await;
     let model = model(&server, &static_token());
     let blocks = vec![
-        ContentBlock::image_url("gs://b/a.png"),
+        ContentBlock::image_url("gs://b/dir/a.png"),
         ContentBlock::image_url("data:image/jpeg;base64,/9j/"),
         ContentBlock::image_base64("image/png", "AAAA"),
         ContentBlock::Audio(DataContent::from_url("gs://b/a.mp3")),
@@ -412,10 +425,14 @@ async fn data_blocks_go_as_chat_vertex_ai_sends_them() {
         ContentBlock::File(DataContent { base64: Some("JVBE".into()), ..Default::default() }),
     ];
     model.generate(&ChatRequest::new(vec![Message::human_blocks(blocks)])).await.unwrap();
+    let posts = |requests: Vec<wiremock::Request>| {
+        requests.into_iter().filter(|r| r.method.as_str() == "POST").collect::<Vec<_>>()
+    };
     assert_eq!(
-        sent(&server, 0).await["contents"][0]["parts"],
+        posts(server.received_requests().await.unwrap())[0].body_json::<Value>().unwrap()["contents"]
+            [0]["parts"],
         json!([
-            {"fileData": {"mimeType": "image/png", "fileUri": "gs://b/a.png"}},
+            {"fileData": {"mimeType": "image/webp", "fileUri": "gs://b/dir/a.png"}},
             {"inlineData": {"mimeType": "image/jpeg", "data": "/9j/"}},
             {"inlineData": {"mimeType": "image/png", "data": "AAAA"}},
             {"fileData": {"mimeType": "audio/mpeg", "fileUri": "gs://b/a.mp3"}},
@@ -428,8 +445,39 @@ async fn data_blocks_go_as_chat_vertex_ai_sends_them() {
     let id = ContentBlock::File(DataContent::from_file_id("files/abc"));
     let error = model.generate(&ChatRequest::new(vec![Message::human_blocks(vec![id])])).await;
     assert!(error.unwrap_err().to_string().contains("source_type must be url or base64"));
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert_eq!(posts(server.received_requests().await.unwrap()).len(), 1);
     assert!(model.supports_media("audio/wav"));
+    // Chat Completions `image_url` blocks go through `load_gapic_part` too.
+    let image_url = |url: &str| {
+        ContentBlock::try_from(json!({"type": "image_url", "image_url": {"url": url}})).unwrap()
+    };
+    let blocks = vec![
+        image_url("https://x.test/a"),
+        image_url("https://x.test/a.gif"),
+        image_url("data:image/png;base64,iVBORw0KGgo="),
+        image_url("data:application/pdf;base64,JVBE"),
+    ];
+    model.generate(&ChatRequest::new(vec![Message::human_blocks(blocks)])).await.unwrap();
+    assert_eq!(
+        posts(server.received_requests().await.unwrap())[1].body_json::<Value>().unwrap()["contents"]
+            [0]["parts"],
+        json!([
+            {"fileData": {"mimeType": "application/octet-stream", "fileUri": "https://x.test/a"}},
+            {"fileData": {"mimeType": "image/gif", "fileUri": "https://x.test/a.gif"}},
+            {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}},
+            {"inlineData": {"mimeType": "application/pdf", "data": "JVBE"}},
+        ])
+    );
+    for (url, error) in [
+        ("data:text/plain,hi", "Error in b64 encoded image"),
+        // Bytes no `PIL.Image.open` plugin accepts.
+        ("data:image/png;base64,AAAA", "cannot identify image file"),
+        ("nowhere", "Instead got 'nowhere'."),
+    ] {
+        let request = ChatRequest::new(vec![Message::human_blocks(vec![image_url(url)])]);
+        let message = model.generate(&request).await.unwrap_err().to_string();
+        assert!(message.contains(error), "{message}");
+    }
 }
 
 #[tokio::test]
@@ -555,4 +603,32 @@ async fn ignores_a_generation_config_as_chat_vertex_ai_does() {
     );
     model.generate(&request).await.unwrap();
     assert_eq!(sent(&server, 0).await["generationConfig"], json!({"candidateCount": 1}));
+}
+
+#[tokio::test]
+async fn counts_tokens_with_the_count_tokens_api() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(format!("{MODEL_PATH}:countTokens")))
+        .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"totalTokens": 7})))
+        .mount(&server)
+        .await;
+    let chat = model(&server, &static_token());
+    assert_eq!(chat.get_num_tokens("Hello").await.unwrap(), 7);
+    let full = MODEL_PATH.trim_start_matches('/');
+    assert_eq!(
+        sent(&server, 0).await,
+        json!({"model": full, "contents": [{"role": "user", "parts": [{"text": "Hello"}]}]})
+    );
+    // One call for all messages; the system message is not counted.
+    let messages = [Message::system("Be brief."), Message::human("Hi"), Message::ai("Hello")];
+    assert_eq!(chat.get_num_tokens_from_messages(&messages, Some(&[])).await.unwrap(), 7);
+    assert_eq!(
+        sent(&server, 1).await["contents"],
+        json!([
+            {"role": "user", "parts": [{"text": "Hi"}]},
+            {"role": "model", "parts": [{"text": "Hello"}]}
+        ])
+    );
 }

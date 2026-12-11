@@ -165,3 +165,73 @@ async fn bedrock_model_kwargs_keep_their_fields_and_win() {
     assert_eq!(body["top_k"], json!(2));
     assert_eq!(body["streaming"], json!("x"));
 }
+
+#[tokio::test]
+async fn declared_converse_fields_are_fields_not_model_kwargs() {
+    let server = MockServer::start().await;
+    Mock::given(path("/model/anthropic.claude-x/converse"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            "metrics": {"latencyMs": 5}
+        })))
+        .mount(&server)
+        .await;
+    let base = || {
+        InitChatModel::new("bedrock_converse:anthropic.claude-x")
+            .kwarg("region_name", json!("us-west-2"))
+            .kwarg("aws_access_key_id", json!("AKIDEXAMPLE"))
+            .kwarg("aws_secret_access_key", json!("secret"))
+            .kwarg("endpoint_url", json!(server.uri()))
+    };
+    let model = base()
+        .kwarg("system", json!(["be brief"]))
+        .kwarg("additional_model_response_field_paths", json!(["/stop_sequence"]))
+        .build()
+        .unwrap();
+    model.generate(&ChatRequest::new(vec![Message::human("hi")])).await.unwrap();
+    let body: serde_json::Value = server.received_requests().await.unwrap()[0].body_json().unwrap();
+    assert_eq!(body["system"], json!([{"text": "be brief"}]));
+    assert_eq!(body["additionalModelResponseFieldPaths"], json!(["/stop_sequence"]));
+    assert!(body.get("additionalModelRequestFields").is_none(), "{body}");
+    // `default_headers` go on every call; botocore `config` and `max_retries`
+    // set the retries.
+    let model = base()
+        .kwarg("default_headers", json!({"x-team": "search"}))
+        .kwarg("config", json!({"retries": {"max_attempts": 7}, "read_timeout": 5}))
+        .build()
+        .unwrap();
+    model.generate(&ChatRequest::new(vec![Message::human("hi")])).await.unwrap();
+    let request = &server.received_requests().await.unwrap()[1];
+    assert_eq!(request.headers.get("x-team").unwrap(), "search");
+    let Err(error) = base().kwarg("config", json!({"proxies": {}})).build() else {
+        panic!("an unknown botocore setting was accepted");
+    };
+    assert!(error.to_string().contains("`proxies`"), "{error}");
+    // A Python client object has no equivalent; it is refused, not sent
+    // among the model's request fields.
+    let Err(error) = base().kwarg("client", json!("boto3")).build() else {
+        panic!("client was accepted");
+    };
+    assert!(error.to_string().contains("`client` is an argument of ChatBedrockConverse"));
+
+    // `streaming=True` makes `invoke` stream.
+    Mock::given(path("/model/anthropic.claude-3-haiku/converse-stream"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let model = InitChatModel::new("bedrock_converse:anthropic.claude-3-haiku")
+        .kwarg("region_name", json!("us-west-2"))
+        .kwarg("aws_access_key_id", json!("AKIDEXAMPLE"))
+        .kwarg("aws_secret_access_key", json!("secret"))
+        .kwarg("endpoint_url", json!(server.uri()))
+        .kwarg("streaming", json!(true))
+        .kwarg("max_retries", json!(0))
+        .build()
+        .unwrap();
+    let Err(error) = model.generate(&ChatRequest::new(vec![Message::human("hi")])).await else {
+        panic!("did not stream");
+    };
+    assert!(error.to_string().contains("ConverseStream"), "{error}");
+}

@@ -116,6 +116,11 @@ async fn email_html_and_plain() {
     assert_eq!(m["subject"], "Quarterly update");
     assert_eq!(m["email_message_id"], "abc@example.com");
     assert_eq!(m["filetype"], "message/rfc822");
+    assert_eq!(m["last_modified"], "2024-10-01T10:00:00+00:00");
+    assert_eq!(m["category_depth"], 0);
+    assert_eq!(docs[1].metadata["parent_id"], m["element_id"]);
+    assert_eq!(docs[2].metadata["category_depth"], 1);
+    assert_eq!(docs[2].metadata["parent_id"], m["element_id"]);
     let plain = UnstructuredEmailLoader::new(&file, UnstructuredMode::Single)
         .with_content_source(ContentSource::Plain)
         .load()

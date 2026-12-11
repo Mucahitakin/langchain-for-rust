@@ -164,6 +164,49 @@ fn azure_client_at(
     Ok((http, path))
 }
 
+/// The client and path for `resource_path` at a full `base_url`, as the
+/// OpenAI SDK's `AzureOpenAI(base_url=...)` sends it: a deployment endpoint
+/// (`deployments` true) gets `/deployments/{model}` in front unless the URL
+/// already names one; the `api-version` query goes on every path.
+#[allow(clippy::too_many_arguments)]
+fn base_url_client(
+    model: &str,
+    base_url: &str,
+    api_version: &str,
+    credential: &AzureCredential,
+    mut config: HttpConfig,
+    resource_path: &str,
+    deployments: bool,
+) -> Result<(HttpClient, String)> {
+    if !is_name(api_version, true) {
+        return Err(Error::Config("the api-version has invalid characters".into()));
+    }
+    config.base_url = base_url.trim().trim_end_matches('/').to_owned();
+    let named = config
+        .base_url
+        .split_once("://")
+        .map_or(config.base_url.as_str(), |(_, rest)| rest)
+        .contains("/deployments");
+    let path = if deployments && !named {
+        if !is_name(model, true) {
+            return Err(Error::Config(
+                "the deployment name may only hold letters, digits, `-`, `_` and `.`".into(),
+            ));
+        }
+        format!("/deployments/{model}{resource_path}?api-version={api_version}")
+    } else {
+        format!("{resource_path}?api-version={api_version}")
+    };
+    let http = HttpClient::new(AZURE_PROVIDER, config)?;
+    let http = match credential {
+        AzureCredential::ApiKey(key) => http.with_secret("api-key", "", key)?,
+        AzureCredential::BearerToken(token) => {
+            http.with_secret("authorization", "Bearer ", token)?
+        }
+    };
+    Ok((http, path))
+}
+
 /// An Azure OpenAI chat model, named by its deployment.
 #[derive(Clone)]
 pub struct AzureChatOpenAi(ChatOpenAi);
@@ -215,6 +258,53 @@ impl AzureChatOpenAi {
             model = model.with_responses_client(http, path);
         }
         Ok(Self(model))
+    }
+
+    /// Creates a model whose requests go to `base_url`, LangChain's
+    /// `base_url=` (`openai_api_base`) as the OpenAI SDK's `AzureOpenAI`
+    /// client uses it: Chat Completions at `{base_url}/chat/completions`
+    /// when the URL names a deployment (`.../openai/deployments/{name}`),
+    /// else at `{base_url}/deployments/{model}/chat/completions`, and the
+    /// Responses API at `{base_url}/responses`, all with
+    /// `?api-version={api_version}`. `model` is the body's `model`.
+    /// `config.base_url` is replaced by `base_url`.
+    pub fn with_base_url(
+        model: impl Into<String>,
+        base_url: &str,
+        api_version: &str,
+        credential: &AzureCredential,
+        config: HttpConfig,
+    ) -> Result<Self> {
+        let model = model.into();
+        let (http, path) = base_url_client(
+            &model,
+            base_url,
+            api_version,
+            credential,
+            config.clone(),
+            chat_models::PATH,
+            true,
+        )?;
+        let (responses, responses_path) = base_url_client(
+            &model,
+            base_url,
+            api_version,
+            credential,
+            config,
+            "/responses",
+            false,
+        )?;
+        let model = ChatOpenAi::from_parts(http, model, COMPAT, path)
+            .with_profile_lookup(profiles::azure_profile)
+            .with_responses_client(responses, responses_path);
+        Ok(Self(model))
+    }
+
+    /// See [`ChatOpenAi::with_tiktoken_model_name`]; without it, token
+    /// counts use the deployment name.
+    #[must_use]
+    pub fn with_tiktoken_model_name(self, name: impl Into<String>) -> Self {
+        Self(self.0.with_tiktoken_model_name(name))
     }
 
     /// Replaces the model's [profile](ChatModel::profile), LangChain's
@@ -284,6 +374,15 @@ impl ChatModel for AzureChatOpenAi {
         self.0.supports_media(media_type)
     }
 
+    /// `BaseChatOpenAI`'s tiktoken count, with the deployment name as the model name unless `tiktoken_model_name` is set (LangChain's `model_name` is `None` there, which tiktoken refuses).
+    async fn get_num_tokens_from_messages(
+        &self,
+        messages: &[langchain_core::Message],
+        tools: Option<&[langchain_core::tools::ToolDefinition]>,
+    ) -> Result<u64> {
+        self.0.get_num_tokens_from_messages(messages, tools).await
+    }
+
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
         self.0.generate(request).await
     }
@@ -327,6 +426,31 @@ impl AzureOpenAiEmbeddings {
         let deployment = deployment.into();
         let (http, path) = azure_client(&deployment, &api, credential, config, embeddings::PATH)?;
         Ok(Self(OpenAiEmbeddings::from_parts(http, deployment, path)))
+    }
+
+    /// Creates embeddings whose requests go to `base_url`, LangChain's
+    /// `base_url=` as the OpenAI SDK's `AzureOpenAI` client uses it:
+    /// `{base_url}/embeddings` when the URL names a deployment, else
+    /// `{base_url}/deployments/{model}/embeddings`, with
+    /// `?api-version={api_version}`. `config.base_url` is replaced.
+    pub fn with_base_url(
+        model: impl Into<String>,
+        base_url: &str,
+        api_version: &str,
+        credential: &AzureCredential,
+        config: HttpConfig,
+    ) -> Result<Self> {
+        let model = model.into();
+        let (http, path) = base_url_client(
+            &model,
+            base_url,
+            api_version,
+            credential,
+            config,
+            embeddings::PATH,
+            true,
+        )?;
+        Ok(Self(OpenAiEmbeddings::from_parts(http, model, path)))
     }
 
     /// Asks for shorter vectors, if the model supports it.

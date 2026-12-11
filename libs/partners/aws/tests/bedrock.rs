@@ -588,7 +588,7 @@ async fn review_fixes_model_name_count_tokens_and_nova_reasoning() {
         json!("us.anthropic.claude-sonnet-4-20250514-v1:0")
     );
     let messages = vec![Message::system("be brief"), Message::human("hello")];
-    assert_eq!(llm.get_num_tokens_from_messages(&messages).await.unwrap(), 17);
+    assert_eq!(llm.get_num_tokens_from_messages(&messages, None).await.unwrap(), 17);
     let body = sent(&server, 1).await;
     assert_eq!(body["input"]["converse"]["system"], json!([{"text": "be brief"}]));
     assert_eq!(body["input"]["converse"]["messages"][0]["content"], json!([{"text": "hello"}]));
@@ -646,7 +646,7 @@ async fn token_count_falls_back_to_gpt2() {
     let server = MockServer::start().await;
     let llm = model(&server, "meta.llama3-1-70b-instruct-v1:0");
     // "Human: hello world" is 4 GPT-2 tokens: "Human", ":", " hello", " world".
-    let n = llm.get_num_tokens_from_messages(&[Message::human("hello world")]).await.unwrap();
+    let n = llm.get_num_tokens_from_messages(&[Message::human("hello world")], None).await.unwrap();
     assert_eq!(n, 4);
     assert!(server.received_requests().await.unwrap().is_empty());
 }

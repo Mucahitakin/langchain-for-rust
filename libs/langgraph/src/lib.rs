@@ -22,8 +22,8 @@ pub use graph::{
     CacheKeyFunc, CachePolicy, Change, CompileOptions, END, Graph, GraphNode, ManagedValue,
     NodeDefaults, NodeOptions, PathMap, Persistence, REMOVE_ALL_MESSAGES, RefreshOn, RetryOn,
     RetryPolicy, START, SequenceNode, State, StateGraph, StateSchema, TimeoutPolicy, Untracked,
-    add_messages, add_messages_into, default_retry_on, messages_delta_reducer,
-    messages_delta_reducer_json, remove_all_messages,
+    add_messages, add_messages_into, add_messages_with_format, default_retry_on,
+    messages_delta_reducer, messages_delta_reducer_json, remove_all_messages,
 };
 pub use langchain_core::callbacks::{
     CallbackHandler, EventData, EventFilter, EventType, StreamEvent,

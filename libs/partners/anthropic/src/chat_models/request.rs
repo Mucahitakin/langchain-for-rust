@@ -962,15 +962,16 @@ type SystemRun<'a> = Vec<&'a Message>;
 /// block), narrowed to what Anthropic accepts. Tool-change blocks are kept
 /// only when `preserve_tool_changes`.
 fn system_content<'a>(run: &[&'a Message], preserve_tool_changes: bool, model: &str) -> System<'a> {
-    if let [Message::System { content, content_blocks, .. }] = run
+    if let [Message::System { content, content_blocks, list_content: false, .. }] = run
         && content_blocks.is_empty()
     {
         return System::Text(Cow::Borrowed(content));
     }
     let mut blocks = Vec::new();
     for message in run {
-        if let Message::System { content, content_blocks, .. } = message {
-            if content_blocks.is_empty() {
+        if let Message::System { content, content_blocks, list_content, .. } = message {
+            // An empty list adds nothing.
+            if content_blocks.is_empty() && !list_content {
                 blocks.push(json!({"type": "text", "text": content}));
             } else {
                 blocks.extend(

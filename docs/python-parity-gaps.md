@@ -16,7 +16,7 @@ Etiketler: **YOK** = hiç yok, **KISMI** = var ama Python'dan farklı davranıyo
   (`response_metadata`, `additional_kwargs`), B3 (reasoning, citation, refusal, server tool blokları,
   bloklarda `index`, bilinmeyen tipler `non_standard`), B4 (`ModelRequest.system_message`), B5 (token
   detayları; chunk usage Python `add_usage` gibi toplanır), B6 (kullanım callback'i, `lc_error_code`,
-  tipli model hataları, `lc_run--<run_id>` mesaj id'leri). Kalanlar:
+  tipli model hataları, `lc_run--<run_id>` mesaj id'leri). Kalanlar da kapandı:
   `add_messages(format="langchain-openai")`, `push_message`, sunucu aracı çağrılarının stream delta'ları.
 - **Faz C — tamamlandı.** `init_chat_model` / `ConfigurableModel` (Python'un sıralı 30 sağlayıcı listesi,
   `model_kwargs` gövdeye açılır, kurucu alanları gövdeye gitmez), `init_embeddings`,
@@ -81,37 +81,45 @@ Etiketler: **YOK** = hiç yok, **KISMI** = var ama Python'dan farklı davranıyo
   tamamlar; alt graf `checkpoint_ns` metadata'sı Python biçiminde; Anthropic/Gemini/Cloudflare/
   Perplexity akış usage'ı artış olarak gelir; deep agent silme/Ask kuralları, `_candidate_paths`,
   middleware sırası (HITL, UnsupportedContent, ModelRefusal, ExcludedTools) Python'la aynı.
+- **Kalan farklar turu (2026-12) — tamamlandı.** Çekirdekte `messages::openai`
+  (`convert_to_openai_messages`), Gemini'nin negatif usage artışı (`usage_decrease`), Python'daki gibi
+  hata veren çok şemalı AutoStrategy, `get_num_tokens_from_messages` (OpenAI tiktoken, Gemini/Vertex
+  `countTokens`, Bedrock), toplu `with_retry`'ın başarısızları birlikte yeniden çalıştırması, boş liste
+  ile boş metin içeriğin ayrılması (human, system, tool), Azure `base_url`, watsonx CPD/AWS girişi ve
+  `WATSONX_*` değişkenleri, ChatGPT aboneliği (Codex) girişi, Python REPL aracı, Apify, Cloudflare
+  Browser Run, Azure paylaşılan token önbelleği (DPAPI/Keychain/libsecret) ve PKCS#12 anahtarları,
+  Cosmos DB toplama sorguları ve V1 oturum token'ları, langdetect, tam `partition_html`/`partition_text`,
+  pandas Excel biçimi, RTFDE, `NLTKTextSplitter`, `SpacyTextSplitter(pipeline="sentencizer")`, Docling
+  (docling-serve üzerinden).
 - **Bilerek / zorunlu olarak farklı kalanlar:**
   - Windows'ta shell ortamına `SystemRoot` eklenir (`cmd.exe` onsuz başlamaz).
-  - Gemini 2.0'ın son chunk'ında giriş token sayısı düşerse Python negatif artış gönderir; Rust
-    sayaçları işaretsiz olduğundan toplam girdi en yüksek bildirilen değerdir.
-  - `init_chat_model("huggingface:…")` uzak endpoint kullanır (Python yerel pipeline çalıştırır).
-  - Birden çok şemalı AutoStrategy `anyOf` birleşimi kullanır (Python `Union`'da hata verir).
-  - `token_count_method="model"` için sayaç verilmezse yapılandırma hatası (hiçbir model token sayamaz).
+  - `init_chat_model("huggingface:…")` uzak endpoint kullanır; Python `HuggingFacePipeline` her
+    mimariyi PyTorch ile yerelde çalıştırır.
+  - `token_count_method="model"` için sayaç verilmezse yapılandırma hatası.
   - Bu sürümden önce Rust'ın kaydettiği checkpoint'ler okunamaz (1.0 öncesi biçim değişikliği).
-  - CLI: Python kodu yükleyen eklenti/`class_path` özellikleri, LangSmith bağlantıları ve ChatGPT
-    aboneliği (Codex) girişi yok; Unix'e özgü dosya izni kodu Windows'ta test edilmedi.
-  - Toplu `with_retry` her girdiyi ayrı dener (Python başarısızları birlikte yeniden çalıştırır).
-  - Azure `base_url` reddedilir; watsonx CPD girişi yok.
-  - Faz I/J:
-    - Python REPL aracı yok; Docling taşınamadı (docling-core ve HF tokenizer gerekir).
-    - LiteLLM yalnız proxy istemcisi olarak var.
-    - Kimlik bilgileri işletim sisteminin şifreli deposunda duran Azure yolları (SharedTokenCache,
-      VSCode, WAM broker) ve Databricks `runtime` yöntemleri yok.
-    - Unstructured yükleyicilerinde NLTK cümle/sözcük türü analizi yerine sezgisel kurallar var;
-      `partition_html` sadeleştirilmiş; dil `["eng"]` sabit.
-    - Yerel embedding'ler yalnız ONNX ile çalışır (torch yok).
-    - Python'un `float('nan')`/`Infinity` içeren JSON'u `null` olarak okunur.
-    - Önbellek `llm_string`'i Python'la paylaşmak için `with_llm_string` gerekir.
-    - Bedrock: başka sağlayıcıların reasoning blokları Anthropic/OpenAI dönüşümünde atılır (Python
-      gönderir, API reddeder); boş liste içerik boş metinden ayırt edilemez; Guardrail trace `true`
-      "enabled" olarak gönderilir.
-    - Pinecone `get_by_ids` Python'da olmayan bir ektir.
-    - PGVector v2 metadata'sı `to_jsonb` ile okunur (tarihler ISO metni); AlloyDB eşzamanlı
-      bağlayıcının metadata exchange yolu kullanılmaz (asyncpg yolu).
-    - Cosmos DB V1 hash container'larında batch oturum token'ı gönderilmez.
-    - Python'da istisna veren bir yol (ChatBedrock'ta Anthropic dışı modelle stream) Rust'ta da
-      aynı `UnboundLocalError` metniyle hata verir.
+  - CLI: Python kodu yükleyen eklenti/`class_path` özellikleri ve LangSmith bağlantıları yok; Unix'e özgü
+    dosya izni, macOS Keychain ve Linux Secret Service kodu Windows'ta derlenip test edilmedi.
+  - LiteLLM yalnız proxy istemcisi olarak var (kütüphane modu Python'un kendisidir).
+  - Azure WAM broker (Windows'un yerel kimlik aracısı) ve Databricks `runtime` yöntemleri (Databricks
+    çalışma ortamının içinde vardır) yok. DPAPI blob'larına açıklama yazılmaz (`unsafe` gerekir;
+    Python'la birlikte çalışmayı etkilemez).
+  - Unstructured'ın metin türü sınıflandırıcısı Python'da spaCy `en_core_web_sm` sinir ağı modelini
+    kullanır; Rust önceki kural tabanlı sınıflandırıcıyı kullanır. E-posta eklerinden yalnız metin ve
+    HTML bölümlenir (Python her dosya türünü bölümler).
+  - `SpacyTextSplitter` yalnız `sentencizer` hattıyla çalışır (sinir ağı modelleri yok);
+    `KonlpyTextSplitter` Java (Kkma) gerektirdiği için yok.
+  - Docling yerel kütüphane yerine docling-serve HTTP API'si ile çalışır.
+  - Cloudflare Browser Run'ın Worker bağlaması (`env.BROWSER`) yalnız Worker içinde vardır; REST
+    API kullanılır.
+  - Yerel embedding'ler yalnız ONNX ile çalışır (torch yok).
+  - Python'un `float('nan')`/`Infinity` içeren JSON'u `null` olarak okunur.
+  - Önbellek `llm_string`'i Python'la paylaşmak için `with_llm_string` gerekir.
+  - Bedrock: başka sağlayıcıların reasoning blokları Anthropic/OpenAI dönüşümünde atılır (Python
+    gönderir, API reddeder); Guardrail trace `true` "enabled" olarak gönderilir.
+  - Pinecone `get_by_ids` Python'da olmayan bir ektir.
+  - PGVector v2 metadata'sı `to_jsonb` ile okunur (tarihler ISO metni).
+  - Python'da istisna veren yollar (ChatBedrock'ta Anthropic dışı modelle stream, `RunnableRetry`
+    toplu `pop(0)`) Rust'ta da aynı biçimde davranır.
 - **Faz A/B sırasında bulunan farklar — çözüldü:** araç hataları Python gibi çalışmayı durdurur
   (yalnız şemaya uymayan argüman ve bilinmeyen araç mesaj olur; `ToolError`/`ToolRetry` yakalar;
   LangGraph `ToolNode` varsayılanı da aynı); yalnız geçersiz çağrı içeren yanıt çalışmayı bitirir ve

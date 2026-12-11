@@ -629,7 +629,12 @@ impl Middleware for RepositoryToolBudget {
             ));
         }
         let bounded = self.bounds.bound_text(&name, &output.content);
-        Ok(ToolOutput { content: bounded, content_blocks: Vec::new(), ..output })
+        Ok(ToolOutput {
+            content: bounded,
+            content_blocks: Vec::new(),
+            list_content: false,
+            ..output
+        })
     }
 }
 

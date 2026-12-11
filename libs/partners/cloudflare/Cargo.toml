@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+# Base64 of Browser Run screenshots and PDFs.
+base64 = "0.22"
 bytes.workspace = true
 fastrand.workspace = true
 futures.workspace = true
@@ -17,6 +19,7 @@ langchain-http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["time"] }
+tracing.workspace = true
 
 [dev-dependencies]
 futures.workspace = true

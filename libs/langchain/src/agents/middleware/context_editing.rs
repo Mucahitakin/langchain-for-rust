@@ -49,10 +49,10 @@ impl ClearToolUsesEdit {
     /// Applies the edit to the messages, Python's `apply`. Results cleared
     /// already, by this or an earlier edit, carry
     /// `response_metadata["context_editing"]["cleared"]` and are skipped.
-    fn apply(&self, messages: &mut [Message], count: &dyn Fn(&[Message]) -> usize) {
-        let tokens = count(messages);
+    async fn apply(&self, messages: &mut [Message], count: &Counter<'_>) -> Result<()> {
+        let tokens = count.count(messages).await?;
         if tokens <= self.trigger {
-            return;
+            return Ok(());
         }
         let mut candidates: Vec<usize> = messages
             .iter()
@@ -121,9 +121,36 @@ impl ClearToolUsesEdit {
                 }
             }
             if self.clear_at_least > 0
-                && tokens.saturating_sub(count(messages)) >= self.clear_at_least
+                && tokens.saturating_sub(count.count(messages).await?) >= self.clear_at_least
             {
                 break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How an edit counts tokens, Python's `_resolve_token_counter`.
+enum Counter<'a> {
+    /// A given counter, or the estimate.
+    Local(&'a (dyn Fn(&[Message]) -> usize + Sync)),
+    /// `request.model.get_num_tokens_from_messages(system_msg + messages,
+    /// request.tools)`.
+    Model {
+        model: &'a dyn langchain_core::ChatModel,
+        system: Option<&'a Message>,
+        tools: &'a [langchain_core::tools::ToolDefinition],
+    },
+}
+
+impl Counter<'_> {
+    async fn count(&self, messages: &[Message]) -> Result<usize> {
+        match self {
+            Self::Local(count) => Ok(count(messages)),
+            Self::Model { model, system, tools } => {
+                let all: Vec<Message> = system.iter().copied().chain(messages).cloned().collect();
+                let count = model.get_num_tokens_from_messages(&all, Some(tools)).await?;
+                Ok(usize::try_from(count).unwrap_or(usize::MAX))
             }
         }
     }
@@ -149,10 +176,11 @@ pub enum TokenCountMethod {
     #[default]
     Approximate,
     /// `"model"`: the chat model's own `get_num_tokens_from_messages`, with
-    /// the system message and the tools. Chat models of this port cannot
-    /// count tokens, so a model call fails with this method unless a
-    /// [`token_counter`](ContextEditing::token_counter) is given, which, as
-    /// in Python, takes precedence.
+    /// the system message and the tools
+    /// ([`ChatModel::get_num_tokens_from_messages`](langchain_core::ChatModel::get_num_tokens_from_messages):
+    /// the base model's GPT-2 count unless the provider has its own). A
+    /// [`token_counter`](ContextEditing::token_counter), as in Python, takes
+    /// precedence.
     Model,
 }
 
@@ -237,19 +265,24 @@ impl Middleware for ContextEditing {
         if request.chat.messages.is_empty() {
             return next.run(request).await;
         }
-        if self.token_counter.is_none() && self.token_count_method == TokenCountMethod::Model {
-            return Err(langchain_core::Error::Config(format!(
-                "token_count_method=\"model\" needs `get_num_tokens_from_messages` of the chat \
-                 model, which `{}` cannot count; pass a token_counter instead",
-                request.model.model_name()
-            )));
-        }
-        let count = |messages: &[Message]| match &self.token_counter {
+        let local = |messages: &[Message]| match &self.token_counter {
             Some(counter) => counter(messages),
             None => estimate_tokens(messages),
         };
+        // Python's `_resolve_token_counter`: a given counter first, then the
+        // method.
+        let count =
+            if self.token_counter.is_none() && self.token_count_method == TokenCountMethod::Model {
+                Counter::Model {
+                    model: &*request.model,
+                    system: request.system_message.as_ref(),
+                    tools: &request.chat.tools,
+                }
+            } else {
+                Counter::Local(&local)
+            };
         for edit in &self.edits {
-            edit.apply(&mut request.chat.messages, &count);
+            edit.apply(&mut request.chat.messages, &count).await?;
         }
         next.run(request).await
     }

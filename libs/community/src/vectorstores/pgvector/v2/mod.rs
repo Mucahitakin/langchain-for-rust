@@ -75,6 +75,7 @@ pub use indexes::{
 };
 
 pub(crate) use filter::{Bind, FilterColumns, create_filter_clause};
+#[cfg(feature = "alloydb")]
 pub(crate) use indexes::validate_index as validate_index_pub;
 pub(crate) use param::PyParam;
 

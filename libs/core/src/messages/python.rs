@@ -57,12 +57,13 @@ pub fn message_to_python(message: &Message) -> Value {
         Message::System {
             content,
             content_blocks,
+            list_content,
             name,
             id,
             additional_kwargs,
             response_metadata,
         } => {
-            let content = if content_blocks.is_empty() {
+            let content = if content_blocks.is_empty() && !list_content {
                 Value::String(content.clone())
             } else {
                 blocks_value(content_blocks)
@@ -76,8 +77,9 @@ pub fn message_to_python(message: &Message) -> Value {
                 id.as_deref(),
             )
         }
+        // An empty list stays one: `Message::human("")` is the empty string.
         Message::Human { content, name, id, additional_kwargs, response_metadata } => base(
-            content_value(content),
+            if content.is_empty() { Value::Array(Vec::new()) } else { content_value(content) },
             additional_kwargs,
             response_metadata,
             "human",
@@ -124,7 +126,7 @@ pub fn message_to_python(message: &Message) -> Value {
             data
         }
         Message::Tool(result) => {
-            let content = if result.content_blocks.is_empty() {
+            let content = if !result.is_multimodal() {
                 Value::String(result.content.clone())
             } else {
                 blocks_value(&result.content_blocks)
@@ -194,7 +196,12 @@ pub fn message_from_python(kind: &str, data: &Map<String, Value>) -> Result<Mess
     let content = blocks_from_python(data.get("content"));
     let message = match kind {
         "human" | "HumanMessageChunk" => Message::Human {
-            content,
+            // The empty string is one empty text block, as `Message::human("")`
+            // makes it; an empty list is no blocks.
+            content: match data.get("content") {
+                Some(Value::String(text)) if text.is_empty() => vec![ContentBlock::text("")],
+                _ => content,
+            },
             name: text("name"),
             id: text("id"),
             additional_kwargs: map("additional_kwargs"),
@@ -241,9 +248,12 @@ pub fn message_from_python(kind: &str, data: &Map<String, Value>) -> Result<Mess
         "system" | "SystemMessageChunk" => {
             let plain = content.iter().all(|b| matches!(b, ContentBlock::Text { .. }));
             let joined = content.iter().filter_map(ContentBlock::as_text).collect::<String>();
+            // A list stays one (`[]` included); a string is plain text.
+            let list = data.get("content").is_some_and(Value::is_array);
             Message::System {
                 content: joined,
-                content_blocks: if plain && content.len() <= 1 { Vec::new() } else { content },
+                content_blocks: if plain && !list { Vec::new() } else { content },
+                list_content: list,
                 name: text("name"),
                 id: text("id"),
                 additional_kwargs: map("additional_kwargs"),
@@ -251,13 +261,15 @@ pub fn message_from_python(kind: &str, data: &Map<String, Value>) -> Result<Mess
             }
         }
         "tool" | "ToolMessageChunk" => {
+            let list = data.get("content").is_some_and(Value::is_array);
             let plain = content.iter().all(|b| matches!(b, ContentBlock::Text { .. }));
             let joined = content.iter().filter_map(ContentBlock::as_text).collect::<String>();
             Message::Tool(ToolMessage {
                 tool_call_id: text("tool_call_id").unwrap_or_default(),
                 name: text("name").unwrap_or_default(),
                 content: joined,
-                content_blocks: if plain && content.len() <= 1 { Vec::new() } else { content },
+                content_blocks: if plain && !list { Vec::new() } else { content },
+                list_content: list,
                 is_error: text("status").as_deref() == Some("error"),
                 artifact: data.get("artifact").filter(|a| !a.is_null()).cloned(),
                 id: text("id"),
@@ -465,11 +477,20 @@ pub fn loads_generations(text: &str) -> Option<AiMessage> {
 /// (`ensure_ascii`), and floats as Python's `repr`.
 pub fn python_json_dumps(value: &Value) -> String {
     let mut out = String::new();
-    write_python_json(&mut out, value);
+    write_python_json(&mut out, value, true);
     out
 }
 
-fn write_python_json(out: &mut String, value: &Value) {
+/// `json.dumps(value, ensure_ascii=ensure_ascii)`: [`python_json_dumps`]
+/// that, when `ensure_ascii` is false, writes characters outside ASCII as
+/// they are (control characters are still escaped).
+pub fn python_json_dumps_with(value: &Value, ensure_ascii: bool) -> String {
+    let mut out = String::new();
+    write_python_json(&mut out, value, ensure_ascii);
+    out
+}
+
+fn write_python_json(out: &mut String, value: &Value, ascii: bool) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),
@@ -480,14 +501,14 @@ fn write_python_json(out: &mut String, value: &Value) {
             (_, _, Some(f)) => out.push_str(&python_float(f)),
             _ => out.push_str(&number.to_string()),
         },
-        Value::String(text) => write_python_string(out, text),
+        Value::String(text) => write_python_string(out, text, ascii),
         Value::Array(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write_python_json(out, item);
+                write_python_json(out, item, ascii);
             }
             out.push(']');
         }
@@ -497,16 +518,16 @@ fn write_python_json(out: &mut String, value: &Value) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                write_python_string(out, key);
+                write_python_string(out, key, ascii);
                 out.push_str(": ");
-                write_python_json(out, item);
+                write_python_json(out, item, ascii);
             }
             out.push('}');
         }
     }
 }
 
-fn write_python_string(out: &mut String, text: &str) {
+fn write_python_string(out: &mut String, text: &str, ascii: bool) {
     out.push('"');
     for c in text.chars() {
         match c {
@@ -518,6 +539,7 @@ fn write_python_string(out: &mut String, text: &str) {
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
             ' '..='~' => out.push(c),
+            c if !ascii && c >= ' ' => out.push(c),
             c => {
                 let mut units = [0u16; 2];
                 for unit in c.encode_utf16(&mut units) {
@@ -594,6 +616,45 @@ mod lc_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_list_and_an_empty_string_stay_apart() {
+        let string = message_to_python(&Message::human(""));
+        assert_eq!(string["content"], json!(""));
+        let list = message_to_python(&Message::human_blocks(Vec::new()));
+        assert_eq!(list["content"], json!([]));
+        for data in [string, list] {
+            let back = message_from_python("human", data.as_object().unwrap()).unwrap();
+            assert_eq!(message_to_python(&back)["content"], data["content"]);
+        }
+    }
+
+    #[test]
+    fn system_and_tool_keep_an_empty_list_apart_from_an_empty_string() {
+        let tool = |list: bool| {
+            let tool = ToolMessage::new("c", "t", "");
+            Message::Tool(if list { tool.with_blocks(Vec::new()) } else { tool })
+        };
+        let cases = [
+            (Message::system(""), json!("")),
+            (Message::system_blocks(Vec::new()), json!([])),
+            (tool(false), json!("")),
+            (tool(true), json!([])),
+        ];
+        for (message, content) in cases {
+            let data = message_to_python(&message);
+            assert_eq!(data["content"], content);
+            let kind = data["type"].as_str().unwrap().to_owned();
+            let back = message_from_python(&kind, data.as_object().unwrap()).unwrap();
+            assert_eq!(back, message);
+            let json = serde_json::to_value(&back).unwrap();
+            assert_eq!(serde_json::from_value::<Message>(json).unwrap(), message);
+        }
+        // A one-block list stays a list.
+        let data = json!({"content": [{"type": "text", "text": "x"}], "tool_call_id": "c"});
+        let back = message_from_python("tool", data.as_object().unwrap()).unwrap();
+        assert!(back.is_list_content());
+    }
 
     #[test]
     fn round_trips_through_python_dicts() {

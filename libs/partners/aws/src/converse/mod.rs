@@ -14,6 +14,7 @@ use langchain_core::language_models::{
     ModelProfile, StructuredOutputMethod, StructuredOutputStyle, StructuredToolChoice,
     invoke_chat_model,
 };
+use langchain_core::utils::RetryPolicy;
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Error, Result};
 use langchain_http::{HttpClient, HttpConfig, chunk_stream};
 use serde_json::{Map, Value, json};
@@ -156,21 +157,32 @@ pub(crate) fn overflow(code: &str, message: &str, error: Error) -> Error {
 /// `ClientError` text: `An error occurred ({code}) when calling the
 /// {operation} operation: {message}`, the code being the HTTP status when
 /// the reply names none.
-pub(crate) fn handle_error(operation: &'static str) -> impl Fn(Error) -> Error {
-    move |error| handle_operation_error(operation, error)
+pub(crate) fn handle_error(operation: &'static str, retry: RetryPolicy) -> impl Fn(Error) -> Error {
+    move |error| handle_operation_error(operation, error, retry)
 }
 
 /// botocore's `ClientError` text of an HTTP error of `operation`, with its
-/// code and message.
-pub(crate) fn client_error(operation: &str, error: Error) -> (Error, String, String) {
+/// code and message. An error the client retried until `retry` ran out
+/// gets botocore's ` (reached max retries: N)` after the operation name.
+pub(crate) fn client_error(
+    operation: &str,
+    error: Error,
+    retry: RetryPolicy,
+) -> (Error, String, String) {
+    let retry_info = if retry.max_retries > 0 && retry.retry_on.accepts(&error) {
+        format!(" (reached max retries: {})", retry.max_retries)
+    } else {
+        String::new()
+    };
     let Error::Provider { provider, status: Some(status), message, retryable, retry_after } = error
     else {
         return (error, String::new(), String::new());
     };
     let (code, detail) = error_code(&message);
     let code = code.unwrap_or_else(|| status.to_string());
-    let message =
-        format!("An error occurred ({code}) when calling the {operation} operation: {detail}");
+    let message = format!(
+        "An error occurred ({code}) when calling the {operation} operation{retry_info}: {detail}"
+    );
     (
         Error::Provider { provider, status: Some(status), message, retryable, retry_after },
         code,
@@ -189,10 +201,14 @@ const REQUEST_FORMAT_ERRORS: &[&str] = &[
 /// `ChatBedrock` raise it: botocore's `ClientError`, with
 /// `_add_converse_hint`'s note (on a line of its own) when the request
 /// format was rejected.
-pub(crate) fn invoke_error(operation: &'static str, model_id: &str) -> impl Fn(Error) -> Error {
+pub(crate) fn invoke_error(
+    operation: &'static str,
+    model_id: &str,
+    retry: RetryPolicy,
+) -> impl Fn(Error) -> Error {
     let model_id = model_id.to_owned();
     move |error| {
-        let (error, code, detail) = client_error(operation, error);
+        let (error, code, detail) = client_error(operation, error, retry);
         if code != "ValidationException"
             || !REQUEST_FORMAT_ERRORS.iter().any(|m| detail.contains(m))
         {
@@ -211,8 +227,8 @@ pub(crate) fn invoke_error(operation: &'static str, model_id: &str) -> impl Fn(E
     }
 }
 
-fn handle_operation_error(operation: &str, error: Error) -> Error {
-    let (error, code, detail) = client_error(operation, error);
+fn handle_operation_error(operation: &str, error: Error, retry: RetryPolicy) -> Error {
+    let (error, code, detail) = client_error(operation, error, retry);
     if !matches!(error, Error::Provider { status: Some(_), .. }) {
         return error;
     }
@@ -314,6 +330,8 @@ pub struct ChatBedrockConverse {
     supports_tool_choice_values: Option<Vec<String>>,
     disable_streaming: Option<Streaming>,
     raw_blocks: Option<Vec<Value>>,
+    /// `streaming=True`: `generate` streams and collects the reply.
+    streaming_field: bool,
     /// `profile`, when given.
     profile: Option<ModelProfile>,
     /// The Bedrock control plane, for `GetInferenceProfile`.
@@ -395,6 +413,7 @@ impl ChatBedrockConverse {
             supports_tool_choice_values: None,
             disable_streaming: None,
             raw_blocks: None,
+            streaming_field: false,
             profile: None,
             control,
             profile_base: Arc::default(),
@@ -418,8 +437,11 @@ impl ChatBedrockConverse {
             return Ok(());
         }
         let path = format!("/inference-profiles/{}", encode_label(&self.model_id));
-        let reply: Value =
-            self.control.get_json(&path).await.map_err(handle_error("GetInferenceProfile"))?;
+        let reply: Value = self
+            .control
+            .get_json(&path)
+            .await
+            .map_err(handle_error("GetInferenceProfile", self.control.retry_policy()))?;
         if let Some(arn) = reply
             .get("models")
             .and_then(Value::as_array)
@@ -437,8 +459,11 @@ impl ChatBedrockConverse {
     /// model's ARN, as `ChatBedrock.set_beta_use_converse_api` reads it.
     pub(crate) async fn inference_profile_base_model(&self) -> Result<Option<String>> {
         let path = format!("/inference-profiles/{}", encode_label(&self.model_id));
-        let reply: Value =
-            self.control.get_json(&path).await.map_err(handle_error("GetInferenceProfile"))?;
+        let reply: Value = self
+            .control
+            .get_json(&path)
+            .await
+            .map_err(handle_error("GetInferenceProfile", self.control.retry_policy()))?;
         Ok(reply
             .get("models")
             .and_then(Value::as_array)
@@ -617,6 +642,31 @@ impl ChatBedrockConverse {
     pub fn with_raw_blocks(mut self, blocks: Vec<Value>) -> Self {
         self.raw_blocks = Some(blocks);
         self
+    }
+
+    /// The `streaming` field: when true, [`generate`](ChatModel::generate)
+    /// streams the reply and collects it, as `BaseChatModel._should_stream`
+    /// makes `invoke` do (unless streaming is disabled, when the stream is
+    /// one reply anyway).
+    #[must_use]
+    pub fn with_streaming_field(mut self, streaming: bool) -> Self {
+        self.streaming_field = streaming;
+        self
+    }
+
+    /// `default_headers`: headers added to every Converse and ConverseStream
+    /// request (botocore's `before-send` hook), replacing any of the same
+    /// name.
+    pub fn with_default_headers(mut self, headers: &Map<String, Value>) -> Result<Self> {
+        for (name, value) in headers {
+            let Some(value) = value.as_str() else {
+                return Err(Error::InvalidInput(format!(
+                    "default_headers: the value of `{name}` must be a string"
+                )));
+            };
+            self.http = self.http.with_named_header(name, value)?;
+        }
+        Ok(self)
     }
 
     /// `create_cache_point`.
@@ -821,12 +871,27 @@ impl ChatBedrockConverse {
     pub async fn get_num_tokens_from_messages(
         &self,
         messages: &[langchain_core::messages::Message],
+        tools: Option<&[langchain_core::tools::ToolDefinition]>,
     ) -> Result<usize> {
         self.resolve_profile().await?;
         let model_id = self.base_model();
-        let fallback = || crate::util::gpt2_num_tokens_from_messages(messages);
+        // `super().get_num_tokens_from_messages(messages, tools=tools)`.
+        let fallback = || {
+            if tools.is_some() {
+                tracing::warn!(
+                    "Counting tokens in tool schemas is not yet supported. Ignoring tools."
+                );
+            }
+            crate::util::gpt2_num_tokens_from_messages(messages)
+        };
         if !crate::util::count_tokens_api_supported_for_model(&model_id) {
             return fallback();
+        }
+        if tools.is_some() {
+            tracing::warn!(
+                "Tool schemas are not yet supported by AWS Bedrock count_tokens API. Ignoring \
+                 tools parameter."
+            );
         }
         let converted = match &self.raw_blocks {
             Some(blocks) if !blocks.is_empty() => {
@@ -965,6 +1030,17 @@ impl ChatModel for ChatBedrockConverse {
     }
 
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
+        let disabled = match self.streaming() {
+            Streaming::Enabled => false,
+            Streaming::WithoutTools => !request.tools.is_empty(),
+            Streaming::Disabled => true,
+        };
+        if self.streaming_field && !disabled {
+            // `BaseChatModel._should_stream` with `streaming=True`, unless
+            // `disable_streaming` says otherwise.
+            return langchain_core::language_models::collect_stream(self.stream(request).await?)
+                .await;
+        }
         self.resolve_profile().await?;
         let prepared = self.prepare(request)?;
         let body =
@@ -977,7 +1053,7 @@ impl ChatModel for ChatBedrockConverse {
                 Some(("application/json", body.into())),
             )
             .await
-            .map_err(handle_error("Converse"))?;
+            .map_err(handle_error("Converse", self.http.retry_policy()))?;
         let mut reply: Map<String, Value> = serde_json::from_slice(&raw.body)
             .map_err(|e| Error::Parse(format!("unexpected Bedrock Converse response: {e}")))?;
         reply
@@ -1003,7 +1079,7 @@ impl ChatModel for ChatBedrockConverse {
             .http
             .post_stream_with_attempts(&Self::path(&prepared.model_id, true), &prepared.body)
             .await
-            .map_err(handle_error("ConverseStream"))?;
+            .map_err(handle_error("ConverseStream", self.http.retry_policy()))?;
         let events = eventstream::decode(bytes)
             .map(|event| event.map(Some))
             .chain(futures_stream::once(async { Ok(None) }))
@@ -1015,11 +1091,43 @@ impl ChatModel for ChatBedrockConverse {
         );
         Ok(chunk_stream(events, decoder))
     }
+
+    async fn get_num_tokens_from_messages(
+        &self,
+        messages: &[langchain_core::messages::Message],
+        tools: Option<&[langchain_core::tools::ToolDefinition]>,
+    ) -> Result<u64> {
+        let count =
+            ChatBedrockConverse::get_num_tokens_from_messages(self, messages, tools).await?;
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
+    }
 }
 
 #[cfg(test)]
 mod error_tests {
     use super::*;
+
+    #[test]
+    fn retried_errors_say_retries_ran_out_as_botocore_does() {
+        let throttled = || Error::Provider {
+            provider: "bedrock".into(),
+            status: Some(429),
+            message: r#"ThrottlingException: {"message":"Too many requests"}"#.into(),
+            retryable: true,
+            retry_after: None,
+        };
+        let (error, _, _) = client_error("Converse", throttled(), RetryPolicy::botocore_legacy());
+        assert!(
+            error.to_string().contains(
+                "An error occurred (ThrottlingException) when calling the Converse operation \
+                 (reached max retries: 4): Too many requests"
+            ),
+            "{error}"
+        );
+        // Without retries, or for an error not retried, no note.
+        let (error, _, _) = client_error("Converse", throttled(), RetryPolicy::none());
+        assert!(error.to_string().contains("Converse operation: Too many requests"), "{error}");
+    }
 
     #[test]
     fn reads_codes_as_botocore() {
@@ -1035,7 +1143,7 @@ mod error_tests {
             retryable: false,
             retry_after: None,
         };
-        let error = handle_error("Converse")(other);
+        let error = handle_error("Converse", RetryPolicy::botocore_legacy())(other);
         assert!(!matches!(error, Error::ContextOverflow { .. }));
         assert!(
             error.to_string().ends_with(

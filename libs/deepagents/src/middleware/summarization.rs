@@ -1049,10 +1049,7 @@ fn replace_text(message: &Message, text: String) -> Message {
             content.extend(calls.cloned());
             reply.content = content;
         }
-        Message::Tool(result) => {
-            result.content_blocks.clear();
-            result.content = text;
-        }
+        Message::Tool(result) => result.set_text(text),
         Message::Remove(_) => {}
     }
     message

@@ -35,7 +35,8 @@ pub struct HuggingFaceEmbeddingsConfig {
     /// Where models are cached (`cache_folder`); `None`:
     /// `SENTENCE_TRANSFORMERS_HOME`, else the Hugging Face hub cache.
     pub cache_folder: Option<PathBuf>,
-    /// Model options (`model_kwargs`). Read here: `file_name` (the ONNX file,
+    /// Model options (`model_kwargs`). Read here: `revision`,
+    /// `local_files_only`, `file_name` (the ONNX file,
     /// default `onnx/model.onnx`) and `backend` (only `onnx` runs).
     pub model_kwargs: Map<String, Value>,
     /// `encode` options of documents (`encode_kwargs`).
@@ -45,7 +46,8 @@ pub struct HuggingFaceEmbeddingsConfig {
     pub query_encode_kwargs: Map<String, Value>,
     /// Encode with several workers (`multi_process`), one per CPU core.
     pub multi_process: bool,
-    /// Show a progress bar (`show_progress`); accepted, no bar is drawn.
+    /// Show sentence-transformers' "Batches" progress bar on stderr
+    /// (`show_progress`).
     pub show_progress: bool,
 }
 
@@ -228,7 +230,15 @@ impl HuggingFaceEmbeddings {
             Source::Dir(local.to_path_buf())
         } else {
             let cache = config.cache_folder.clone().unwrap_or_else(default_cache_folder);
-            Source::Hub(HubDownloader::new(cache, hub_endpoint())?, config.model_name.clone())
+            let mut hub = HubDownloader::new(cache, hub_endpoint())?;
+            // `SentenceTransformer(revision=..., local_files_only=...)`.
+            if let Some(revision) = config.model_kwargs.get("revision").and_then(Value::as_str) {
+                hub.revision = revision.to_owned();
+            }
+            if config.model_kwargs.get("local_files_only").and_then(Value::as_bool) == Some(true) {
+                hub.local_files_only = true;
+            }
+            Source::Hub(hub, config.model_name.clone())
         };
         let modules = source.json("modules.json").await?;
         let module_path = |suffix: &str| -> Option<String> {
@@ -345,7 +355,11 @@ impl HuggingFaceEmbeddings {
             })
             .collect();
         let parallel = self.config.multi_process.then_some(0);
-        let mut rows = self.pool.run(texts, batch_size, parallel).await?;
+        // `encode(show_progress_bar=self.show_progress)`: a "Batches" bar;
+        // the multi-process path passes no flag and draws none.
+        let progress =
+            (self.config.show_progress && !self.config.multi_process).then_some("Batches");
+        let mut rows = self.pool.run(texts, batch_size, parallel, progress).await?;
         if self.spec.normalize_module {
             rows.iter_mut().for_each(|r| normalize(r));
         }

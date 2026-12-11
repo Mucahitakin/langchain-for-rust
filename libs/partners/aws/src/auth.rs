@@ -69,7 +69,7 @@ impl BedrockAuth {
 }
 
 /// `region`, else `AWS_REGION` or `AWS_DEFAULT_REGION`, else the profile's `region`.
-pub(crate) fn resolve_region(region: Option<&str>, auth: &BedrockAuth) -> Result<String> {
+pub fn resolve_region(region: Option<&str>, auth: &BedrockAuth) -> Result<String> {
     if let Some(region) = region.map(str::trim).filter(|r| !r.is_empty()) {
         return Ok(region.to_owned());
     }

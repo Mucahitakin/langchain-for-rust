@@ -470,8 +470,17 @@ fn wire_message<'a>(message: &'a Message, compat: &Compatibility) -> Result<Wire
 
 fn wire_message_body<'a>(message: &'a Message, compat: &Compatibility) -> Result<WireMessage<'a>> {
     Ok(match message {
-        Message::System { content, additional_kwargs, .. } => {
-            let mut wire = plain("system", content.into());
+        Message::System { content, content_blocks, additional_kwargs, .. } => {
+            let mut wire = if message.is_list_content() {
+                // List content (`[]` included) goes as a list, as LangChain's
+                // `_format_message_content` leaves it.
+                WireMessage {
+                    content: Some(Content::Parts(parts(content_blocks, compat)?)),
+                    ..plain("system", "".into())
+                }
+            } else {
+                plain("system", content.into())
+            };
             if let Some(role) = additional_kwargs.get("__openai_role__").and_then(Value::as_str) {
                 wire.role = Cow::Borrowed(role);
             }
@@ -793,4 +802,37 @@ fn tool_call<'a>(block: &'a ContentBlock, compat: &Compatibility) -> Option<Wire
         r#type: compat.assistant_tool_call_type.then_some("function"),
         function: WireCall { name, arguments },
     })
+}
+
+/// A message as `_convert_message_to_dict` gives it for Chat Completions,
+/// which `get_num_tokens_from_messages` counts: the message as sent, with an
+/// assistant message's `additional_kwargs["tool_calls"]` (only `id`, `type`
+/// and `function`) or else `additional_kwargs["function_call"]` when it has
+/// no tool calls of its own.
+#[cfg(feature = "tiktoken")]
+pub(super) fn message_dict(message: &Message, compat: &Compatibility) -> Result<Value> {
+    let mut dict = serde_json::to_value(wire_message(message, compat)?)
+        .map_err(|e| Error::InvalidInput(e.to_string()))?;
+    if let (Message::Ai(reply), Value::Object(map)) = (message, &mut dict)
+        && !map.contains_key("tool_calls")
+    {
+        if let Some(Value::Array(calls)) = reply.additional_kwargs.get("tool_calls") {
+            let calls = calls
+                .iter()
+                .map(|call| match call {
+                    Value::Object(call) => Value::Object(
+                        call.iter()
+                            .filter(|(k, _)| matches!(k.as_str(), "id" | "type" | "function"))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                })
+                .collect();
+            map.insert("tool_calls".into(), Value::Array(calls));
+        } else if let Some(call) = reply.additional_kwargs.get("function_call") {
+            map.insert("function_call".into(), call.clone());
+        }
+    }
+    Ok(dict)
 }

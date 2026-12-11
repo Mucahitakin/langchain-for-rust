@@ -1,7 +1,7 @@
 //! `langchain_core.messages.utils.convert_to_openai_messages` with its
 //! defaults (`text_format="string"`, `include_id=False`,
-//! `pass_through_unknown_blocks=True`), the messages `ChatBedrock` sends
-//! to OpenAI and Qwen models.
+//! `pass_through_unknown_blocks=True`), and the reverse: `convert_to_messages`
+//! of message dicts (`_convert_to_message`).
 //!
 //! Content blocks are the dictionaries a Python caller would have written:
 //! a non-standard block is its value, every other block its LangChain v1
@@ -10,11 +10,47 @@
 //! `invalid_tool_call` and `reasoning` blocks of AI
 //! messages are left out; their tool calls travel in `tool_calls`.
 
-use langchain_core::utils::python::repr_value;
-use langchain_core::{ContentBlock, Error, Message, Result};
+use crate::utils::python::repr_value;
+use crate::{ContentBlock, Error, Message, Result};
 use serde_json::{Map, Value, json};
 
-use crate::util::{py_dumps, str_of, truthy};
+use super::python::python_json_dumps_with;
+
+/// Python truthiness of a JSON value (`None` for a missing key).
+fn truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+/// A string value, or `""`.
+fn str_of(value: Option<&Value>) -> &str {
+    value.and_then(Value::as_str).unwrap_or_default()
+}
+
+/// `type(value).__name__` of the Python object a JSON value loads as.
+fn py_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(n) if n.is_f64() => "float",
+        Value::Number(_) => "int",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
+/// `json.dumps(value)` (`ascii` true) or `json.dumps(value,
+/// ensure_ascii=False)`.
+fn py_dumps(value: &Value, ascii: bool) -> String {
+    python_json_dumps_with(value, ascii)
+}
 
 /// `is_data_content_block` of langchain-core.
 fn is_data_content_block(block: &Map<String, Value>) -> bool {
@@ -171,7 +207,7 @@ fn role(message: &Message) -> Result<String> {
             Some(other) => {
                 return Err(Error::InvalidInput(format!(
                     "Expected '__openai_role__' to be a str, got {}",
-                    crate::util::py_type_name(other)
+                    py_type_name(other)
                 )));
             }
         },
@@ -242,7 +278,7 @@ fn tool_call_json(id: &Value, name: &Value, arguments: Value) -> Value {
 }
 
 /// `convert_to_openai_messages(messages)`.
-pub(crate) fn convert_to_openai_messages(messages: &[Message]) -> Result<Vec<Value>> {
+pub fn convert_to_openai_messages(messages: &[Message]) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for (i, message) in messages.iter().enumerate() {
         let mut msg = Map::new();
@@ -258,7 +294,7 @@ pub(crate) fn convert_to_openai_messages(messages: &[Message]) -> Result<Vec<Val
                     Ok(tool_call_json(
                         &json!(c.id),
                         &json!(c.name),
-                        py_dumps(&c.args, false)?.into(),
+                        py_dumps(&c.args, false).into(),
                     ))
                 })
                 .collect::<Result<_>>()?,
@@ -309,7 +345,7 @@ pub(crate) fn convert_to_openai_messages(messages: &[Message]) -> Result<Vec<Val
                     other => {
                         return Err(Error::InvalidInput(format!(
                             "AttributeError: '{}' object has no attribute 'get'",
-                            crate::util::py_type_name(other)
+                            py_type_name(other)
                         )));
                     }
                 };
@@ -426,7 +462,7 @@ pub(crate) fn convert_to_openai_messages(messages: &[Message]) -> Result<Vec<Val
                         ));
                     }
                     if !ai_ids.contains(&block["id"]) {
-                        let arguments = py_dumps(&block["input"], false)?;
+                        let arguments = py_dumps(&block["input"], false);
                         push_tool_call(
                             &mut msg,
                             tool_call_json(&block["id"], &block["name"], arguments.into()),
@@ -473,7 +509,7 @@ pub(crate) fn convert_to_openai_messages(messages: &[Message]) -> Result<Vec<Val
                             block,
                         ));
                     };
-                    content.push(json!({"type": "text", "text": py_dumps(value, true)?}));
+                    content.push(json!({"type": "text", "text": py_dumps(value, true)}));
                 } else if kind == Some("guard_content") || block.contains_key("guard_content") {
                     let text = block.get("guard_content").and_then(|g| g.get("text"));
                     let Some(text) = text else {
@@ -579,19 +615,235 @@ fn tool_result_messages(block: &Map<String, Value>) -> Result<Vec<Value>> {
         other => {
             return Err(Error::InvalidInput(format!(
                 "ToolMessage content must be a str or list, got {}",
-                crate::util::py_type_name(other)
+                py_type_name(other)
             )));
         }
     };
-    let mut tool = langchain_core::messages::ToolMessage::new(tool_call_id, "", content);
+    let mut tool = super::ToolMessage::new(tool_call_id, "", content);
     tool.content_blocks = content_blocks;
     tool.is_error = truthy(block.get("is_error"));
     convert_to_openai_messages(&[Message::Tool(tool)])
 }
 
+/// `json.loads(text, strict=False)`: control characters are allowed
+/// inside strings.
+fn loads_non_strict(text: &str) -> Result<Value> {
+    let mut escaped = String::with_capacity(text.len());
+    let (mut in_string, mut backslash) = (false, false);
+    for c in text.chars() {
+        if in_string {
+            if backslash {
+                backslash = false;
+            } else if c == '\\' {
+                backslash = true;
+            } else if c == '"' {
+                in_string = false;
+            } else if c < ' ' {
+                escaped.push_str(&format!("\\u{:04x}", u32::from(c)));
+                continue;
+            }
+        } else if c == '"' {
+            in_string = true;
+        }
+        escaped.push(c);
+    }
+    serde_json::from_str(&escaped).map_err(|e| Error::Parse(e.to_string()))
+}
+
+fn coercion_error(message: &str) -> Error {
+    Error::Value(crate::create_message(message, crate::ErrorCode::MessageCoercionFailure))
+}
+
+/// Python's `_create_message_from_message_type`: a message of
+/// `message_type` with `content` and the given keyword arguments
+/// (`name`, `tool_call_id`, `tool_calls`, `id`, and the rest, which become
+/// `additional_kwargs`).
+///
+/// # Errors
+///
+/// [`Error::Value`] for an unknown type (and for `"function"`: LangChain
+/// Rust has no `FunctionMessage`), [`Error::Parse`] for tool call
+/// arguments that are not JSON, [`Error::InvalidInput`] for an OpenAI
+/// tool call without `id` or `name` (Python's `KeyError`).
+pub fn create_message_from_message_type(
+    message_type: &str,
+    content: Value,
+    kwargs: Map<String, Value>,
+) -> Result<Message> {
+    let mut additional = kwargs;
+    let name = additional.remove("name").filter(|v| !v.is_null());
+    let tool_call_id = additional.remove("tool_call_id").filter(|v| !v.is_null());
+    let tool_calls = additional.remove("tool_calls").filter(|v| !v.is_null());
+    let id = additional.remove("id").filter(|v| !v.is_null());
+    let mut data = Map::new();
+    if let Some(name) = name {
+        data.insert("name".into(), name);
+    }
+    if let Some(tool_call_id) = &tool_call_id {
+        data.insert("tool_call_id".into(), tool_call_id.clone());
+    }
+    if !additional.is_empty() {
+        if let Some(metadata) = additional.remove("response_metadata").filter(|m| truthy(Some(m))) {
+            data.insert("response_metadata".into(), metadata);
+        }
+        if let Some(Value::Object(nested)) = additional.remove("additional_kwargs") {
+            additional.extend(nested);
+        }
+    }
+    if let Some(id) = &id {
+        data.insert("id".into(), id.clone());
+    }
+    if let Some(tool_calls) = tool_calls {
+        let mut calls = Vec::new();
+        for call in tool_calls.as_array().into_iter().flatten() {
+            let Some(function) = call.get("function") else {
+                calls.push(call.clone());
+                continue;
+            };
+            let mut args = get_value(function, "arguments")?.clone();
+            if let Value::String(text) = &args {
+                args = loads_non_strict(text)?;
+            }
+            calls.push(json!({
+                "name": get_value(function, "name")?,
+                "args": args,
+                "id": get_value(call, "id")?,
+                "type": "tool_call",
+            }));
+        }
+        data.insert("tool_calls".into(), Value::Array(calls));
+    }
+    data.insert("content".into(), content);
+    let kind = match message_type {
+        "human" | "user" => {
+            additional.remove("example");
+            "human"
+        }
+        "ai" | "assistant" => {
+            additional.remove("example");
+            "ai"
+        }
+        "system" | "developer" => {
+            if message_type == "developer" {
+                additional.insert("__openai_role__".into(), json!("developer"));
+            }
+            "system"
+        }
+        "tool" => {
+            if let Some(artifact) = additional.remove("artifact") {
+                data.insert("artifact".into(), artifact);
+            }
+            if let Some(status) = additional.remove("status").filter(|s| !s.is_null()) {
+                data.insert("status".into(), status);
+            }
+            if tool_call_id.is_none() {
+                return Err(Error::Value(
+                    "1 validation error for ToolMessage\ntool_call_id\n  Field required".into(),
+                ));
+            }
+            "tool"
+        }
+        "function" => {
+            return Err(Error::Value(
+                "FunctionMessage (message type 'function') is not supported by LangChain Rust"
+                    .into(),
+            ));
+        }
+        "remove" => {
+            return Ok(Message::remove(id.as_ref().map(py_str).unwrap_or_default()));
+        }
+        other => {
+            return Err(coercion_error(&format!(
+                "Unexpected message type: '{other}'. Use one of 'human', 'user', 'ai', \
+                 'assistant', 'function', 'tool', 'system', or 'developer'."
+            )));
+        }
+    };
+    data.insert("additional_kwargs".into(), Value::Object(additional));
+    super::python::message_from_python(kind, &data)
+}
+
+/// Class names of the `Serializable` constructor envelope that
+/// [`convert_to_message`] unpacks, Python's `_LC_CONSTRUCTOR_NAME_TO_TYPE`.
+fn lc_constructor_type(class: &str) -> Option<&'static str> {
+    Some(match class {
+        "HumanMessage" | "HumanMessageChunk" => "human",
+        "AIMessage" | "AIMessageChunk" => "ai",
+        "SystemMessage" | "SystemMessageChunk" => "system",
+        "FunctionMessage" | "FunctionMessageChunk" => "function",
+        "ToolMessage" | "ToolMessageChunk" => "tool",
+        "RemoveMessage" => "remove",
+        _ => return None,
+    })
+}
+
+/// Python's `_convert_to_message` for the JSON forms of a message: a
+/// string (a human message), a `[role, content]` pair, a dict with `role`
+/// (or `type`) and `content` (such as an OpenAI chat message), or the
+/// `Serializable` constructor envelope `{"lc": 1, "type": "constructor",
+/// "id": [..., "<ClassName>"], "kwargs": {...}}`.
+///
+/// # Errors
+///
+/// [`Error::Value`] when the value is not a message in one of these forms,
+/// as Python's `ValueError` / `NotImplementedError`; otherwise the errors
+/// of [`create_message_from_message_type`].
+pub fn convert_to_message(value: &Value) -> Result<Message> {
+    match value {
+        Value::String(text) => create_message_from_message_type("human", json!(text), Map::new()),
+        Value::Array(items) => match items.as_slice() {
+            [role, template] => {
+                let role = role.as_str().map_or_else(|| py_str(role), str::to_owned);
+                create_message_from_message_type(&role, template.clone(), Map::new())
+            }
+            _ => Err(Error::Value("Message as a sequence must be (role string, template)".into())),
+        },
+        Value::Object(message) => {
+            if message.get("lc") == Some(&json!(1))
+                && message.get("type") == Some(&json!("constructor"))
+                && let (Some(Value::Array(id)), Some(Value::Object(kwargs))) =
+                    (message.get("id"), message.get("kwargs"))
+                && let Some(mapped) =
+                    id.last().and_then(Value::as_str).and_then(lc_constructor_type)
+            {
+                let mut unpacked = Map::new();
+                unpacked.insert("type".into(), json!(mapped));
+                unpacked.extend(kwargs.clone());
+                return convert_to_message(&Value::Object(unpacked));
+            }
+            let mut kwargs = message.clone();
+            let kind = kwargs.remove("role").or_else(|| kwargs.remove("type"));
+            let content = kwargs.remove("content");
+            let (Some(kind), Some(content)) = (kind, content) else {
+                return Err(coercion_error(&format!(
+                    "Message dict must contain 'role' and 'content' keys, got {}",
+                    repr_value(value)
+                )));
+            };
+            let content = if truthy(Some(&content)) { content } else { json!("") };
+            let kind = kind.as_str().map_or_else(|| py_str(&kind), str::to_owned);
+            create_message_from_message_type(&kind, content, kwargs)
+        }
+        other => Err(coercion_error(&format!(
+            "Unsupported message type: <class '{}'>",
+            py_type_name(other)
+        ))),
+    }
+}
+
+/// Python's `convert_to_messages` for a list of the JSON forms
+/// [`convert_to_message`] reads.
+///
+/// # Errors
+///
+/// The first error of [`convert_to_message`].
+pub fn convert_to_messages(values: &[Value]) -> Result<Vec<Message>> {
+    values.iter().map(convert_to_message).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::panic)]
 
     use super::*;
 
@@ -653,5 +905,73 @@ mod tests {
         };
         let error = convert_to_openai_messages(&[bad]).unwrap_err().to_string();
         assert!(error.contains("is missing expected key(s) ['name', 'input']"), "{error}");
+    }
+
+    #[test]
+    fn dicts_convert_to_messages_as_in_python() {
+        let ai = convert_to_message(&json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{"type": "function", "id": "c1",
+                "function": {"name": "f", "arguments": "{\"a\": \"x\ny\"}"}}],
+            "refusal": "no",
+        }))
+        .unwrap();
+        let Message::Ai(ai) = ai else { panic!("not ai") };
+        let calls: Vec<_> = ai.tool_calls().collect();
+        assert_eq!(calls[0].name, "f");
+        assert_eq!(calls[0].args, json!({"a": "x\ny"}));
+        assert_eq!(ai.additional_kwargs["refusal"], json!("no"));
+        assert_eq!(ai.text(), "");
+
+        let developer = convert_to_message(&json!({"role": "developer", "content": "d"})).unwrap();
+        let Message::System { additional_kwargs, content, .. } = developer else { panic!() };
+        assert_eq!(content, "d");
+        assert_eq!(additional_kwargs["__openai_role__"], json!("developer"));
+
+        let tool = convert_to_message(&json!({"type": "tool", "content": "r",
+            "tool_call_id": "c1", "status": "error", "artifact": [1]}))
+        .unwrap();
+        let Message::Tool(tool) = tool else { panic!() };
+        assert!(tool.is_error);
+        assert_eq!(tool.artifact, Some(json!([1])));
+
+        let pair = convert_to_message(&json!(["user", "hi"])).unwrap();
+        assert!(matches!(pair, Message::Human { .. }));
+        let lc = convert_to_message(&json!({"lc": 1, "type": "constructor",
+            "id": ["langchain", "schema", "messages", "HumanMessage"],
+            "kwargs": {"content": "h", "id": "1"}}))
+        .unwrap();
+        assert_eq!(lc.id(), Some("1"));
+
+        let missing = convert_to_message(&json!({"role": "user"})).unwrap_err().to_string();
+        assert!(missing.starts_with("Message dict must contain 'role' and 'content' keys, got"));
+        assert!(missing.contains("MESSAGE_COERCION_FAILURE"));
+        let unknown = convert_to_message(&json!({"role": "x", "content": ""})).unwrap_err();
+        assert!(unknown.to_string().starts_with("Unexpected message type: 'x'."));
+        assert!(convert_to_message(&json!({"role": "tool", "content": "r"})).is_err());
+    }
+
+    #[test]
+    fn openai_round_trip_keeps_text_and_tool_calls() {
+        let messages = vec![
+            Message::human("hi"),
+            Message::Ai(crate::AiMessage {
+                content: vec![ContentBlock::ToolCall(crate::ToolCall {
+                    extras: Map::new(),
+                    id: "c1".into(),
+                    name: "f".into(),
+                    args: json!({"q": "é"}),
+                })],
+                ..crate::AiMessage::default()
+            }),
+        ];
+        let openai = convert_to_openai_messages(&messages).unwrap();
+        assert_eq!(openai[1]["tool_calls"][0]["function"]["arguments"], json!("{\"q\": \"é\"}"));
+        let back = convert_to_messages(&openai).unwrap();
+        assert_eq!(back[0].text(), "hi");
+        assert_eq!(back[0].id(), None);
+        let Message::Ai(ai) = &back[1] else { panic!() };
+        assert_eq!(ai.tool_calls().next().unwrap().args, json!({"q": "é"}));
     }
 }

@@ -82,3 +82,43 @@ async fn batch_as_completed_yields_in_completion_order() {
         slow.batch_as_completed(vec![30, 10], 1).map(|(i, _)| i).collect().await;
     assert_eq!(serial, [0, 1]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn retry_batch_reruns_the_failed_inputs_together() {
+    // Python's `RunnableRetry._batch`: input 1 fails twice, input 2 always.
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let failures = std::sync::Arc::new(AtomicUsize::new(0));
+    let step = runnable_fn(move |x: u32| {
+        let seen = seen.clone();
+        let failures = failures.clone();
+        async move {
+            seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(x);
+            match x {
+                1 if failures.fetch_add(1, Ordering::SeqCst) < 2 => {
+                    Err(Error::InvalidInput("flaky".into()))
+                }
+                2 => Err(Error::InvalidInput("broken".into())),
+                _ => Ok(x * 10),
+            }
+        }
+    });
+    let results = step.with_retry().batch(vec![0, 1, 2], 1).await;
+    assert_eq!(results[0].as_ref().ok(), Some(&0));
+    assert_eq!(results[1].as_ref().ok(), Some(&10));
+    // Python's `result.pop(0)`: input 2 never succeeded, and the last
+    // attempt's first result (input 1's output) is what it gets.
+    assert_eq!(results[2].as_ref().ok(), Some(&10));
+    // Attempt 1 runs all three, attempts 2 and 3 only the failed ones.
+    let calls = calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    assert_eq!(calls, [0, 1, 2, 1, 2, 1, 2]);
+
+    // An error not to retry fails the whole batch.
+    let step = runnable_fn(|x: u32| async move {
+        if x == 1 { Err(Error::Config("no".into())) } else { Ok(x) }
+    });
+    let retry = step.with_retry().with_retry_if(|e| matches!(e, Error::InvalidInput(_)));
+    let results = retry.batch(vec![0, 1, 2], 2).await;
+    assert!(results.iter().all(Result::is_err));
+    assert!(matches!(results[1], Err(Error::Config(_))));
+}

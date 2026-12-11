@@ -124,6 +124,10 @@ pub struct ToolCommand {
     /// The blocks of a multimodal answer, LangChain's list content; empty for
     /// plain text. When not empty, they are the answer.
     pub content_blocks: Vec<ContentBlock>,
+    /// The answer is a list even when
+    /// [`content_blocks`](Self::content_blocks) is empty (a tool returning
+    /// `[]`); [`blocks`](Self::blocks) sets it.
+    pub list_content: bool,
     /// Whether the call failed.
     pub is_error: bool,
     /// Data kept in the answer but not shown to the model, LangChain's
@@ -149,6 +153,7 @@ impl ToolCommand {
         Self {
             content: crate::messages::text_of(&blocks),
             content_blocks: blocks,
+            list_content: true,
             ..Self::default()
         }
     }
@@ -219,6 +224,7 @@ impl ToolCommand {
             name: name.into(),
             content: self.content.clone(),
             content_blocks: self.content_blocks.clone(),
+            list_content: self.list_content,
             is_error: self.is_error,
             artifact: self.artifact.clone(),
             ..ToolMessage::default()

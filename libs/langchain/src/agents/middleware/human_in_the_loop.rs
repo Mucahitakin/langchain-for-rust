@@ -670,6 +670,7 @@ fn output_of(message: ToolMessage) -> ToolOutput {
     ToolOutput {
         content: message.content,
         content_blocks: message.content_blocks,
+        list_content: message.list_content,
         is_error: message.is_error,
         artifact: message.artifact,
         additional_kwargs: message.additional_kwargs,

@@ -82,6 +82,15 @@ impl ChatModel for ChatXai {
         self.0.supports_media(media_type)
     }
 
+    /// `BaseChatOpenAI`'s tiktoken count, which `ChatXAI` inherits.
+    async fn get_num_tokens_from_messages(
+        &self,
+        messages: &[langchain_core::Message],
+        tools: Option<&[langchain_core::tools::ToolDefinition]>,
+    ) -> Result<u64> {
+        self.0.get_num_tokens_from_messages(messages, tools).await
+    }
+
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
         match self.without_rejected_stop(request) {
             Some(request) => self.0.generate(&request).await,

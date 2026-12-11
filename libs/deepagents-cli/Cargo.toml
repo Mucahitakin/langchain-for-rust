@@ -52,6 +52,8 @@ langchain = { workspace = true, features = [
 ] }
 langchain-core.workspace = true
 langchain-http.workspace = true
+# `openai_codex`: ChatGPT OAuth and the Codex model.
+langchain-openai.workspace = true
 langgraph.workspace = true
 langgraph-checkpoint-sqlite.workspace = true
 # `fetch_url`: no proxies, DNS pinned to the validated addresses, a cookie jar

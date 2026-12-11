@@ -525,12 +525,20 @@ async fn context_editing_takes_python_s_parameters() {
         json!({"cleared": true, "strategy": "clear_tool_uses"})
     );
 
-    // `token_count_method="model"` needs a model that counts tokens.
-    let model = fake(vec![says("ok")]);
-    let editing = ContextEditing::default().token_count_method(TokenCountMethod::Model);
-    let agent = Agent::builder(model.clone()).middleware(editing).build().unwrap();
-    let error = agent.run("x").await.unwrap_err().to_string();
-    assert!(error.contains("token_count_method=\"model\""), "{error}");
+    // `token_count_method="model"`: the model's own count, given the
+    // system message and the tools.
+    let inner = fake(vec![echoes(&["first"]), says("ok")]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(Counting { inner: inner.clone(), seen: seen.clone() });
+    let edit = ClearToolUsesEdit { trigger: 50, keep: 0, ..ClearToolUsesEdit::default() };
+    let editing = ContextEditing::new([edit]).token_count_method(TokenCountMethod::Model);
+    let agent =
+        Agent::builder(model).system("sys").tool(echo()).middleware(editing).build().unwrap();
+    let _ = agent.run("x").await.unwrap();
+    assert_eq!(tool_texts(&inner.requests()[1].messages), ["[cleared]"]);
+    let seen = seen.lock().unwrap().clone();
+    assert!(matches!(seen[0].0.first(), Some(Message::System { .. })), "{seen:?}");
+    assert_eq!(seen[0].1, 1);
     // A token counter takes precedence over it.
     let model = fake(vec![says("ok")]);
     let editing = ContextEditing::default()
@@ -951,4 +959,40 @@ async fn one_stream_reports_nodes_tools_and_tokens() {
         }
     }
     assert_eq!(seen, [r#"start echo {"text":"hi"}"#, "end echo hi", "token done"]);
+}
+
+/// What a [`Counting`] model was asked to count: the messages and the
+/// number of tools.
+type Seen = (Vec<Message>, usize);
+
+/// A model with its own token count: 100 per message.
+struct Counting {
+    inner: Arc<FakeChatModel>,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+#[async_trait::async_trait]
+impl ChatModel for Counting {
+    fn provider(&self) -> &str {
+        self.inner.provider()
+    }
+
+    fn model_name(&self) -> &str {
+        self.inner.model_name()
+    }
+
+    async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
+        self.inner.generate(request).await
+    }
+
+    async fn get_num_tokens_from_messages(
+        &self,
+        messages: &[Message],
+        tools: Option<&[langchain::tools::ToolDefinition]>,
+    ) -> Result<u64> {
+        let tools = tools.map_or(0, <[_]>::len);
+        self.seen.lock().unwrap().push((messages.to_vec(), tools));
+        let cleared = messages.iter().any(|m| m.text() == "[cleared]");
+        Ok(if cleared { 0 } else { 100 * messages.len() as u64 })
+    }
 }

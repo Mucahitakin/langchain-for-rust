@@ -75,10 +75,10 @@ pub enum Provider {
     /// `HUGGINGFACEHUB_API_TOKEN`, `HUGGINGFACEHUB_API_KEY`). Model names may
     /// keep a `:provider` suffix. Part of `community`.
     HuggingFace,
-    /// `ibm`: watsonx.ai with an IAM API key from `WATSONX_AI_APIKEY`, the
-    /// service URL from `WATSONX_AI_SERVICE_URL` (or `WATSONX_AI_URL`) and the
-    /// project from `WATSONX_AI_PROJECT_ID` (or the space from
-    /// `WATSONX_AI_SPACE_ID`). Part of `community`.
+    /// `ibm`: watsonx.ai at `url` (else `WATSONX_URL`) in `project_id` (else
+    /// `WATSONX_PROJECT_ID`) or `space_id` (else `WATSONX_SPACE_ID`): an API key
+    /// (`WATSONX_API_KEY`) or token (`WATSONX_TOKEN`) on IBM Cloud, and on
+    /// Cloud Pak for Data a user with a password or API key. Part of `community`.
     Ibm,
     /// `writer`, key from `WRITER_API_KEY`. Part of `community`; not a
     /// LangChain `init_chat_model` provider.
@@ -794,6 +794,22 @@ impl ChatModel for ConfigurableModel {
         let model = self.resolve(&request.configurable)?;
         model.stream(&self.bound_request(request)).await
     }
+
+    /// Python's `__getattr__`: the default model's count; without a
+    /// default configuration, Python's `AttributeError`.
+    async fn get_num_tokens_from_messages(
+        &self,
+        messages: &[langchain_core::Message],
+        tools: Option<&[langchain_core::tools::ToolDefinition]>,
+    ) -> Result<u64> {
+        if self.default_config.is_empty() {
+            return Err(langchain_core::Error::Value(
+                "get_num_tokens_from_messages is not a BaseChatModel attribute.".into(),
+            ));
+        }
+        let model = self.resolve(&Map::new())?;
+        model.get_num_tokens_from_messages(messages, tools).await
+    }
 }
 
 impl std::fmt::Debug for ConfigurableModel {
@@ -1428,6 +1444,14 @@ fn class_spec(provider: Provider) -> ClassSpec {
         Provider::Bedrock => ClassSpec {
             class: "ChatBedrock",
             fields: &[&[
+                "client",
+                "bedrock_client",
+                "bedrock_api_key",
+                "config",
+                "provider_stop_sequence_key_name_map",
+                "provider_stop_reason_key_map",
+                "system_prompt_with_tools",
+                "beta_use_converse_api",
                 "region_name",
                 "credentials_profile_name",
                 "aws_access_key_id",
@@ -1445,6 +1469,7 @@ fn class_spec(provider: Provider) -> ClassSpec {
             aliases: &[
                 ("region", "region_name"),
                 ("base_model", "base_model_id"),
+                ("bedrock_api_key", "api_key"),
                 ("stop", "stop_sequences"),
             ],
             body: &[],
@@ -1453,6 +1478,18 @@ fn class_spec(provider: Provider) -> ClassSpec {
         Provider::BedrockConverse => ClassSpec {
             class: "ChatBedrockConverse",
             fields: &[&[
+                "client",
+                "bedrock_client",
+                "system",
+                "bedrock_api_key",
+                "streaming",
+                "default_headers",
+                "config",
+                "additional_model_response_field_paths",
+                "supports_tool_choice_values",
+                "output_config",
+                "guard_last_turn_only",
+                "raw_blocks",
                 "region_name",
                 "credentials_profile_name",
                 "aws_access_key_id",
@@ -1474,6 +1511,7 @@ fn class_spec(provider: Provider) -> ClassSpec {
                 ("base_model", "base_model_id"),
                 ("stop", "stop_sequences"),
                 ("guardrails", "guardrail_config"),
+                ("bedrock_api_key", "api_key"),
             ],
             body: &[],
             raise_declared: false,
@@ -1922,13 +1960,18 @@ fn connect(settings: &Settings, extras: &Extras) -> Result<Arc<dyn ChatModel>> {
         Provider::AzureOpenAi => {
             let mut client = settings.client.clone();
             let deployment = ["azure_deployment", "deployment_name"];
-            let azure = azure_target(&mut client, conn, model, &deployment)?;
-            let mut chat = langchain_openai::AzureChatOpenAi::with_config(
-                azure.deployment,
-                azure.api,
-                &azure.credential,
-                azure.http,
-            )?;
+            let mut chat = match conn.base_url.clone() {
+                Some(base_url) => azure_base_url_chat(&mut client, conn, model, &base_url)?,
+                None => {
+                    let azure = azure_target(&mut client, conn, model, &deployment)?;
+                    langchain_openai::AzureChatOpenAi::with_config(
+                        azure.deployment,
+                        azure.api,
+                        &azure.credential,
+                        azure.http,
+                    )?
+                }
+            };
             if let Some(organization) = organization(&mut client)? {
                 chat = chat.with_header("openai-organization", &organization)?;
             }
@@ -1995,6 +2038,14 @@ fn connect(settings: &Settings, extras: &Extras) -> Result<Arc<dyn ChatModel>> {
                     "service_tier",
                     "request_metadata",
                     "performance_config",
+                    "system",
+                    "additional_model_response_field_paths",
+                    "supports_tool_choice_values",
+                    "output_config",
+                    "guard_last_turn_only",
+                    "raw_blocks",
+                    "streaming",
+                    "default_headers",
                 ],
             )?;
             let mut chat = langchain_aws::ChatBedrockConverse::with_auth(
@@ -2041,6 +2092,51 @@ fn connect(settings: &Settings, extras: &Extras) -> Result<Arc<dyn ChatModel>> {
             if let Some(value) = args.extra.remove("performance_config") {
                 chat = chat.with_performance_config(value);
             }
+            if let Some(value) = args.extra.remove("system") {
+                // `system`: a list of strings or Bedrock system blocks.
+                let system = match value {
+                    Value::Array(items) => items,
+                    other => return Err(invalid("system", "a list", &other)),
+                };
+                chat = chat.with_system(system);
+            }
+            if let Some(value) = args.extra.remove("additional_model_response_field_paths") {
+                let paths = serde_json::from_value::<Vec<String>>(value.clone()).map_err(|_| {
+                    invalid("additional_model_response_field_paths", "a list of strings", &value)
+                })?;
+                chat = chat.with_additional_model_response_field_paths(paths);
+            }
+            if let Some(value) = args.extra.remove("supports_tool_choice_values") {
+                let values =
+                    serde_json::from_value::<Vec<String>>(value.clone()).map_err(|_| {
+                        invalid("supports_tool_choice_values", "a list of strings", &value)
+                    })?;
+                chat = chat.with_tool_choice_values(values);
+            }
+            if let Some(value) = args.extra.remove("output_config") {
+                chat = chat.with_output_config(Value::Object(object_arg("output_config", value)?));
+            }
+            if let Some(value) = args.extra.remove("guard_last_turn_only") {
+                let on = value
+                    .as_bool()
+                    .ok_or_else(|| invalid("guard_last_turn_only", "a boolean", &value))?;
+                chat = chat.with_guard_last_turn_only(on);
+            }
+            if let Some(value) = args.extra.remove("raw_blocks") {
+                let blocks = match value {
+                    Value::Array(items) => items,
+                    other => return Err(invalid("raw_blocks", "a list", &other)),
+                };
+                chat = chat.with_raw_blocks(blocks);
+            }
+            if let Some(value) = args.extra.remove("streaming") {
+                let streaming =
+                    value.as_bool().ok_or_else(|| invalid("streaming", "a boolean", &value))?;
+                chat = chat.with_streaming_field(streaming);
+            }
+            if let Some(value) = args.extra.remove("default_headers") {
+                chat = chat.with_default_headers(&object_arg("default_headers", value)?)?;
+            }
             return Ok(Arc::new(chat));
         }
         #[cfg(feature = "aws")]
@@ -2048,7 +2144,16 @@ fn connect(settings: &Settings, extras: &Extras) -> Result<Arc<dyn ChatModel>> {
             let mut args = bedrock_args(
                 settings,
                 conn,
-                &["streaming", "guardrails", "service_tier", "request_metadata"],
+                &[
+                    "streaming",
+                    "guardrails",
+                    "service_tier",
+                    "request_metadata",
+                    "system_prompt_with_tools",
+                    "beta_use_converse_api",
+                    "provider_stop_sequence_key_name_map",
+                    "provider_stop_reason_key_map",
+                ],
             )?;
             let mut chat = langchain_aws::ChatBedrock::with_auth(
                 model,
@@ -2097,6 +2202,31 @@ fn connect(settings: &Settings, extras: &Extras) -> Result<Arc<dyn ChatModel>> {
             }
             if let Some(value) = args.extra.remove("service_tier") {
                 chat = chat.with_service_tier(service_tier_arg(&value, false)?)?;
+            }
+            if let Some(value) = args.extra.remove("system_prompt_with_tools") {
+                let prompt = value
+                    .as_str()
+                    .ok_or_else(|| invalid("system_prompt_with_tools", "a string", &value))?;
+                chat = chat.with_system_prompt_with_tools(prompt);
+            }
+            if let Some(value) = args.extra.remove("beta_use_converse_api") {
+                // `set_beta_use_converse_api` keeps a value that is given.
+                let on = value
+                    .as_bool()
+                    .ok_or_else(|| invalid("beta_use_converse_api", "a boolean", &value))?;
+                chat = chat.with_converse_api(on);
+            }
+            if let Some(value) = args.extra.remove("provider_stop_sequence_key_name_map") {
+                chat = chat.with_stop_sequence_keys(object_arg(
+                    "provider_stop_sequence_key_name_map",
+                    value,
+                )?);
+            }
+            if let Some(value) = args.extra.remove("provider_stop_reason_key_map") {
+                // ChatBedrock reads it only where `_generate` streams a
+                // provider other than Anthropic, which then fails before
+                // the result it shapes is returned; it has no effect.
+                object_arg("provider_stop_reason_key_map", value)?;
             }
             if let Some(value) = args.extra.remove("request_metadata") {
                 chat = chat.with_request_metadata(object_arg("request_metadata", value)?)?;
@@ -2276,7 +2406,7 @@ fn connect(settings: &Settings, extras: &Extras) -> Result<Arc<dyn ChatModel>> {
         #[cfg(feature = "community")]
         Provider::Ibm => {
             use langchain_community::chat_models::{
-                ChatWatsonx, WatsonxAuth, WatsonxScope, service_url_from_env,
+                ChatWatsonx, WatsonxScope, service_url_from_env,
             };
             let mut rest = settings.client.clone();
             let url = match take_text(&mut rest, &["url"])? {
@@ -2291,23 +2421,9 @@ fn connect(settings: &Settings, extras: &Extras) -> Result<Arc<dyn ChatModel>> {
                 (None, None) => WatsonxScope::from_env()?,
             };
             // `apikey` is `api_key`'s field, given to the connection.
-            let token = take_text(&mut rest, &["token"])?;
-            let auth = match (conn.api_key.as_ref(), token) {
-                (Some(key), _) => WatsonxAuth::iam(key)?,
-                (None, Some(token)) => WatsonxAuth::bearer_token(SecretString::new(token)),
-                (None, None) => WatsonxAuth::from_env()?,
-            };
-            // Cloud Pak for Data sign-in is not implemented by `ChatWatsonx`.
-            for name in ["username", "password", "instance_id", "version", "verify"] {
-                if rest.contains_key(name) {
-                    return Err(Error::InvalidInput(format!(
-                        "`{name}` (IBM Cloud Pak for Data) is not supported; use `apikey` or \
-                         `token`"
-                    )));
-                }
-            }
+            let (auth, http) = watsonx_auth(&mut rest, conn, &url)?;
             no_client(&rest, settings.provider)?;
-            let chat = ChatWatsonx::with_config(model, scope, &auth, conn.http(&url))?;
+            let chat = ChatWatsonx::with_config(model, scope, &auth, http)?;
             let body = &settings.body;
             return Ok(Arc::new(with_fields(chat, body, |m, k, v| m.with_body_field(k, v))?));
         }
@@ -2396,6 +2512,10 @@ fn bedrock_args(settings: &Settings, conn: &Connection, extra: &[&str]) -> Resul
     let endpoint = take_text(&mut rest, &["endpoint_url"])?;
     let provider = take_text(&mut rest, &["provider"])?;
     let base = take_text(&mut rest, &["base_model_id", "base_model"])?;
+    let botocore = match rest.remove("config") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(object_arg("config", value)?),
+    };
     let stop = match rest.remove("stop_sequences").or_else(|| rest.remove("stop")) {
         None | Some(Value::Null) => None,
         Some(value) => Some(
@@ -2435,15 +2555,15 @@ fn bedrock_args(settings: &Settings, conn: &Connection, extra: &[&str]) -> Resul
     };
     // `endpoint_url` (or `base_url`), else the runtime of the region,
     // with the connection's timeout and retries.
-    let region = region.or_else(|| {
-        ["AWS_REGION", "AWS_DEFAULT_REGION"]
-            .iter()
-            .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
-    });
-    let config = match (endpoint, &region) {
-        (Some(url), _) => Some(conn.http(&url)),
-        (None, Some(region)) => Some(conn.http(&langchain_aws::runtime_endpoint(region))),
-        (None, None) => None,
+    // The region as the client resolves it; when there is none, the model
+    // reports that itself.
+    let region = langchain_aws::resolve_region(region.as_deref(), &auth).ok();
+    let url = endpoint
+        .or_else(|| conn.base_url.clone())
+        .or_else(|| region.as_deref().map(langchain_aws::runtime_endpoint));
+    let config = match url {
+        Some(url) => Some(bedrock_http(&url, botocore.as_ref(), conn)?),
+        None => None,
     };
     Ok(BedrockArgs {
         auth,
@@ -2455,6 +2575,85 @@ fn bedrock_args(settings: &Settings, conn: &Connection, extra: &[&str]) -> Resul
         extra,
         body: settings.body.clone(),
     })
+}
+
+/// The client settings of a Bedrock model (`_get_effective_config`):
+/// botocore's defaults, then a `config` given as a dict of botocore
+/// `Config` arguments (`connect_timeout`, `read_timeout` and `retries`),
+/// then `timeout` (both timeouts) and `max_retries` (`retries.max_attempts`)
+/// merged on top.
+#[cfg(feature = "aws")]
+fn bedrock_http(
+    url: &str,
+    botocore: Option<&Map<String, Value>>,
+    conn: &Connection,
+) -> Result<HttpConfig> {
+    let mut config = langchain_aws::botocore_http_config(url);
+    let seconds = |name: &str, value: &Value| -> Result<Duration> {
+        value
+            .as_f64()
+            .filter(|s| s.is_finite() && *s >= 0.0)
+            .map(Duration::from_secs_f64)
+            .ok_or_else(|| invalid(name, "a number of seconds", value))
+    };
+    let attempts = |name: &str, value: &Value| -> Result<u32> {
+        value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| invalid(name, "a non-negative integer", value))
+    };
+    if let Some(botocore) = botocore {
+        for (name, value) in botocore {
+            match name.as_str() {
+                _ if value.is_null() => {}
+                "connect_timeout" => config.connect_timeout = seconds(name, value)?,
+                "read_timeout" => {
+                    let read = seconds(name, value)?;
+                    config.timeout = read;
+                    config.stream_idle_timeout = read;
+                }
+                "retries" => {
+                    let Value::Object(retries) = value else {
+                        return Err(invalid("retries", "a dict", value));
+                    };
+                    for (key, value) in retries {
+                        match key.as_str() {
+                            // Retries after the first attempt.
+                            "max_attempts" => {
+                                config.retry.max_retries = attempts("max_attempts", value)?;
+                            }
+                            // Attempts, the first included.
+                            "total_max_attempts" => {
+                                config.retry.max_retries =
+                                    attempts("total_max_attempts", value)?.saturating_sub(1);
+                            }
+                            "mode" if value.as_str() == Some("legacy") => {}
+                            other => {
+                                return Err(Error::InvalidInput(format!(
+                                    "`config`: retries `{other}` = {value} cannot be applied \
+                                     here; the legacy retry mode is used"
+                                )));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    return Err(Error::InvalidInput(format!(
+                        "`config`: botocore setting `{other}` cannot be applied here"
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(timeout) = conn.timeout {
+        config.timeout = timeout;
+        config.connect_timeout = timeout;
+        config.stream_idle_timeout = timeout;
+    }
+    if let Some(max_retries) = conn.max_retries {
+        config.retry.max_retries = max_retries;
+    }
+    Ok(config)
 }
 
 /// Where an Azure OpenAI model is, from `AzureChatOpenAI`'s arguments.
@@ -2478,10 +2677,12 @@ pub(crate) fn azure_target(
     model: String,
     deployment: &[&str],
 ) -> Result<AzureTarget> {
-    use langchain_openai::{AzureApi, AzureCredential, azure_endpoint_from_env};
+    use langchain_openai::{AzureApi, azure_endpoint_from_env};
     if conn.base_url.is_some() {
         return Err(Error::InvalidInput(
-            "`base_url` is not supported for Azure OpenAI here; pass `azure_endpoint`".into(),
+            "`base_url` is handled before `azure_target`; pass \
+             `azure_endpoint`"
+                .into(),
         ));
     }
     let endpoint = match take_text(rest, &["azure_endpoint"])? {
@@ -2493,8 +2694,63 @@ pub(crate) fn azure_target(
         Some(version) => AzureApi::Versioned(version),
         None => AzureApi::from_env(),
     };
+    let credential = azure_credential(rest, conn)?;
+    Ok(AzureTarget { deployment, api, credential, http: conn.http(&endpoint) })
+}
+
+/// `ChatWatsonx`'s credentials and `verify`, each argument else its
+/// environment variable as in LangChain: see `WatsonxAuth::resolve`.
+/// `instance_id` is ignored, as the `ibm-watsonx-ai` client ignores it.
+/// Returns the sign-in and the connection settings of the model.
+#[cfg(feature = "community")]
+fn watsonx_auth(
+    rest: &mut Map<String, Value>,
+    conn: &Connection,
+    url: &str,
+) -> Result<(langchain_community::chat_models::WatsonxAuth, HttpConfig)> {
+    use langchain_community::chat_models::{
+        WatsonxAuth, WatsonxCredentials, WatsonxVerify, api_key_from_env,
+    };
+    let verify = match rest.remove("verify") {
+        None | Some(Value::Null | Value::Bool(true)) => WatsonxVerify::Default,
+        Some(Value::Bool(false)) => WatsonxVerify::Off,
+        Some(Value::String(path)) => WatsonxVerify::CaBundle(path.into()),
+        Some(other) => {
+            return Err(Error::InvalidInput(format!(
+                "`verify` must be a bool or the path of a CA bundle, not {other}"
+            )));
+        }
+    };
+    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let given_token = take_text(rest, &["token"])?;
+    let token_from_env = given_token.is_none() && env("WATSONX_TOKEN").is_some();
+    let credentials = WatsonxCredentials {
+        api_key: conn.api_key.clone().or_else(api_key_from_env),
+        token: given_token.or_else(|| env("WATSONX_TOKEN")).map(SecretString::new),
+        token_from_env,
+        password: take_text(rest, &["password"])?
+            .or_else(|| env("WATSONX_PASSWORD"))
+            .map(SecretString::new),
+        username: take_text(rest, &["username"])?.or_else(|| env("WATSONX_USERNAME")),
+        version: take_text(rest, &["version"])?,
+    };
+    let _ = take_text(rest, &["instance_id"])?;
+    let mut config = conn.http(url);
+    verify.apply(&mut config)?;
+    let auth = WatsonxAuth::resolve(url, credentials, config.clone())?;
+    Ok((auth, config))
+}
+
+/// `api_key` (else `AZURE_OPENAI_API_KEY`) or `azure_ad_token` (else
+/// `AZURE_OPENAI_AD_TOKEN`), taken from `rest`.
+#[cfg(feature = "openai")]
+fn azure_credential(
+    rest: &mut Map<String, Value>,
+    conn: &Connection,
+) -> Result<langchain_openai::AzureCredential> {
+    use langchain_openai::AzureCredential;
     let ad_token = take_text(rest, &["azure_ad_token"])?;
-    let credential = match (&conn.api_key, ad_token) {
+    Ok(match (&conn.api_key, ad_token) {
         (Some(key), _) => AzureCredential::ApiKey(key.clone()),
         (None, Some(token)) => AzureCredential::BearerToken(SecretString::new(token)),
         (None, None) => match SecretString::from_env("AZURE_OPENAI_API_KEY") {
@@ -2504,8 +2760,129 @@ pub(crate) fn azure_target(
                 Err(_) => return Err(error),
             },
         },
+    })
+}
+
+/// `AzureChatOpenAI(base_url=...)`: `validate_environment`'s checks (the
+/// URL must hold `/openai`, and no deployment may be named, unless
+/// `validate_base_url=False`), then the OpenAI SDK's `AzureOpenAI`
+/// client's (`base_url` and `azure_endpoint`, which defaults to
+/// `AZURE_OPENAI_ENDPOINT`, are mutually exclusive; `api_version`, else
+/// `OPENAI_API_VERSION`, is required).
+#[cfg(feature = "openai")]
+fn azure_base_url_chat(
+    rest: &mut Map<String, Value>,
+    conn: &Connection,
+    model: String,
+    base_url: &str,
+) -> Result<langchain_openai::AzureChatOpenAi> {
+    let validate = match rest.remove("validate_base_url") {
+        None | Some(Value::Null) => true,
+        Some(value) => is_truthy(&value),
     };
-    Ok(AzureTarget { deployment, api, credential, http: conn.http(&endpoint) })
+    let deployment = take_text(rest, &["azure_deployment", "deployment_name"])?;
+    if validate {
+        if !base_url.contains("/openai") {
+            return Err(Error::Value(
+                "As of openai>=1.0.0, Azure endpoints should be specified via the \
+                 `azure_endpoint` param not `openai_api_base` (or alias `base_url`)."
+                    .into(),
+            ));
+        }
+        if deployment.is_some() {
+            return Err(Error::Value(
+                "As of openai>=1.0.0, if `azure_deployment` (or alias `deployment_name`) is \
+                 specified then `base_url` (or alias `openai_api_base`) should not be. If \
+                 specifying `azure_deployment`/`deployment_name` then use `azure_endpoint` \
+                 instead of `base_url`.\n\nFor example, you could specify:\n\n\
+                 azure_endpoint=\"https://xxx.openai.azure.com/\", \
+                 azure_deployment=\"my-deployment\"\n\nOr you can equivalently specify:\n\n\
+                 base_url=\"https://xxx.openai.azure.com/openai/deployments/my-deployment\""
+                    .into(),
+            ));
+        }
+    }
+    let endpoint = match take_text(rest, &["azure_endpoint"])? {
+        Some(endpoint) => Some(endpoint),
+        None => std::env::var("AZURE_OPENAI_ENDPOINT").ok(),
+    };
+    let credential = azure_credential(rest, conn)?;
+    if endpoint.is_some() {
+        return Err(Error::Value("base_url and azure_endpoint are mutually exclusive".into()));
+    }
+    let version = match take_text(rest, &["api_version", "openai_api_version"])? {
+        Some(version) => version,
+        None => std::env::var("OPENAI_API_VERSION").map_err(|_| {
+            Error::Value(
+                "Must provide either the `api_version` argument or the `OPENAI_API_VERSION` \
+                 environment variable"
+                    .into(),
+            )
+        })?,
+    };
+    langchain_openai::AzureChatOpenAi::with_base_url(
+        model,
+        base_url,
+        &version,
+        &credential,
+        conn.http(base_url),
+    )
+}
+
+/// `AzureOpenAIEmbeddings(base_url=...)`: its `validate_environment`
+/// checks (without `azure_endpoint` the URL must hold `/openai`, and no
+/// deployment may be named, unless `validate_base_url=False`), then the
+/// OpenAI SDK's (`base_url` and `azure_endpoint`, which defaults to
+/// `AZURE_OPENAI_ENDPOINT`, are mutually exclusive). `api_version` defaults
+/// to `OPENAI_API_VERSION`, else `2023-05-15`.
+#[cfg(feature = "openai")]
+pub(crate) fn azure_base_url_embeddings(
+    rest: &mut Map<String, Value>,
+    conn: &Connection,
+    model: String,
+    base_url: &str,
+) -> Result<langchain_openai::AzureOpenAiEmbeddings> {
+    let validate = match rest.remove("validate_base_url") {
+        None | Some(Value::Null) => true,
+        Some(value) => is_truthy(&value),
+    };
+    let deployment = take_text(rest, &["azure_deployment", "deployment"])?;
+    let endpoint = match take_text(rest, &["azure_endpoint"])? {
+        Some(endpoint) => Some(endpoint),
+        None => std::env::var("AZURE_OPENAI_ENDPOINT").ok(),
+    };
+    if validate {
+        if endpoint.is_none() && !base_url.contains("/openai") {
+            return Err(Error::Value(
+                "As of openai>=1.0.0, Azure endpoints should be specified via the \
+                 `azure_endpoint` param not `openai_api_base` (or alias `base_url`). "
+                    .into(),
+            ));
+        }
+        if deployment.is_some() {
+            return Err(Error::Value(
+                "As of openai>=1.0.0, if `deployment` (or alias `azure_deployment`) is \
+                 specified then `openai_api_base` (or alias `base_url`) should not be. \
+                 Instead use `deployment` (or alias `azure_deployment`) and `azure_endpoint`."
+                    .into(),
+            ));
+        }
+    }
+    let credential = azure_credential(rest, conn)?;
+    if endpoint.is_some() {
+        return Err(Error::Value("base_url and azure_endpoint are mutually exclusive".into()));
+    }
+    let version = match take_text(rest, &["api_version", "openai_api_version"])? {
+        Some(version) => version,
+        None => std::env::var("OPENAI_API_VERSION").unwrap_or_else(|_| "2023-05-15".into()),
+    };
+    langchain_openai::AzureOpenAiEmbeddings::with_base_url(
+        model,
+        base_url,
+        &version,
+        &credential,
+        conn.http(base_url),
+    )
 }
 
 /// Where a Vertex AI model is, from `ChatVertexAI`'s arguments.
@@ -2588,6 +2965,14 @@ impl ChatModel for Shared {
 
     async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
         self.0.stream(request).await
+    }
+
+    async fn get_num_tokens_from_messages(
+        &self,
+        messages: &[langchain_core::Message],
+        tools: Option<&[langchain_core::tools::ToolDefinition]>,
+    ) -> Result<u64> {
+        self.0.get_num_tokens_from_messages(messages, tools).await
     }
 }
 
@@ -2886,22 +3271,26 @@ mod tests {
 
     #[cfg(feature = "community")]
     #[test]
-    fn cloud_pak_arguments_are_refused_in_one_sentence() {
-        let error = InitChatModel::new("ibm:m")
-            .api_key(SecretString::new("k"))
-            .kwarg("url", "https://example.com".into())
-            .kwarg("project_id", "p".into())
-            .kwarg("username", "u".into())
-            .build()
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(
-            error.ends_with(
-                "`username` (IBM Cloud Pak for Data) is not supported; use `apikey` or `token`"
-            ),
-            "{error}"
-        );
+    fn cloud_pak_credentials_are_checked_as_in_python() {
+        let build = |kwargs: &[(&str, &str)]| {
+            let mut init = InitChatModel::new("ibm:m")
+                .api_key(SecretString::new("k"))
+                .kwarg("project_id", "p".into());
+            for (name, value) in kwargs {
+                init = init.kwarg(*name, (*value).into());
+            }
+            init.build().err().map(|error| error.to_string())
+        };
+        // Any URL off IBM Cloud is Cloud Pak for Data: an API key needs a user.
+        let error = build(&[("url", "https://cpd.example.com")]).unwrap();
+        assert!(error.contains("Did not find username, please add an environment variable"));
+        assert!(build(&[("url", "https://cpd.example.com"), ("username", "u")]).is_none());
+        let error = build(&[("url", "http://cpd.example.com"), ("username", "u")]).unwrap();
+        assert!(error.contains("`url` must start with `https://`."), "{error}");
+        let error = build(&[("url", "https://cpd.example.com"), ("verify", "x")]).unwrap();
+        assert!(error.contains("cannot read the CA bundle `x`"), "{error}");
+        // IBM Cloud: the API key goes to IAM.
+        assert!(build(&[("url", "https://us-south.ml.cloud.ibm.com")]).is_none());
     }
 
     #[cfg(not(feature = "openai"))]

@@ -116,7 +116,12 @@ fn slice_read_file(result: &ToolMessage, path: &str) -> ToolMessage {
          For example, to read the first 100 lines, call read_file with file_path='{path}', \
          offset=0, limit=100.]"
     );
-    ToolMessage { content: content + &notice, content_blocks: Vec::new(), ..result.clone() }
+    ToolMessage {
+        content: content + &notice,
+        content_blocks: Vec::new(),
+        list_content: false,
+        ..result.clone()
+    }
 }
 
 /// Python's `_extract_text_from_message`: the text blocks, one per line.

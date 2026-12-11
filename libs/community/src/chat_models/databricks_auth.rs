@@ -611,9 +611,10 @@ impl DatabricksAuth {
         {
             return Ok(auth);
         }
+        // `azure-client-secret` requires only the client id and secret (no
+        // `is_azure`): on a host outside the Azure DNS zones Python's
+        // `cfg.arm_environment` is `None` and the strategy fails.
         if wanted("azure-client-secret")
-            && (azure_environment(host.as_deref().unwrap_or_default()).is_some()
-                || config.azure_workspace_resource_id.as_deref().is_some_and(|r| !r.is_empty()))
             && let (Some(id), Some(secret)) = (&config.azure_client_id, &config.azure_client_secret)
         {
             let tenant = load_azure_tenant_id(config, host.as_deref())
@@ -798,18 +799,29 @@ fn azure_service_principal(
     id: &str,
     secret: &str,
 ) -> Result<DatabricksAuth> {
+    // `Config.environment`: without a host, `azure_workspace_resource_id`
+    // picks the public Azure cloud; otherwise the host's DNS zone decides and
+    // a non-Azure environment (AWS by default) has no `azure_environment`, so
+    // Python's `cfg.arm_environment.active_directory_endpoint` raises.
+    let host = host.filter(|h| !h.is_empty());
+    let environment = match host {
+        None if config.azure_workspace_resource_id.as_deref().is_some_and(|r| !r.is_empty()) => {
+            Some((
+                AZURE_LOGIN_APP_ID,
+                "https://login.microsoftonline.com/",
+                "https://management.core.windows.net/",
+            ))
+        }
+        _ => azure_environment(host.unwrap_or_default()),
+    };
+    let Some((app_id, aad, management_endpoint)) = environment else {
+        return Err(Error::Config(
+            "'NoneType' object has no attribute 'active_directory_endpoint'".into(),
+        ));
+    };
     let tenant = tenant.ok_or_else(|| {
         Error::Config("azure-client-secret auth needs azure_tenant_id (ARM_TENANT_ID)".into())
     })?;
-    // A host of no Azure zone with `azure_workspace_resource_id` (Python's
-    // environment has no Azure settings then and the request fails) uses the
-    // public cloud.
-    let (app_id, aad, management_endpoint) =
-        azure_environment(host.unwrap_or_default()).unwrap_or((
-            AZURE_LOGIN_APP_ID,
-            "https://login.microsoftonline.com/",
-            "https://management.core.windows.net/",
-        ));
     let aad = config.azure_aad_endpoint.as_deref().unwrap_or(aad);
     let token_url = format!("{aad}{tenant}/oauth2/token");
     let secret = SecretString::new(secret);

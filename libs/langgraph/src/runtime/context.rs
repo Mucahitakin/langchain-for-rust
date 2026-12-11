@@ -244,6 +244,9 @@ pub(crate) struct TaskCell {
     pub tool_runs: HashMap<String, Trace>,
     /// A graph this node ran stopped at a configured pause.
     pub paused: bool,
+    /// Writes made during the node with [`Context::push_message`], in
+    /// order: the state key and the message.
+    pub pushed: Vec<(String, Value)>,
 }
 
 /// Handle given to each run of a node. Cloning it is cheap.
@@ -458,6 +461,41 @@ impl Context {
         self.scope.store.as_ref()
     }
 
+    /// Writes a message to the `messages` stream right away, and, unless
+    /// `state_key` is `None`, to that key of the state with the node's
+    /// update: LangGraph's `push_message(message, state_key=...)` (Python's
+    /// default key is `"messages"`).
+    ///
+    /// The message is streamed with the metadata of this task, and its id is
+    /// noted, so the same message returned by the node is not streamed
+    /// again. The state write comes before the node's own update, as
+    /// Python's write is made first; for a key whose reducer is
+    /// [`add_messages`](crate::add_messages) the two are merged as
+    /// Python's two writes are. Nothing is written if the node fails.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Value`] for a message without an id ("Message ID is
+    /// required"), as in Python.
+    pub fn push_message(&self, message: Message, state_key: Option<&str>) -> Result<Message> {
+        let Some(id) = message.id() else {
+            return Err(Error::Value("Message ID is required".into()));
+        };
+        if let Some(sink) = self.scope.sink.as_ref().filter(|sink| sink.wants(StreamMode::Messages))
+        {
+            sink.see(id);
+            let metadata =
+                self.scope.task_metadata(self.step, &self.task, &self.triggers, &self.path);
+            let kind =
+                EventKind::Message { message: StreamMessage::Message(message.clone()), metadata };
+            sink.send(&self.scope.stream_namespace(), self.node(), kind);
+        }
+        if let Some(key) = state_key {
+            let value = to_json(&message)?;
+            self.cell().pushed.push((key.to_owned(), value));
+        }
+        Ok(message)
+    }
     /// Sends a value to whoever streams the run.
     pub fn emit(&self, value: impl Serialize) -> Result<()> {
         self.progress();

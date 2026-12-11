@@ -38,6 +38,7 @@ use langchain_core::{BaseLoader, Document, Error, Result};
 use serde_json::{Map, Value};
 
 use super::common::read_file;
+use super::outlook_rtf::deencapsulate_text;
 
 /// Largest file read.
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -208,7 +209,7 @@ impl Message {
         let Some(end) = rtf.iter().rposition(|b| *b == b'}') else {
             return Err(Error::Parse("Invalid RTF data received.".into()));
         };
-        Ok(deencapsulate_text(&rtf[..=end]).filter(|t| !t.is_empty()))
+        Ok(deencapsulate_text(&rtf[..=end])?.filter(|t| !t.is_empty()))
     }
 
     /// `sender`: the `From` header, else the sender's name and address.
@@ -355,186 +356,8 @@ pub(crate) fn decompress_rtf(data: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-/// Destinations whose text is not part of the body.
-const SKIPPED_DESTINATIONS: &[&str] = &[
-    "fonttbl",
-    "colortbl",
-    "stylesheet",
-    "info",
-    "pict",
-    "header",
-    "footer",
-    "headerl",
-    "headerr",
-    "footerl",
-    "footerr",
-    "listtable",
-    "listoverridetable",
-    "generator",
-    "themedata",
-    "colorschememapping",
-    "latentstyles",
-    "datastore",
-    "xmlnstbl",
-    "rsidtbl",
-    "mmathPr",
-    "pgdsctbl",
-    "filetbl",
-    "revtbl",
-    "object",
-    "fldinst",
-    "userprops",
-    "operator",
-    "author",
-];
-
-/// The plain text RTFDE de-encapsulates from RTF that encapsulates text
-/// (`\fromtext` in the header); `None` when it encapsulates HTML or
-/// nothing.
-pub(crate) fn deencapsulate_text(rtf: &[u8]) -> Option<String> {
-    let head = &rtf[..rtf.len().min(1024)];
-    let has = |word: &[u8]| {
-        head.windows(word.len() + 1)
-            .any(|w| w.starts_with(word) && !w[word.len()].is_ascii_alphanumeric())
-    };
-    if has(b"\\fromhtml1") || !has(b"\\fromtext") {
-        return None;
-    }
-    let mut encoding = encoding_rs::WINDOWS_1252;
-    #[derive(Clone)]
-    struct State {
-        skip: bool,
-        uc: usize,
-        htmlrtf: bool,
-    }
-    let mut stack: Vec<State> = Vec::new();
-    let mut state = State { skip: false, uc: 1, htmlrtf: false };
-    let mut out = String::new();
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut pending_skip = 0usize;
-    let flush =
-        |bytes: &mut Vec<u8>, out: &mut String, encoding: &'static encoding_rs::Encoding| {
-            if !bytes.is_empty() {
-                out.push_str(&encoding.decode_without_bom_handling(bytes).0);
-                bytes.clear();
-            }
-        };
-    let mut i = 0;
-    let mut first_in_group = false;
-    while i < rtf.len() {
-        let c = rtf[i];
-        match c {
-            b'{' => {
-                flush(&mut bytes, &mut out, encoding);
-                stack.push(state.clone());
-                first_in_group = true;
-                i += 1;
-                continue;
-            }
-            b'}' => {
-                flush(&mut bytes, &mut out, encoding);
-                state = stack.pop().unwrap_or(State { skip: false, uc: 1, htmlrtf: false });
-                i += 1;
-            }
-            b'\\' => {
-                let next = rtf.get(i + 1).copied().unwrap_or(b' ');
-                if next == b'\'' {
-                    let hex = rtf.get(i + 2..i + 4).and_then(|h| std::str::from_utf8(h).ok());
-                    i += 4;
-                    if pending_skip > 0 {
-                        pending_skip -= 1;
-                    } else if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok())
-                        && !state.skip
-                        && !state.htmlrtf
-                    {
-                        bytes.push(byte);
-                    }
-                } else if next == b'*' {
-                    state.skip = true;
-                    i += 2;
-                } else if matches!(next, b'\\' | b'{' | b'}') {
-                    if pending_skip > 0 {
-                        pending_skip -= 1;
-                    } else if !state.skip && !state.htmlrtf {
-                        bytes.push(next);
-                    }
-                    i += 2;
-                } else if next.is_ascii_alphabetic() {
-                    let start = i + 1;
-                    let mut j = start;
-                    while j < rtf.len() && rtf[j].is_ascii_alphabetic() {
-                        j += 1;
-                    }
-                    let word = std::str::from_utf8(&rtf[start..j]).unwrap_or_default();
-                    let num_start = j;
-                    if j < rtf.len() && rtf[j] == b'-' {
-                        j += 1;
-                    }
-                    while j < rtf.len() && rtf[j].is_ascii_digit() {
-                        j += 1;
-                    }
-                    let param: Option<i64> =
-                        std::str::from_utf8(&rtf[num_start..j]).ok().and_then(|n| n.parse().ok());
-                    if j < rtf.len() && rtf[j] == b' ' {
-                        j += 1;
-                    }
-                    i = j;
-                    if first_in_group && SKIPPED_DESTINATIONS.contains(&word) {
-                        state.skip = true;
-                    }
-                    match word {
-                        "ansicpg" => {
-                            if let Some(page) = param.and_then(|p| u32::try_from(p).ok())
-                                && let Some(e) = code_page(page)
-                            {
-                                flush(&mut bytes, &mut out, encoding);
-                                encoding = e;
-                            }
-                        }
-                        "htmlrtf" => {
-                            flush(&mut bytes, &mut out, encoding);
-                            state.htmlrtf = param != Some(0);
-                        }
-                        "uc" => state.uc = param.and_then(|p| usize::try_from(p).ok()).unwrap_or(1),
-                        "u" if !state.skip && !state.htmlrtf => {
-                            flush(&mut bytes, &mut out, encoding);
-                            let code = param.unwrap_or(0);
-                            let code = if code < 0 { code + 65536 } else { code };
-                            if let Some(ch) = u32::try_from(code).ok().and_then(char::from_u32) {
-                                out.push(ch);
-                            }
-                            pending_skip = state.uc;
-                        }
-                        "par" | "line" if !state.skip && !state.htmlrtf => bytes.push(b'\n'),
-                        "tab" if !state.skip && !state.htmlrtf => bytes.push(b'\t'),
-                        _ => {}
-                    }
-                } else {
-                    // Control symbols such as `\~` (non-breaking space).
-                    if next == b'~' && !state.skip && !state.htmlrtf {
-                        bytes.push(0xA0);
-                    }
-                    i += 2;
-                }
-            }
-            b'\r' | b'\n' => i += 1,
-            _ => {
-                if pending_skip > 0 {
-                    pending_skip -= 1;
-                } else if !state.skip && !state.htmlrtf {
-                    bytes.push(c);
-                }
-                i += 1;
-            }
-        }
-        first_in_group = false;
-    }
-    flush(&mut bytes, &mut out, encoding);
-    Some(out)
-}
-
 /// The encoding of a Windows code page, for the pages Outlook writes.
-fn code_page(page: u32) -> Option<&'static encoding_rs::Encoding> {
+pub(crate) fn code_page(page: u32) -> Option<&'static encoding_rs::Encoding> {
     let label = match page {
         65001 => "utf-8",
         20127 => "us-ascii",
@@ -730,16 +553,6 @@ mod tests {
         mela[8..12].copy_from_slice(&0x414C_454Du32.to_le_bytes());
         mela.extend_from_slice(b"abc");
         assert_eq!(decompress_rtf(&mela).unwrap(), b"abc");
-    }
-
-    #[test]
-    fn deencapsulates_text_only() {
-        let rtf = b"{\\rtf1\\ansi\\ansicpg1252\\fromtext \\deff0{\\fonttbl{\\f0\\fswiss Arial;}}{\\*\\generator Riched20;}Hello\\par caf\\'e9 \\u8364?\\tab x\\{y\\}}";
-        assert_eq!(deencapsulate_text(rtf).unwrap(), "Hello\ncaf\u{e9} \u{20ac}\tx{y}");
-        assert!(deencapsulate_text(b"{\\rtf1\\ansi\\fromhtml1 \\fromtext x}").is_none());
-        assert!(deencapsulate_text(b"{\\rtf1\\ansi plain}").is_none());
-        let html = b"{\\rtf1\\fromtext {\\*\\htmltag <b>}\\htmlrtf {hidden}\\htmlrtf0 shown}";
-        assert_eq!(deencapsulate_text(html).unwrap(), "shown");
     }
 
     #[test]

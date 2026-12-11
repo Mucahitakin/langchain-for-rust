@@ -392,21 +392,28 @@ impl ToolNode {
         };
         let runtime = ctx.tool_runtime(&call.id, state);
         match ctx.call_tool_with_runtime(&**tool, &call, &self.limits, runtime).await {
-            Ok(ToolCommand { content, content_blocks, is_error, artifact, update, goto }) => {
-                Ok(ToolAnswer {
-                    message: ToolMessage {
-                        tool_call_id: call.id,
-                        name: call.name,
-                        content,
-                        content_blocks,
-                        is_error,
-                        artifact,
-                        ..ToolMessage::default()
-                    },
-                    update,
-                    goto,
-                })
-            }
+            Ok(ToolCommand {
+                content,
+                content_blocks,
+                list_content,
+                is_error,
+                artifact,
+                update,
+                goto,
+            }) => Ok(ToolAnswer {
+                message: ToolMessage {
+                    tool_call_id: call.id,
+                    name: call.name,
+                    content,
+                    content_blocks,
+                    list_content,
+                    is_error,
+                    artifact,
+                    ..ToolMessage::default()
+                },
+                update,
+                goto,
+            }),
             Err(error @ (Error::Interrupted | Error::Handoff)) => Err(error),
             // Python: the model cannot fix an answer to an interrupt that
             // failed its check, so no setting turns it into a message.

@@ -289,7 +289,11 @@ impl BedrockLlm {
             .with_header("accept", "application/json")?
             .send_raw("POST", &self.path(false), Some(("application/json", bytes.into())))
             .await
-            .map_err(crate::converse::invoke_error("InvokeModel", &self.model_id))?;
+            .map_err(crate::converse::invoke_error(
+                "InvokeModel",
+                &self.model_id,
+                self.http.retry_policy(),
+            ))?;
         let reply: Value = serde_json::from_slice(&raw.body)
             .map_err(|e| Error::Parse(format!("unexpected Bedrock response: {e}")))?;
         let text = output_text(&provider, &reply)?;
@@ -342,6 +346,7 @@ impl BedrockLlm {
             .map_err(crate::converse::invoke_error(
                 "InvokeModelWithResponseStream",
                 &self.model_id,
+                self.http.retry_policy(),
             ))?;
         let Some(output_key) = output_key(&provider) else {
             return Err(Error::InvalidInput(format!(

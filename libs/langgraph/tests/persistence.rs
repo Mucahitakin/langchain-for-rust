@@ -725,3 +725,48 @@ async fn a_checkpoint_without_channel_versions_is_not_forked() {
     assert!(all.iter().all(|t| t.metadata.source != Some(Source::Fork)), "{all:?}");
     assert_eq!(all.len(), 1);
 }
+
+#[tokio::test]
+async fn a_finished_siblings_edges_are_kept_after_a_failure() {
+    // Python's edges are writes of the node's own task (`branch:to:X`), so
+    // they are saved with its other writes when a sibling fails, and the
+    // nodes they lead to run after the resume without it running again.
+    let (runs, broken) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
+    let (counter, fault) = (Arc::clone(&runs), Arc::clone(&broken));
+    let routes = Arc::new(AtomicUsize::new(0));
+    let routed = Arc::clone(&routes);
+    let graph = StateGraph::<Log>::new()
+        .add_node("good", move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok("good".to_owned()) }
+        })
+        .add_node("bad", move |_, _| {
+            let fails = fault.load(Ordering::SeqCst);
+            async move { if fails { Err(Error::Tool("down".into())) } else { Ok("bad".to_owned()) } }
+        })
+        .add_node("after", |_, _| async { Ok("after".to_owned()) })
+        .add_node("chosen", |_, _| async { Ok("chosen".to_owned()) })
+        .add_edge(START, "good")
+        .add_edge(START, "bad")
+        .add_edge("good", "after")
+        .add_conditional_edges(
+            "good",
+            move |state: &Log| {
+                routed.fetch_add(1, Ordering::SeqCst);
+                // The route reads the state with the node's own write.
+                assert_eq!(state.0, ["in", "good"]);
+                "chosen"
+            },
+            ["chosen"],
+        )
+        .compile_with(saved())
+        .unwrap();
+    assert!(graph.invoke("in".into(), &thread()).await.is_err());
+    broken.store(false, Ordering::SeqCst);
+    let done = graph.run(Input::Continue, &thread()).await.unwrap();
+    let mut tail = done.state.0[3..].to_vec();
+    tail.sort();
+    assert_eq!(done.state.0[..3], ["in", "bad", "good"]);
+    assert_eq!(tail, ["after", "chosen"]);
+    assert_eq!((runs.load(Ordering::SeqCst), routes.load(Ordering::SeqCst)), (1, 1));
+}

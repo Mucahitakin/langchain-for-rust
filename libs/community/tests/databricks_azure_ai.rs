@@ -232,7 +232,10 @@ async fn databricks_oauth_m2m_and_azure_service_principal() {
         .respond_with(completion(json!({"role": "assistant", "content": "az"}), "stop"))
         .mount(&server)
         .await;
-    let config = DatabricksConfig {
+    // A host outside the Azure DNS zones has no Azure environment: Python's
+    // `cfg.arm_environment.active_directory_endpoint` raises, even with a
+    // workspace resource id.
+    let mut config = DatabricksConfig {
         host: Some(server.uri()),
         azure_client_id: Some("aid".into()),
         azure_client_secret: Some("asecret".into()),
@@ -241,6 +244,15 @@ async fn databricks_oauth_m2m_and_azure_service_principal() {
         azure_aad_endpoint: Some(format!("{}/", server.uri())),
         ..DatabricksConfig::default()
     };
+    let error = DatabricksAuth::from_config(&config).await.err().unwrap();
+    assert!(
+        error.to_string().contains("azure-client-secret")
+            && error
+                .to_string()
+                .contains("'NoneType' object has no attribute 'active_directory_endpoint'"),
+        "{error}"
+    );
+    config.host = Some("https://adb-1.azuredatabricks.net".into());
     let auth = DatabricksAuth::from_config(&config).await.unwrap();
     let model = ChatDatabricks::with_auth("ep", &server.uri(), auth, Route::ServingEndpoints, None)
         .unwrap();

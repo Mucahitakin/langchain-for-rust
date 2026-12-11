@@ -113,6 +113,10 @@ pub struct ToolOutput {
     /// The blocks of a multimodal answer, LangChain's list content; empty for
     /// plain text. When not empty, they are the answer.
     pub content_blocks: Vec<ContentBlock>,
+    /// The answer is a list even when
+    /// [`content_blocks`](Self::content_blocks) is empty (a tool returning
+    /// `[]`); [`blocks`](Self::blocks) sets it.
+    pub list_content: bool,
     /// Whether the call failed, LangChain's `status="error"`. Such an answer
     /// goes to the model; a tool that cannot do its work returns an error
     /// instead, which ends the run as in Python unless a middleware such as
@@ -176,7 +180,12 @@ impl ToolOutput {
     /// A multimodal answer made of these blocks; [`content`](Self::content)
     /// becomes their text.
     pub fn blocks(blocks: Vec<ContentBlock>) -> Self {
-        Self { content: text_of(&blocks), content_blocks: blocks, ..Self::default() }
+        Self {
+            content: text_of(&blocks),
+            content_blocks: blocks,
+            list_content: true,
+            ..Self::default()
+        }
     }
 
     /// Also keeps an artifact in the answer; see [`artifact`](Self::artifact).
@@ -230,6 +239,7 @@ impl ToolOutput {
         Ok(Self {
             content: command.content,
             content_blocks: command.content_blocks,
+            list_content: command.list_content,
             is_error: command.is_error,
             artifact: command.artifact,
             update,

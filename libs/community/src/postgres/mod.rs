@@ -7,7 +7,17 @@
 
 mod connect;
 
+#[cfg(any(
+    feature = "pgvector",
+    feature = "postgres-history",
+    feature = "sql-database-postgres"
+))]
 pub use connect::{ConnectOptions, connect_pool};
+#[cfg(any(
+    feature = "pgvector",
+    feature = "postgres-history",
+    feature = "sql-database-postgres"
+))]
 pub use deadpool_postgres::Pool;
 
 use langchain_core::Error;

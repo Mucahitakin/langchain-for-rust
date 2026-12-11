@@ -214,6 +214,25 @@ impl ChatGoogleGenerativeAi {
         Ok(self)
     }
 
+    /// The number of tokens of `text`, LangChain's `get_num_tokens`: the
+    /// `countTokens` API's `totalTokens` for one content with the text as
+    /// its only part (0 when the reply has none).
+    ///
+    /// # Errors
+    ///
+    /// Transport and API errors.
+    pub async fn get_num_tokens(&self, text: &str) -> Result<u64> {
+        #[derive(serde::Deserialize)]
+        struct Count {
+            #[serde(rename = "totalTokens")]
+            total_tokens: Option<u64>,
+        }
+        let path = format!("/models/{}:countTokens", self.model);
+        let body = serde_json::json!({"contents": [{"parts": [{"text": text}]}]});
+        let count: Count = self.http.post_json(&path, &body).await?;
+        Ok(count.total_tokens.unwrap_or_default())
+    }
+
     /// Whether the model takes a tool choice, LangChain's
     /// `_supports_tool_choice`: the profile's `tool_choice`, `true` when the
     /// profile or the field is absent.
@@ -263,15 +282,19 @@ impl ChatGoogleGenerativeAi {
     /// [`uses_fixed_sampling_and_disallows_prefill`]) get no sampling
     /// settings, and a conversation that ends with a model turn is refused
     /// for them, as LangChain does.
-    fn body<'a>(&self, request: &'a ChatRequest) -> Result<WireRequest<'a>> {
+    fn body<'a>(
+        &self,
+        request: &'a ChatRequest,
+        downloads: &'a request::Downloads,
+    ) -> Result<WireRequest<'a>> {
         let settings = self.settings.for_request(request, PROVIDER)?;
         if settings.labels.as_ref().is_some_and(|labels| !labels.is_empty()) {
             return Err(langchain_core::Error::InvalidInput(
                 "labels parameter is not supported in Gemini API.".into(),
             ));
         }
-        let mut body =
-            WireRequest::new(request, PROVIDER)?.with_settings(&settings, &self.model, false)?;
+        let mut body = WireRequest::new_with_downloads(request, PROVIDER, Some(downloads))?
+            .with_settings(&settings, &self.model, false)?;
         if uses_fixed_sampling_and_disallows_prefill(serving_model(&self.model)) {
             if body.ends_with_model_turn() {
                 return Err(langchain_core::Error::InvalidInput(format!(
@@ -332,21 +355,53 @@ impl ChatModel for ChatGoogleGenerativeAi {
         crate::gemini::supports_media(media_type)
     }
 
+    /// `BaseLanguageModel.get_num_tokens_from_messages`, which
+    /// `ChatGoogleGenerativeAI` keeps: for each message,
+    /// [`get_num_tokens`](Self::get_num_tokens) of its buffer string
+    /// (`Human: …`, `AI: …`), one `countTokens` call each, summed. Tools are
+    /// ignored with LangChain's warning.
+    async fn get_num_tokens_from_messages(
+        &self,
+        messages: &[langchain_core::Message],
+        tools: Option<&[langchain_core::tools::ToolDefinition]>,
+    ) -> Result<u64> {
+        if tools.is_some() {
+            tracing::warn!("Counting tokens in tool schemas is not yet supported. Ignoring tools.");
+        }
+        let mut total = 0;
+        for message in messages {
+            let text = langchain_core::prompts::get_buffer_string(
+                std::slice::from_ref(message),
+                "Human",
+                "AI",
+            );
+            total += self.get_num_tokens(&text).await?;
+        }
+        Ok(total)
+    }
+
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
         let path = format!("/models/{}:generateContent", self.model);
-        let body = self.body(request)?;
+        let downloads = request::download_urls(&request.messages, &download_config()).await?;
+        let body = self.body(request, &downloads)?;
         let response: WireResponse = self.http.post_json(&path, &body).await?;
         response.into_message(PROVIDER)
     }
 
     async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
         let path = format!("/models/{}:streamGenerateContent?alt=sse", self.model);
-        let bytes = self.http.post_stream(&path, &self.body(request)?).await?;
+        let downloads = request::download_urls(&request.messages, &download_config()).await?;
+        let bytes = self.http.post_stream(&path, &self.body(request, &downloads)?).await?;
         let max = self.http.max_response_bytes();
         Ok(chunk_stream(decode_sse(bytes, max), Decoder::new(PROVIDER, max)))
     }
 }
 
+/// How data block URLs are downloaded: `requests.get` with its defaults,
+/// here this crate's default timeouts and size limit.
+fn download_config() -> HttpConfig {
+    HttpConfig::new(BASE_URL)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

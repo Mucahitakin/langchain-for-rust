@@ -55,12 +55,13 @@ pub fn prompt_prefill_instructions(schema: &Value) -> Result<String> {
 /// a system message (after `"\n\n"`, in its last text block for block
 /// content), else a new system message first.
 pub fn append_to_system_message(messages: &[Message], text: &str) -> Vec<Message> {
-    let Some(Message::System { content, content_blocks, .. }) = messages.first() else {
+    let Some(Message::System { content, content_blocks, list_content, .. }) = messages.first()
+    else {
         let mut out = vec![Message::system(text)];
         out.extend_from_slice(messages);
         return out;
     };
-    let system = if content_blocks.is_empty() {
+    let system = if content_blocks.is_empty() && !list_content {
         Message::system(format!("{content}\n\n{text}"))
     } else {
         let mut blocks = content_blocks.clone();

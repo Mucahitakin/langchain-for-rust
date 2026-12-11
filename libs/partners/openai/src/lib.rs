@@ -74,6 +74,8 @@
 
 mod azure;
 mod chat_models;
+pub mod chatgpt_oauth;
+pub mod codex;
 mod compat;
 mod embeddings;
 mod llms;
@@ -85,8 +87,9 @@ pub use azure::{
     AZURE_PROVIDER, AzureApi, AzureChatOpenAi, AzureCredential, AzureOpenAiEmbeddings,
     azure_endpoint_from_env,
 };
-pub use chat_models::ChatOpenAi;
 pub use chat_models::responses::FUNCTION_CALL_IDS;
+pub use chat_models::{ChatOpenAi, TokenIdsFn};
+pub use codex::ChatOpenAiCodex;
 pub use compat::{
     Compatibility, IMAGE_MEDIA_TYPES, MediaFormat, OPENAI_MEDIA_TYPES, OPENAI_TOOL_EXTRAS,
     REASONING, RESPONSE_FIELDS, ToolCallArguments, reasoning_block, reasoning_text,

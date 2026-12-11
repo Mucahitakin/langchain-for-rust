@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use langchain::agents::middleware::*;
 use langchain::agents::*;
-use langchain::runnables::{Runnable, RunnableExt, StreamRunnable};
+use langchain::runnables::{Runnable, StreamRunnable};
 use langchain::testing::FakeChatModel;
 use langchain::tools::FnTool;
 use langchain::utils::OutputSchema;

@@ -59,6 +59,25 @@ async fn a_multimodal_result_is_sent_as_content_parts() {
     );
 }
 
+#[tokio::test]
+async fn empty_list_content_is_sent_as_a_list_and_the_empty_string_as_text() {
+    let (server, model) = serve(Compatibility::openai()).await;
+    let request = ChatRequest::new(vec![
+        Message::system_blocks(Vec::new()),
+        Message::system(""),
+        Message::human("h"),
+        call(),
+        ToolMessage::new("c1", "shot", "").with_blocks(Vec::new()).into(),
+        ToolMessage::new("c1", "shot", "").into(),
+    ]);
+    model.generate(&request).await.unwrap();
+    let body = sent(&server).await;
+    assert_eq!(body["messages"][0], json!({"role": "system", "content": []}));
+    assert_eq!(body["messages"][1], json!({"role": "system", "content": ""}));
+    assert_eq!(body["messages"][4]["content"], json!([]));
+    assert_eq!(body["messages"][5]["content"], json!(""));
+}
+
 fn extras_request() -> ChatRequest {
     let tool = ToolDefinition {
         name: "a".into(),

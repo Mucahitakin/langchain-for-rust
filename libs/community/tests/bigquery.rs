@@ -205,6 +205,11 @@ async fn serves_the_table_through_a_vertex_feature_store() {
     assert_eq!(hits[0].0.id.as_deref(), Some("a"));
     assert_eq!(hits[0].0.metadata["year"], 2020);
     assert_eq!(hits[0].1, 0.5);
-    assert!(Arc::ptr_eq(&store.to_bq_vector_store(), &bq));
+    // A new store of the base fields; the keyword arguments override them.
+    let copy = store.to_bq_vector_store(None, |c| c.allow_raw_sql_filters = true).await.unwrap();
+    assert_eq!(copy.full_table_id(), bq.full_table_id());
+    assert_eq!(copy.config().embedding_dimension, Some(2));
+    assert_eq!(copy.config().temp_dataset_name.as_deref(), Some("d_temp"));
+    assert!(copy.config().allow_raw_sql_filters);
     assert!(store.get_documents(None, None).await.is_err());
 }

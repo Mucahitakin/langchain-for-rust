@@ -83,6 +83,8 @@ pub struct ChatBedrock {
     request_metadata: Option<Map<String, Value>>,
     /// Receives guardrail interventions (`run_manager.on_llm_error`).
     signal_handler: Option<crate::llm::ServicesSignalHandler>,
+    /// `provider_stop_sequence_key_name_map`, when replaced.
+    stop_sequence_keys: Option<Map<String, Value>>,
 }
 
 impl std::fmt::Debug for ChatBedrock {
@@ -158,6 +160,7 @@ impl ChatBedrock {
             service_tier: None,
             request_metadata: None,
             signal_handler: None,
+            stop_sequence_keys: None,
         })
     }
 
@@ -189,6 +192,23 @@ impl ChatBedrock {
     #[must_use]
     pub fn with_system_prompt_with_tools(mut self, prompt: impl Into<String>) -> Self {
         self.system_prompt_with_tools = prompt.into();
+        self
+    }
+
+    /// Replaces `provider_stop_sequence_key_name_map`: the body key under
+    /// which streamed requests send stop sequences, by provider. A provider
+    /// missing from it cannot stream with stop sequences.
+    #[must_use]
+    pub fn with_stop_sequence_keys(mut self, keys: Map<String, Value>) -> Self {
+        self.stop_sequence_keys = Some(keys);
+        self
+    }
+
+    /// `beta_use_converse_api`: whether calls go through the Converse API
+    /// (`_as_converse`), instead of the choice made from the model id.
+    #[must_use]
+    pub fn with_converse_api(mut self, use_converse: bool) -> Self {
+        self.use_converse = Some(use_converse);
         self
     }
 
@@ -395,7 +415,15 @@ impl ChatBedrock {
     }
 
     /// The stop key of the provider (`provider_stop_sequence_key_name_map`).
-    fn stop_key(provider: &str) -> Option<&'static str> {
+    fn stop_key(&self, provider: &str) -> Option<String> {
+        if let Some(keys) = &self.stop_sequence_keys {
+            return keys.get(provider).and_then(Value::as_str).map(str::to_owned);
+        }
+        Self::default_stop_key(provider).map(str::to_owned)
+    }
+
+    /// The default `provider_stop_sequence_key_name_map`.
+    fn default_stop_key(provider: &str) -> Option<&'static str> {
         match provider {
             "anthropic" | "ai21" | "cohere" | "mistral" => Some("stop_sequences"),
             "amazon" | "nova" => Some("stopSequences"),
@@ -460,27 +488,27 @@ impl ChatBedrock {
         let stop = &request.stop;
         if !stop.is_empty() {
             let key = if stream {
-                let Some(key) = Self::stop_key(&provider) else {
+                let Some(key) = self.stop_key(&provider) else {
                     return Err(Error::InvalidInput(format!(
                         "Stop sequence key name for {provider} is not supported."
                     )));
                 };
                 key
             } else {
-                "stop_sequences"
+                "stop_sequences".to_owned()
             };
             if stream {
                 // `{**model_kwargs, key: stop, **kwargs}`: a keyword
                 // argument of the call wins.
                 let in_call = matches!(request.provider_options.get(PROVIDER),
-                    Some(Value::Object(options)) if options.contains_key(key));
+                    Some(Value::Object(options)) if options.contains_key(&key));
                 if !in_call {
-                    kwargs.insert(key.into(), json!(stop));
+                    kwargs.insert(key, json!(stop));
                 }
             } else {
                 // `params["stop_sequences"] = stop`, over the keyword
                 // arguments.
-                kwargs.insert(key.into(), json!(stop));
+                kwargs.insert(key, json!(stop));
             }
         }
         // `if max_tokens:`: zero is not sent.
@@ -868,7 +896,11 @@ impl ChatModel for ChatBedrock {
             .with_header("accept", "application/json")?
             .send_raw("POST", &self.path(false), Some(("application/json", bytes.into())))
             .await
-            .map_err(crate::converse::invoke_error("InvokeModel", &self.model_id))?;
+            .map_err(crate::converse::invoke_error(
+                "InvokeModel",
+                &self.model_id,
+                self.http.retry_policy(),
+            ))?;
         let reply: Value = serde_json::from_slice(&raw.body)
             .map_err(|e| Error::Parse(format!("unexpected Bedrock response: {e}")))?;
         // `_get_bedrock_services_signal`: `run_manager.on_llm_error`.
@@ -924,6 +956,7 @@ impl ChatModel for ChatBedrock {
             .map_err(crate::converse::invoke_error(
                 "InvokeModelWithResponseStream",
                 &self.model_id,
+                self.http.retry_policy(),
             ))?;
         let events = eventstream::decode(bytes)
             .map(|event| event.map(Some))
@@ -1381,5 +1414,5 @@ pub use crate::bedrock_anthropic::{format_anthropic_messages, tools_system_promp
 
 /// `convert_to_openai_messages` of the messages, for OpenAI and Qwen.
 fn openai_messages(messages: &[Message]) -> Result<Vec<Value>> {
-    crate::openai_messages::convert_to_openai_messages(messages)
+    langchain_core::messages::convert_to_openai_messages(messages)
 }

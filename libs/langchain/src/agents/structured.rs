@@ -11,7 +11,7 @@ use langchain_core::{AiMessage, ChatModel, Error, Result, ToolCall, ToolMessage}
 use regex::Regex;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// Key of [`AgentState::data`](super::AgentState::data) holding the structured
 /// answer itself, as Python's `structured_response`; the name of its schema
@@ -114,6 +114,32 @@ impl From<OutputSchema> for ResponseSchema {
     }
 }
 
+/// Python's `_iter_variants` of `ToolStrategy`: a raw JSON Schema whose
+/// top level is a `oneOf` is one schema per member (recursively), each
+/// named by its `title` or, without one, `response_format_` and four random
+/// characters, as `_SchemaSpec` names a dict. Typed schemas are kept whole,
+/// as Python keeps a class.
+fn variants(schema: ResponseSchema) -> Vec<ResponseSchema> {
+    let members = match schema.schema.schema.get("oneOf") {
+        Some(Value::Array(members)) if schema.check.is_none() => members.clone(),
+        Some(_) if schema.check.is_none() => Vec::new(),
+        _ => return vec![schema],
+    };
+    members
+        .into_iter()
+        .flat_map(|member| {
+            let name = match member.get("title") {
+                Some(title) => langchain_core::utils::python::str_value(title),
+                None => {
+                    let id = langchain_core::utils::uuid4();
+                    format!("response_format_{}", id.chars().take(4).collect::<String>())
+                }
+            };
+            variants(ResponseSchema::from(OutputSchema { name, schema: member }))
+        })
+        .collect()
+}
+
 /// Why a structured answer given through a tool call was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -169,6 +195,9 @@ enum OnError {
 #[derive(Clone)]
 #[must_use]
 pub struct ToolStrategy {
+    /// The schemas as given: Python's `schema`.
+    given: Vec<ResponseSchema>,
+    /// One per tool: Python's `schema_specs`.
     schemas: Vec<ResponseSchema>,
     on_error: OnError,
     max_retries: Option<u64>,
@@ -193,9 +222,13 @@ impl ToolStrategy {
 
     /// Lets the model pick one of several formats; read which with
     /// [`AgentOutcome::structured_response_name`](super::AgentOutcome::structured_response_name).
+    /// A raw JSON Schema whose top level is a `oneOf` offers one tool per
+    /// member, as Python's `ToolStrategy` does.
     pub fn union<S: Into<ResponseSchema>>(schemas: impl IntoIterator<Item = S>) -> Self {
+        let given: Vec<ResponseSchema> = schemas.into_iter().map(Into::into).collect();
         Self {
-            schemas: schemas.into_iter().map(Into::into).collect(),
+            schemas: given.iter().cloned().flat_map(variants).collect(),
+            given,
             on_error: OnError::Retry,
             max_retries: None,
             tool_message: None,
@@ -204,11 +237,13 @@ impl ToolStrategy {
 
     /// Adds another format the model may pick.
     pub fn or(mut self, schema: impl Into<ResponseSchema>) -> Self {
-        self.schemas.push(schema.into());
+        let schema = schema.into();
+        self.schemas.extend(variants(schema.clone()));
+        self.given.push(schema);
         self
     }
 
-    /// The formats.
+    /// The formats, one per tool.
     pub fn schemas(&self) -> &[ResponseSchema] {
         &self.schemas
     }
@@ -345,16 +380,20 @@ impl StructuredSetup {
                 return Ok(Structured::Provider(strategy.clone()));
             }
             // Python's `ProviderStrategy(schema=response_format.schema)`:
-            // several schemas, Python's `Union`, are one schema that accepts
-            // any of them.
+            // several schemas, Python's `Union`, are refused by its
+            // `_SchemaSpec`, as a type it does not support.
             Some(ResponseFormat::Auto(strategy))
                 if supports_provider_strategy(model, has_tools) =>
             {
-                return Ok(match strategy.schemas.as_slice() {
-                    [] => Structured::None,
-                    [schema] => Structured::Provider(ProviderStrategy::from(schema.clone())),
-                    schemas => Structured::Provider(ProviderStrategy::union(schemas)),
-                });
+                return match strategy.given.as_slice() {
+                    [] => Ok(Structured::None),
+                    [schema] => Ok(Structured::Provider(ProviderStrategy::from(schema.clone()))),
+                    _ => Err(Error::Value(
+                        "Unsupported schema type: <class 'types.UnionType'>. Supported types: \
+                         Pydantic models, dataclasses, TypedDicts, and JSON schema dicts."
+                            .into(),
+                    )),
+                };
             }
             Some(ResponseFormat::Auto(strategy) | ResponseFormat::Tool(strategy)) => strategy,
         };
@@ -501,11 +540,9 @@ pub struct ProviderStrategy {
     /// provider's default applies.
     pub strict: Option<bool>,
     /// The schemas the answer is parsed with: one typed schema (see
-    /// [`ResponseSchema::of`]), the members of a union, or none for a raw
+    /// [`ResponseSchema::of`]), or none for a raw
     /// JSON Schema, whose answers are taken as they are.
     variants: Vec<ResponseSchema>,
-    /// Whether this is a union of several schemas.
-    union: bool,
 }
 
 impl fmt::Debug for ProviderStrategy {
@@ -522,54 +559,24 @@ impl ProviderStrategy {
     /// A strategy for this raw JSON Schema; answers are not checked against
     /// it, as in Python.
     pub fn new(schema: OutputSchema) -> Self {
-        Self { schema, strict: None, variants: Vec::new(), union: false }
-    }
-
-    /// Python's `ProviderStrategy(A | B)` of an automatic strategy with
-    /// several schemas: one schema whose `anyOf` lists them (Pydantic's
-    /// `TypeAdapter(A | B).json_schema()`), named as Python names a schema
-    /// without a name (`response_format_` and four random characters). An
-    /// answer is the first schema it fits, in order.
-    fn union(schemas: &[ResponseSchema]) -> Self {
-        let any_of: Vec<Value> = schemas.iter().map(|s| s.schema.schema.clone()).collect();
-        let id = langchain_core::utils::uuid4();
-        let name = format!("response_format_{}", id.chars().take(4).collect::<String>());
-        Self {
-            schema: OutputSchema { name, schema: json!({ "anyOf": any_of }) },
-            strict: None,
-            variants: schemas.to_vec(),
-            union: true,
-        }
+        Self { schema, strict: None, variants: Vec::new() }
     }
 
     /// The name Python reports in errors: the type's, or `response_format`.
     fn display_name(&self) -> String {
         match self.variants.as_slice() {
-            [single] if !self.union && single.typed() => self.schema.name.clone(),
+            [single] if single.typed() => self.schema.name.clone(),
             _ => "response_format".into(),
         }
     }
 
     /// Python's `ProviderStrategyBinding.parse` after the JSON is read:
-    /// the answer with the name of the schema it follows.
+    /// the answer with the name of the schema.
     fn parse(&self, value: Value) -> std::result::Result<(String, Value), String> {
-        if !self.union {
-            if let [single] = self.variants.as_slice() {
-                single.parse(&value)?;
-            }
-            return Ok((self.schema.name.clone(), value));
+        if let [single] = self.variants.as_slice() {
+            single.parse(&value)?;
         }
-        if !self.variants.iter().any(ResponseSchema::typed) {
-            return Ok((self.schema.name.clone(), value));
-        }
-        let mut errors = Vec::new();
-        for variant in &self.variants {
-            match variant.validate(&value) {
-                Ok(()) => return Ok((variant.schema.name.clone(), value)),
-                Err(error) => errors.push(format!("{}: {error}", variant.schema.name)),
-            }
-        }
-        Err(format!("Failed to parse data to {}: {}", self.schema.name, errors.join("; ")))
+        Ok((self.schema.name.clone(), value))
     }
 
     /// Sets [`strict`](Self::strict).
@@ -595,7 +602,6 @@ impl From<ResponseSchema> for ProviderStrategy {
             schema: schema.schema.clone(),
             strict: None,
             variants: if typed { vec![schema] } else { Vec::new() },
-            union: false,
         }
     }
 }

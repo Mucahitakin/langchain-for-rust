@@ -248,3 +248,56 @@ async fn azure_arguments_reach_the_client() {
     assert_eq!(request.url.path(), "/openai/deployments/dep/chat/completions");
     assert_eq!(request.body_json::<Value>().unwrap()["deployment"], "other");
 }
+
+#[tokio::test]
+async fn azure_base_url_is_used_as_the_sdk_does() {
+    let server = MockServer::start().await;
+    Mock::given(path("/openai/deployments/dep/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "r", "model": "m",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "ok"}}]
+        })))
+        .mount(&server)
+        .await;
+    // A URL naming the deployment: `/chat/completions` goes right after it.
+    let model = InitChatModel::new("azure_openai:gpt-4o")
+        .api_key(SecretString::new("k"))
+        .base_url(format!("{}/openai/deployments/dep", server.uri()))
+        .kwarg("api_version", "2024-10-21".into())
+        .build()
+        .unwrap();
+    model.generate(&hello()).await.unwrap();
+    // Without one, the SDK adds `/deployments/{model}`.
+    let model = InitChatModel::new("azure_openai:dep")
+        .api_key(SecretString::new("k"))
+        .base_url(format!("{}/openai", server.uri()))
+        .kwarg("api_version", "2024-10-21".into())
+        .build()
+        .unwrap();
+    model.generate(&hello()).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| r.url.query() == Some("api-version=2024-10-21")));
+
+    // `validate_environment`'s checks.
+    let error = InitChatModel::new("azure_openai:dep")
+        .api_key(SecretString::new("k"))
+        .base_url(server.uri())
+        .kwarg("api_version", "2024-10-21".into())
+        .build()
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("should be specified via the `azure_endpoint` param"));
+    let error = InitChatModel::new("azure_openai:dep")
+        .api_key(SecretString::new("k"))
+        .base_url(format!("{}/openai", server.uri()))
+        .kwarg("azure_deployment", "dep".into())
+        .kwarg("api_version", "2024-10-21".into())
+        .build()
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("then `base_url` (or alias `openai_api_base`) should not be")
+    );
+}

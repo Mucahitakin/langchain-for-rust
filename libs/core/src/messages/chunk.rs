@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::content::{Annotation, ReasoningContent, ToolCall};
+use super::content::{Annotation, ReasoningContent, ServerToolCallChunk, ToolCall};
 use super::{AiMessage, ContentBlock, StopReason, Usage};
 use crate::utils::merge_dicts;
 use crate::{Error, Result};
@@ -109,6 +109,13 @@ pub struct AiMessageChunk {
     /// Set on the last chunk of a stream, LangChain's `chunk_position`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_position: Option<ChunkPosition>,
+    /// Counts to take off the sum of the chunks' [`usage`](Self::usage)
+    /// (input, output and total tokens): Python's negative increments in a
+    /// chunk's `usage_metadata`, which unsigned counts cannot hold. Gemini
+    /// 2.0 reports a lower running prompt count in its last chunk, which
+    /// Python takes as the input count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_decrease: Option<Box<Usage>>,
 }
 
 impl AiMessageChunk {
@@ -143,6 +150,7 @@ impl From<AiMessage> for AiMessageChunk {
             additional_kwargs: message.additional_kwargs,
             response_metadata: message.response_metadata,
             chunk_position: Some(ChunkPosition::Last),
+            usage_decrease: None,
         }
     }
 }
@@ -168,6 +176,8 @@ enum Partial {
         args: String,
         extras: Map<String, Value>,
     },
+    /// A streamed server tool call, until the whole call arrives.
+    ServerToolCall(ServerToolCallChunk),
     Done(ContentBlock),
 }
 
@@ -270,6 +280,9 @@ impl MessageAccumulator {
             (total @ None, usage) => *total = usage,
             (Some(_), None) => {}
         }
+        if let (Some(total), Some(decrease)) = (&mut m.usage, &chunk.usage_decrease) {
+            total.decrease(decrease);
+        }
         m.name = chunk.name.or(m.name.take());
         merge_dicts(&mut m.additional_kwargs, chunk.additional_kwargs)?;
         merge_dicts(&mut m.response_metadata, chunk.response_metadata)?;
@@ -299,6 +312,7 @@ impl MessageAccumulator {
                         other => other,
                     }
                 }
+                Partial::ServerToolCall(chunk) => ContentBlock::ServerToolCallChunk(chunk),
                 Partial::Done(block) => block,
             })
             .collect();
@@ -338,8 +352,34 @@ impl MessageAccumulator {
                 let ReasoningContent { id, index: at, reasoning, extras } = r;
                 self.blocks.insert(index, Partial::Reasoning { reasoning, id, index: at, extras });
             }
+            (None, ContentBlock::ServerToolCallChunk(chunk)) => {
+                self.grow(chunk.args.as_ref().map_or(0, String::len))?;
+                self.blocks.insert(index, Partial::ServerToolCall(chunk));
+            }
             (None, block) => {
                 self.blocks.insert(index, Partial::Done(block));
+            }
+            // Pieces of a streamed server tool call, merged as Python's
+            // `merge_lists` merges blocks with the same `index`.
+            (Some(Partial::ServerToolCall(chunk)), ContentBlock::ServerToolCallChunk(more)) => {
+                let grown = more.args.as_ref().map_or(0, String::len);
+                match (&mut chunk.args, more.args) {
+                    (Some(args), Some(added)) => args.push_str(&added),
+                    (args @ None, added) => *args = added,
+                    (Some(_), None) => {}
+                }
+                merge_id(&mut chunk.id, more.id);
+                merge_id(&mut chunk.name, more.name);
+                merge_index(&mut chunk.index, more.index)?;
+                merge_dicts(&mut chunk.extras, more.extras)?;
+                self.grow(grown)?;
+            }
+            // The whole call, sent when its block ends, replaces its pieces.
+            (
+                Some(partial @ Partial::ServerToolCall(_)),
+                block @ ContentBlock::ServerToolCall(_),
+            ) => {
+                *partial = Partial::Done(block);
             }
             (
                 Some(Partial::Text { text, annotations, id, index: at, extras }),

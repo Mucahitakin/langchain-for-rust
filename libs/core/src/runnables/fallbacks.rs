@@ -99,9 +99,8 @@ impl<I: Clone + Send + Sync, O: Send> Runnable for RunnableWithFallbacks<I, O> {
 /// `Retry-After`, see
 /// [`RunnableExt::with_retry_policy`](super::RunnableExt::with_retry_policy).
 ///
-/// [`batch`](super::RunnableExt::batch) retries each input on its own,
-/// where Python reruns the failed inputs of a batch together; the attempts
-/// each input gets are the same.
+/// [`batch`](super::Runnable::batch) reruns the failed inputs of a batch
+/// together, as Python's `RunnableRetry._batch` does.
 #[derive(Clone)]
 pub struct RunnableRetry<R> {
     inner: R,
@@ -194,6 +193,7 @@ impl<R: Runnable> RunnableRetry<R> {
 impl<R: Runnable> Runnable for RunnableRetry<R>
 where
     R::Input: Clone + Sync,
+    R::Output: Clone,
 {
     type Input = R::Input;
     type Output = R::Output;
@@ -212,6 +212,88 @@ where
                 }
                 Err(error) => return Err(error),
             }
+        }
+    }
+
+    /// Python's `RunnableRetry._batch`: each attempt runs the inputs that
+    /// have not succeeded yet together (`batch(..., return_exceptions=True)`
+    /// of the wrapped step). Whether to try again is decided by the first
+    /// error of the attempt, in input order. When the attempts run out, the
+    /// inputs that never succeeded take the results of the last attempt in
+    /// order, as Python's `result.pop(0)` does: when that attempt has a
+    /// success before a failure, a failed input gets that success's output.
+    ///
+    /// When that first error is not one to retry, Python's `batch` raises
+    /// it for the whole batch: here its input gets it and every other input
+    /// an [`Error::Value`] with its text.
+    async fn batch(&self, inputs: Vec<R::Input>, max_concurrency: usize) -> Vec<Result<R::Output>> {
+        let count = inputs.len();
+        let mut done: Vec<Option<R::Output>> = (0..count).map(|_| None).collect();
+        let mut attempt: u32 = 1;
+        loop {
+            let remaining: Vec<usize> = (0..count).filter(|&i| done[i].is_none()).collect();
+            if remaining.is_empty() {
+                return done.into_iter().flatten().map(Ok).collect();
+            }
+            let pending: Vec<R::Input> = remaining.iter().map(|&i| inputs[i].clone()).collect();
+            let results = self.inner.batch(pending, max_concurrency).await;
+            // The inputs of this attempt, in order: Python's `result`.
+            let order = remaining.clone();
+            let mut errors: Vec<(usize, Error)> = Vec::new();
+            for (offset, result) in results.into_iter().enumerate() {
+                let Some(&index) = remaining.get(offset) else { continue };
+                match result {
+                    Ok(output) => done[index] = Some(output),
+                    Err(error) => errors.push((index, error)),
+                }
+            }
+            let Some((first_index, first)) = errors.first() else { continue };
+            if !(self.retry_if)(first) {
+                // The whole batch fails with the first error.
+                let (first_index, text) = (*first_index, first.to_string());
+                let mut first = errors.into_iter().next().map(|(_, error)| error);
+                return (0..count)
+                    .map(|i| match first.take_if(|_| i == first_index) {
+                        Some(error) => Err(error),
+                        None => Err(Error::Value(text.clone())),
+                    })
+                    .collect();
+            }
+            if self.stop_after_attempt != 0 && attempt >= self.stop_after_attempt {
+                // Python's `outputs.append(result.pop(0))` for each input
+                // that never succeeded: the results of the last attempt are
+                // handed out in order, its successes included, so a failed
+                // input can get a later input's output.
+                let mut last = order.into_iter();
+                let mut errors: std::collections::HashMap<usize, Error> =
+                    errors.into_iter().collect();
+                let taken: Vec<Option<Result<R::Output>>> = done
+                    .iter()
+                    .map(|output| match output {
+                        Some(_) => None,
+                        None => Some(match last.next() {
+                            Some(at) => match errors.remove(&at) {
+                                Some(error) => Err(error),
+                                None => done[at]
+                                    .clone()
+                                    .ok_or_else(|| Error::Value("no result for this input".into())),
+                            },
+                            None => Err(Error::Value("pop from empty list".into())),
+                        }),
+                    })
+                    .collect();
+                return done
+                    .into_iter()
+                    .zip(taken)
+                    .map(|(output, taken)| match (output, taken) {
+                        (Some(output), _) => Ok(output),
+                        (None, Some(taken)) => taken,
+                        (None, None) => Err(Error::Value("no result for this input".into())),
+                    })
+                    .collect();
+            }
+            tokio::time::sleep(self.wait(attempt)).await;
+            attempt = attempt.saturating_add(1);
         }
     }
 }

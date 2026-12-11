@@ -203,6 +203,15 @@ impl Usage {
         self.input_token_details.accumulate(&other.input_token_details);
         self.output_token_details.accumulate(&other.output_token_details);
     }
+
+    /// Takes counts off this one (input, output and total tokens, each
+    /// floored at zero): a negative increment of Python's `add_usage`, see
+    /// [`AiMessageChunk::usage_decrease`](super::AiMessageChunk::usage_decrease).
+    pub fn decrease(&mut self, other: &Usage) {
+        self.input_tokens = self.input_tokens.saturating_sub(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_sub(other.output_tokens);
+        self.total_tokens = self.total_tokens.saturating_sub(other.total_tokens);
+    }
 }
 
 /// Why the model stopped.

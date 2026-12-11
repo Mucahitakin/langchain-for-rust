@@ -421,6 +421,7 @@ impl Middleware for CriteriaContextBudget {
         };
         output.content = bounded;
         output.content_blocks = Vec::new();
+        output.list_content = false;
         Ok(output)
     }
 }
@@ -475,7 +476,7 @@ fn bound(bounds: &RepositoryBounds, name: &str, output: ToolOutput) -> ToolOutpu
         return RUBRIC_GRADER_NON_TEXT_MESSAGE.to_owned().into();
     }
     let bounded = bounds.bound_text(name, &output.content);
-    ToolOutput { content: bounded, content_blocks: Vec::new(), ..output }
+    ToolOutput { content: bounded, content_blocks: Vec::new(), list_content: false, ..output }
 }
 
 impl GraderTool {

@@ -122,13 +122,18 @@ fn prepare(message: &Message, model_id: &str, provider: &str) -> Result<Prepared
         status: "success",
     };
     Ok(match message {
-        Message::System { content, content_blocks, .. } => {
-            let content = if content_blocks.is_empty() {
+        Message::System { content, content_blocks, list_content, .. } => {
+            let content = if content_blocks.is_empty() && !list_content {
                 Content::Str(content.clone())
             } else {
                 Content::List(block_values(content_blocks)?)
             };
             base(Kind::System, content)
+        }
+        // No blocks is Python's empty list (`Message::human("")` is the
+        // empty string).
+        Message::Human { content, .. } if content.is_empty() => {
+            base(Kind::Human, Content::List(Vec::new()))
         }
         Message::Human { content, .. } => base(Kind::Human, content_of(content)?),
         Message::Ai(ai) => {
@@ -148,7 +153,7 @@ fn prepare(message: &Message, model_id: &str, provider: &str) -> Result<Prepared
             Prepared { tool_calls, ..base(Kind::Ai, content) }
         }
         Message::Tool(tool) => {
-            let content = if tool.content_blocks.is_empty() {
+            let content = if !tool.is_multimodal() {
                 Content::Str(tool.content.clone())
             } else {
                 Content::List(block_values(&tool.content_blocks)?)
