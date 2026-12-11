@@ -21,6 +21,29 @@
 //! A field of the wrong type fails the request before it is sent. Whether the
 //! server accepts the fields depends on the model.
 //!
+//! Every other non-null field is sent as a body field of the request, as
+//! LangChain sends the keyword arguments of `invoke`, such as
+//! `previous_response_id`, `include` or `store`; fields the request sets
+//! itself (`model`, `messages`, `input`, `tools`, ...) are left out.
+//!
+//! # Responses API
+//!
+//! OpenAI and Azure OpenAI models send requests to the Responses API
+//! (`/responses`) when `BaseChatOpenAI` would; see
+//! [`ChatOpenAi::with_responses_api`]. Requests are built as
+//! `_construct_responses_api_payload` builds them (`max_output_tokens`,
+//! `reasoning`, `text.format`, `text.verbosity`, function tools with
+//! `strict: false` unless set, hosted tools as given), and earlier replies
+//! go back as the output items they came from (`_construct_responses_api_input`).
+//! Replies are LangChain's v1 standard blocks of the output items: reasoning
+//! summaries as reasoning blocks (`encrypted_content` and other fields in
+//! the extras of the first), web search, file search, code interpreter and
+//! remote MCP calls as server tool calls and results, generated images as
+//! image blocks, custom tool calls as a non-standard block and a tool call
+//! with `{"__arg1": input}`, and other items (computer calls, compaction,
+//! approval requests, ...) as non-standard blocks. A tool extra
+//! [`CUSTOM_TOOL`] makes a tool an OpenAI custom tool.
+//!
 //! # Tool extras
 //!
 //! The keys of [`Compatibility::tool_extras`] (for OpenAI `defer_loading` and
@@ -56,15 +79,18 @@ mod embeddings;
 mod llms;
 mod moderation;
 mod profiles;
+mod pyjson;
 
 pub use azure::{
     AZURE_PROVIDER, AzureApi, AzureChatOpenAi, AzureCredential, AzureOpenAiEmbeddings,
     azure_endpoint_from_env,
 };
 pub use chat_models::ChatOpenAi;
+pub use chat_models::responses::FUNCTION_CALL_IDS;
 pub use compat::{
     Compatibility, IMAGE_MEDIA_TYPES, MediaFormat, OPENAI_MEDIA_TYPES, OPENAI_TOOL_EXTRAS,
-    REASONING, RESPONSE_FIELDS, reasoning_block, reasoning_text, response_fields,
+    REASONING, RESPONSE_FIELDS, ToolCallArguments, reasoning_block, reasoning_text,
+    response_fields,
 };
 pub use embeddings::OpenAiEmbeddings;
 pub use langchain_http::HttpConfig;
@@ -76,6 +102,10 @@ pub use profiles::{ProfileLookup, openai_profile};
 pub const DEFER_LOADING: &str = "defer_loading";
 /// Provider option with hosted tools to add.
 pub const SERVER_TOOLS: &str = "server_tools";
+/// Tool extra that makes a tool an OpenAI custom tool (LangChain's
+/// `custom_tool`): `true`, or the tool's `format` object such as
+/// `{"type": "grammar", "syntax": "lark", "definition": …}`.
+pub const CUSTOM_TOOL: &str = "custom_tool";
 
 use langchain_core::{Result, SecretString};
 use langchain_http::HttpClient;
@@ -89,4 +119,66 @@ fn client(
     config: HttpConfig,
 ) -> Result<HttpClient> {
     HttpClient::new(provider, config)?.with_secret("authorization", "Bearer ", api_key)
+}
+
+/// Settings of an `openai` (Stainless) SDK client made with `timeout=None`,
+/// as LangChain makes them: no request or connect timeout, and the SDK's
+/// retries ([`RetryPolicy::openai_sdk`](langchain_core::utils::RetryPolicy::openai_sdk)).
+pub fn sdk_http_config(base_url: impl Into<String>) -> HttpConfig {
+    let never = std::time::Duration::from_secs(100 * 365 * 24 * 60 * 60);
+    HttpConfig {
+        timeout: never,
+        connect_timeout: never,
+        stream_idle_timeout: never,
+        retry: langchain_core::utils::RetryPolicy::openai_sdk(),
+        ..HttpConfig::new(base_url)
+    }
+}
+
+/// `_float_env("LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S", 120.0)` of the
+/// variable's value `raw`, then
+/// `if not timeout or timeout <= 0` (no timeout); `None` means no timeout.
+pub(crate) fn stream_chunk_timeout(raw: Option<&str>) -> Option<std::time::Duration> {
+    const NAME: &str = "LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S";
+    const DEFAULT: f64 = 120.0;
+    let seconds = match raw {
+        None => DEFAULT,
+        // Python's `float()` takes surrounding whitespace, `inf` and `nan`.
+        Some(raw) => match raw.trim().to_ascii_lowercase().parse::<f64>() {
+            Err(_) => {
+                tracing::warn!(
+                    "Invalid value for {NAME}={} (not a float); falling back to {DEFAULT}.",
+                    langchain_core::utils::python::repr_str(raw)
+                );
+                DEFAULT
+            }
+            Ok(value) if value < 0.0 => {
+                tracing::warn!(
+                    "Invalid value for {NAME}={} (negative); falling back to {DEFAULT}.",
+                    langchain_core::utils::python::repr_str(raw)
+                );
+                DEFAULT
+            }
+            Ok(value) => value,
+        },
+    };
+    // `nan <= 0` is false in Python too, so `nan` keeps no usable deadline;
+    // an infinite one never fires.
+    (seconds > 0.0 && seconds.is_finite()).then(|| std::time::Duration::from_secs_f64(seconds))
+}
+
+#[cfg(test)]
+mod http_config_tests {
+    use std::time::Duration;
+
+    use super::stream_chunk_timeout;
+
+    #[test]
+    fn reads_the_stream_chunk_timeout_like_langchain() {
+        assert_eq!(stream_chunk_timeout(None), Some(Duration::from_secs(120)));
+        assert_eq!(stream_chunk_timeout(Some("30")), Some(Duration::from_secs(30)));
+        assert_eq!(stream_chunk_timeout(Some("0")), None);
+        assert_eq!(stream_chunk_timeout(Some("-5")), Some(Duration::from_secs(120)));
+        assert_eq!(stream_chunk_timeout(Some("soon")), Some(Duration::from_secs(120)));
+    }
 }

@@ -16,6 +16,7 @@ pub fn says(text: &str) -> Result<AiMessage> {
 pub fn calls(calls: &[(&str, Value)]) -> Result<AiMessage> {
     let call = |(i, (name, args)): (usize, &(&str, Value))| {
         ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
             id: format!("c{i}"),
             name: (*name).to_owned(),
             args: args.clone(),

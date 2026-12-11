@@ -41,7 +41,16 @@ pub struct ChatGroq(ChatOpenAi);
 impl ChatGroq {
     /// Creates a model with default settings.
     pub fn new(model: impl Into<String>, api_key: &SecretString) -> Result<Self> {
-        Self::with_config(model, api_key, HttpConfig::new(BASE_URL))
+        Self::with_config(
+            model,
+            api_key,
+            // `Groq(timeout=None)`: no timeout, and the `groq` SDK's retries,
+            // whose `Retry-After` limit is 60 seconds.
+            HttpConfig {
+                retry: langchain_core::utils::RetryPolicy::stainless_sdk(),
+                ..langchain_openai::sdk_http_config(BASE_URL)
+            },
+        )
     }
 
     /// Creates a model with the key from `GROQ_API_KEY`.

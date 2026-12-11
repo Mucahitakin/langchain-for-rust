@@ -61,6 +61,7 @@ fn reply(calls: &[(&str, &str)]) -> Message {
         .iter()
         .map(|(id, name)| {
             ContentBlock::ToolCall(ToolCall {
+                extras: Default::default(),
                 id: (*id).into(),
                 name: (*name).into(),
                 args: json!({}),

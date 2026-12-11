@@ -7,7 +7,10 @@ use std::sync::Arc;
 use langchain_core::testing::HashEmbeddings;
 use langchain_core::utils::RetryPolicy;
 use langchain_core::{Document, Error, VectorStore};
-use langchain_qdrant::{Distance, HttpConfig, QdrantFilter, QdrantVectorStore};
+use langchain_qdrant::{
+    Distance, HttpConfig, QdrantFilter, QdrantVectorStore, RetrievalMode, SparseEmbeddings,
+    SparseVector,
+};
 use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -63,7 +66,7 @@ async fn bodies(server: &MockServer, verb: &str, route: &str) -> Vec<Value> {
 fn hit(id: Value, score: f32, text: &str, lang: &str, vector: Value) -> Value {
     json!({
         "id": id, "version": 1, "score": score,
-        "payload": {"content": text, "metadata": {"lang": lang}},
+        "payload": {"page_content": text, "metadata": {"lang": lang}},
         "vector": vector
     })
 }
@@ -81,7 +84,8 @@ async fn creates_the_collection_and_upserts_payloads() {
         .await
         .unwrap();
     assert_eq!(ids[..2], [ID_A, "7"]);
-    assert_eq!(ids[2].len(), 36);
+    // `uuid.uuid4().hex`, as langchain-qdrant generates it.
+    assert_eq!(ids[2].len(), 32);
 
     let created = bodies(&server, "PUT", "/collections/docs").await;
     assert_eq!(created, [json!({"vectors": {"size": 4, "distance": "Dot"}})]);
@@ -89,7 +93,7 @@ async fn creates_the_collection_and_upserts_payloads() {
     let points = upserts[0]["points"].as_array().unwrap();
     assert_eq!(points[0]["id"], ID_A);
     assert_eq!(points[1]["id"], 7);
-    assert_eq!(points[0]["payload"], json!({"content": "hello", "metadata": {"lang": "en"}}));
+    assert_eq!(points[0]["payload"], json!({"page_content": "hello", "metadata": {"lang": "en"}}));
     assert_eq!(points[0]["vector"].as_array().unwrap().len(), 4);
     let requests = server.received_requests().await.unwrap();
     assert!(requests.iter().any(|r| r.url.query() == Some("wait=true")));
@@ -152,14 +156,96 @@ async fn returns_vectors_for_mmr_with_named_vectors() {
     assert_eq!(found.hits[1].vector, [1.0, 0.01, 0.0, 0.0]);
     assert_eq!(found.query_vector.len(), 4);
 
-    let picked = store.max_marginal_relevance_search("a", 2, 3, 0.1, None).await.unwrap();
-    let ids: Vec<_> = picked.iter().map(|d| d.document.id.clone().unwrap()).collect();
-    assert_eq!(ids.len(), 2);
-    assert_ne!(ids[1], "2", "the near-duplicate is skipped");
+    let picked = store.max_marginal_relevance_search("a", 2, 3, 0.25, None).await.unwrap();
+    assert_eq!(picked.len(), 2);
 
     let sent = bodies(&server, "POST", "/collections/docs/points/query").await;
     assert_eq!(sent[0]["using"], "dense");
     assert_eq!(sent[0]["with_vector"], json!(["dense"]));
+    // Qdrant's own MMR, as langchain-qdrant asks for it.
+    assert_eq!(sent[1]["query"]["mmr"], json!({"diversity": 0.25, "candidates_limit": 3}));
+    assert_eq!(sent[1]["query"]["nearest"].as_array().unwrap().len(), 4);
+    assert_eq!(sent[1]["using"], "dense");
+    assert_eq!(sent[1]["limit"], 2);
+}
+
+struct Sparse;
+
+#[async_trait::async_trait]
+impl SparseEmbeddings for Sparse {
+    async fn embed_documents(&self, texts: &[String]) -> langchain_core::Result<Vec<SparseVector>> {
+        Ok(texts
+            .iter()
+            .map(|t| SparseVector { indices: vec![t.len() as u32], values: vec![1.0] })
+            .collect())
+    }
+    async fn embed_query(&self, text: &str) -> langchain_core::Result<SparseVector> {
+        Ok(SparseVector { indices: vec![text.len() as u32, 7], values: vec![0.5, 0.25] })
+    }
+}
+
+#[tokio::test]
+async fn hybrid_and_sparse_modes_match_langchain_qdrant() {
+    let points = json!([hit(json!(ID_A), 0.5, "hi", "en", json!(null))]);
+    let server = server(false, points).await;
+    let store = store(&server)
+        .with_retrieval_mode(RetrievalMode::Hybrid)
+        .with_sparse_embeddings(Arc::new(Sparse));
+    store.add_documents(vec![Document::new("hi").with_id(ID_A)]).await.unwrap();
+    let created = bodies(&server, "PUT", "/collections/docs").await;
+    assert_eq!(
+        created[0],
+        json!({"vectors": {"": {"size": 4, "distance": "Cosine"}},
+               "sparse_vectors": {"langchain-sparse": {}}})
+    );
+    let upserted = bodies(&server, "PUT", "/collections/docs/points").await;
+    let vector = &upserted[0]["points"][0]["vector"];
+    assert_eq!(vector[""].as_array().unwrap().len(), 4);
+    assert_eq!(vector["langchain-sparse"], json!({"indices": [2], "values": [1.0]}));
+
+    let native = json!({"must": [{"key": "metadata.lang", "match": {"value": "en"}}]});
+    let hits = store.similarity_search_with_native_filter("hi", 3, &native).await.unwrap();
+    assert_eq!(hits[0].document.metadata["_id"], ID_A);
+    assert_eq!(hits[0].document.metadata["_collection_name"], "docs");
+    let sent = bodies(&server, "POST", "/collections/docs/points/query").await;
+    assert_eq!(sent[0]["query"], json!({"fusion": "rrf"}));
+    assert_eq!(sent[0]["filter"], native);
+    let prefetch = sent[0]["prefetch"].as_array().unwrap();
+    assert_eq!(prefetch[0]["using"], "");
+    assert_eq!(prefetch[0]["limit"], 3);
+    assert_eq!(prefetch[0]["filter"], native);
+    assert_eq!(prefetch[1]["using"], "langchain-sparse");
+    assert_eq!(prefetch[1]["query"], json!({"indices": [2, 7], "values": [0.5, 0.25]}));
+    assert!(sent[0].get("using").is_none());
+
+    let sparse = store.clone().with_retrieval_mode(RetrievalMode::Sparse);
+    sparse.similarity_search("abc", 1, None).await.unwrap();
+    let sent = bodies(&server, "POST", "/collections/docs/points/query").await;
+    assert_eq!(sent[1]["using"], "langchain-sparse");
+    assert_eq!(sent[1]["query"], json!({"indices": [3, 7], "values": [0.5, 0.25]}));
+    assert!(sparse.max_marginal_relevance_search("a", 1, 2, 0.5, None).await.is_err());
+    let no_sparse = self::store(&server).with_retrieval_mode(RetrievalMode::Sparse);
+    assert!(no_sparse.similarity_search("a", 1, None).await.is_err());
+}
+
+#[tokio::test]
+async fn gets_by_ids_and_relevance_scores() {
+    let points = json!([hit(json!(ID_A), 0.5, "hi", "en", json!(null))]);
+    let server = server(true, points.clone()).await;
+    mount(&server, "POST", "/collections/docs/points", ok(points)).await;
+    let store = store(&server);
+    let found = store.get_by_ids(&[ID_A.into(), "not-a-point".into()]).await.unwrap();
+    assert_eq!(found[0].page_content, "hi");
+    let sent = bodies(&server, "POST", "/collections/docs/points").await;
+    assert_eq!(sent[0], json!({"ids": [ID_A], "with_payload": true}));
+
+    // Cosine relevance is (s + 1) / 2.
+    let scored = store.similarity_search_with_relevance_scores("hi", 1, None, None).await.unwrap();
+    assert!((scored[0].score - 0.75).abs() < 1e-6);
+    let none = store.similarity_search_with_relevance_scores("hi", 1, Some(0.8), None).await;
+    assert!(none.unwrap().is_empty());
+    let by_vector = store.similarity_search_by_vector(&[1.0, 0.0, 0.0, 0.0], 1, None).await;
+    assert_eq!(by_vector.unwrap().len(), 1);
 }
 
 #[tokio::test]

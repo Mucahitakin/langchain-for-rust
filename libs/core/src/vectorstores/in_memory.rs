@@ -173,6 +173,22 @@ impl VectorStore for InMemoryVectorStore {
         let hits = self.search_by_vector_with_vectors(query_vector.clone(), k, filter)?;
         Ok(VectorCandidates { query_vector, hits })
     }
+    async fn get_by_ids(&self, ids: &[String]) -> Result<Vec<Document>> {
+        let rows = self.rows.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(ids
+            .iter()
+            .filter_map(|id| rows.position.get(id).map(|&row| rows.documents[row].clone()))
+            .collect())
+    }
+
+    async fn similarity_search_by_vector(
+        &self,
+        embedding: &[f32],
+        k: usize,
+        filter: Option<&Filter>,
+    ) -> Result<Vec<ScoredDocument>> {
+        self.search_by_vector(embedding.to_vec(), k, filter)
+    }
 }
 
 impl Rows {
@@ -325,6 +341,29 @@ mod tests {
         assert_eq!(ids(&search(None)), ["b", "c"]);
         store.delete(&["b".into(), "c".into()]).await.unwrap();
         assert!(store.is_empty());
+    }
+
+    #[tokio::test]
+    async fn gets_by_ids_adds_texts_and_thresholds() {
+        let store = store();
+        let ids = store
+            .add_texts(vec!["a".into(), "b".into()], None, Some(vec!["x".into(), "y".into()]))
+            .await
+            .unwrap();
+        assert_eq!(ids, ["x", "y"]);
+        let found = store.get_by_ids(&["y".into(), "zz".into()]).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].page_content, "b");
+        // As Python: empty metadatas count as none, non-empty ones must
+        // match, and texts past the last id are left out (`zip`).
+        assert_eq!(store.add_texts(vec!["a".into()], Some(vec![]), None).await.unwrap().len(), 1);
+        let error =
+            store.add_texts(vec!["a".into()], Some(vec![serde_json::Map::new(); 2]), None).await;
+        assert!(error.unwrap_err().to_string().contains("texts.Got 2 metadatas and 1 texts."));
+        let short = store.add_texts(vec!["a".into(), "b".into()], None, Some(vec!["z".into()]));
+        assert_eq!(short.await.unwrap(), ["z"]);
+        let hits = store.similarity_search_with_relevance_scores("a", 2, Some(2.0), None).await;
+        assert!(hits.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -62,6 +62,14 @@ impl StructuredOutputMethod {
     }
 }
 
+/// Provider option that `with_structured_output` sets for models with
+/// `BaseChatOpenAI`'s structured output (an
+/// [`openai_response_format`](StructuredOutputStyle::openai_response_format))
+/// when function calling has no `strict`, LangChain's private
+/// `_leave_strict_unset` kwarg: the Responses API then gets the tool without
+/// `strict`.
+pub const LEAVE_STRICT_UNSET: &str = "_leave_strict_unset";
+
 /// How [`StructuredOutputMethod::FunctionCalling`] makes the model call the
 /// schema's tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -149,6 +157,20 @@ pub struct StructuredOutputStyle {
     /// its plain (not strict) JSON Schema with no `strict`, as
     /// `ChatWatsonx` sends a Pydantic class's `model_json_schema()`.
     pub typed_plain_schema: bool,
+    /// With [`Unforced`](StructuredToolChoice::Unforced), the error a reply
+    /// without tool calls fails with, refusal or not, where the integration
+    /// words it itself (`ChatBedrockConverse`). `None` uses
+    /// `ChatAnthropic`'s, which lets a refusal through.
+    pub unforced_admonition: Option<&'static str>,
+    /// Whether JSON schema sends a dictionary schema as given, with no
+    /// `strict`, as `ChatBedrockConverse` does (`copy.deepcopy(schema)`).
+    pub dict_schema_as_given: bool,
+    /// The error every method fails with, where the integration has no
+    /// structured output for the model (`ChatBedrock` outside Claude).
+    pub unsupported: Option<&'static str>,
+    /// Whether `strict` with a method other than function calling is
+    /// ignored with `ChatBedrockConverse`'s warning.
+    pub warn_strict_outside_function_calling: bool,
 }
 
 impl StructuredOutputStyle {
@@ -173,6 +195,10 @@ impl StructuredOutputStyle {
         method_unsupported: false,
         strict_unsupported: false,
         typed_plain_schema: false,
+        unforced_admonition: None,
+        dict_schema_as_given: false,
+        unsupported: None,
+        warn_strict_outside_function_calling: false,
     };
 
     /// `BaseChatOpenAI.with_structured_output`, inherited by the
@@ -198,6 +224,10 @@ impl StructuredOutputStyle {
         method_unsupported: false,
         strict_unsupported: false,
         typed_plain_schema: false,
+        unforced_admonition: None,
+        dict_schema_as_given: false,
+        unsupported: None,
+        warn_strict_outside_function_calling: false,
     };
 
     /// `ChatOpenAI` and `AzureChatOpenAI`: as
@@ -210,6 +240,9 @@ impl StructuredOutputStyle {
         &self,
         requested: Option<StructuredOutputMethod>,
     ) -> Result<StructuredOutputMethod> {
+        if let Some(message) = self.unsupported {
+            return Err(Error::InvalidInput(message.into()));
+        }
         let method = requested.unwrap_or(self.default_method);
         let resolved = match method {
             StructuredOutputMethod::FunctionCalling => self.function_calling,
@@ -620,6 +653,7 @@ struct Plan {
     request: ChatRequest,
     parse: Parse,
     unforced: bool,
+    unforced_admonition: Option<&'static str>,
     openai_refusals: bool,
 }
 
@@ -719,6 +753,17 @@ impl<T> StructuredOutput<T> {
             )));
         }
         let strict = self.options.strict;
+        let requested = self.options.method.unwrap_or(style.default_method);
+        if style.warn_strict_outside_function_calling
+            && strict.is_some()
+            && requested != StructuredOutputMethod::FunctionCalling
+        {
+            tracing::warn!(
+                "The 'strict' parameter only applies to method='function_calling'; it is \
+                 ignored for method='{}'.",
+                requested.as_str()
+            );
+        }
         let method = style.resolve(self.options.method)?;
         let parse = match method {
             StructuredOutputMethod::FunctionCalling => {
@@ -739,6 +784,19 @@ impl<T> StructuredOutput<T> {
                 }
                 if let Some(parallel) = style.parallel_tool_calls {
                     request.parallel_tool_calls = Some(parallel);
+                }
+                if style.openai_response_format && strict.is_none() {
+                    // `BaseChatOpenAI.with_structured_output`'s private
+                    // `_leave_strict_unset` kwarg: the Responses API keeps
+                    // its implicit strict mode for this tool.
+                    let provider = self.model.provider().to_owned();
+                    let options = request
+                        .provider_options
+                        .entry(provider)
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if let Value::Object(options) = options {
+                        options.insert(LEAVE_STRICT_UNSET.into(), Value::Bool(true));
+                    }
                 }
                 Parse::Tool
             }
@@ -761,6 +819,15 @@ impl<T> StructuredOutput<T> {
                         schema: plain.clone(),
                     });
                     request.output_schema_description.clone_from(description);
+                    request.output_schema_strict = None;
+                } else if style.dict_schema_as_given
+                    && let Source::Dict(dict) = &self.schema.source
+                {
+                    request.output_schema = Some(OutputSchema {
+                        name: self.schema.name.clone(),
+                        schema: Value::Object(dict.clone()),
+                    });
+                    request.output_schema_description = None;
                     request.output_schema_strict = None;
                 } else if style.openai_response_format {
                     let strict = style.forced_strict.or(strict.filter(|_| style.strict_schema));
@@ -793,7 +860,13 @@ impl<T> StructuredOutput<T> {
         };
         let unforced = method == StructuredOutputMethod::FunctionCalling
             && style.tool_choice == StructuredToolChoice::Unforced;
-        Ok(Plan { request, parse, unforced, openai_refusals: style.openai_refusals })
+        Ok(Plan {
+            request,
+            parse,
+            unforced,
+            unforced_admonition: style.unforced_admonition,
+            openai_refusals: style.openai_refusals,
+        })
     }
 
     /// Calls the model; a reply without tool calls is an error where the
@@ -801,6 +874,12 @@ impl<T> StructuredOutput<T> {
     async fn call(&self, plan: &Plan) -> Result<AiMessage> {
         let reply = super::invoke_chat_model(&*self.model, &plan.request).await?;
         if plan.unforced {
+            if let Some(admonition) = plan.unforced_admonition {
+                if reply.tool_calls().next().is_none() {
+                    return Err(Error::Parse(admonition.to_owned()));
+                }
+                return Ok(reply);
+            }
             let refused = reply.response_metadata.get("stop_reason").and_then(Value::as_str)
                 == Some("refusal");
             if reply.tool_calls().next().is_none() && !refused {

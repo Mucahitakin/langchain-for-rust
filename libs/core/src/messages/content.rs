@@ -351,7 +351,7 @@ pub struct ServerToolResult {
 }
 
 /// A request by the model to run a tool. The arguments are untrusted input.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ToolCall {
     /// Identifier echoed by the matching [`ToolMessage`](super::ToolMessage).
     pub id: String,
@@ -359,6 +359,17 @@ pub struct ToolCall {
     pub name: String,
     /// Parsed JSON arguments.
     pub args: Value,
+    /// Provider-specific fields of the call, the v1 block's `extras`
+    /// (such as OpenAI's `item_id`, `status`, `namespace` and `async`).
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub extras: Map<String, Value>,
+}
+
+impl ToolCall {
+    /// A tool call without extras.
+    pub fn new(id: impl Into<String>, name: impl Into<String>, args: Value) -> Self {
+        Self { id: id.into(), name: name.into(), args, extras: Map::new() }
+    }
 }
 
 /// One part of a message. Order is significant and preserved.
@@ -413,6 +424,9 @@ pub enum ContentBlock {
         /// a string), LangChain's `index`, used while streaming.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         index: Option<Value>,
+        /// Provider-specific metadata, LangChain's `extras`.
+        #[serde(default, skip_serializing_if = "Map::is_empty")]
+        extras: Map<String, Value>,
     },
     /// A tool the provider ran, LangChain's `ServerToolCall`.
     ServerToolCall(ServerToolCall),
@@ -542,22 +556,40 @@ impl ContentBlock {
         }
     }
 
+    /// An invalid tool call without an index or extras.
+    pub fn invalid_tool_call(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        args: impl Into<String>,
+        error: impl Into<String>,
+    ) -> Self {
+        Self::InvalidToolCall {
+            id: id.into(),
+            name: name.into(),
+            args: args.into(),
+            error: error.into(),
+            index: None,
+            extras: Map::new(),
+        }
+    }
+
     /// Builds a tool call from raw argument text, marking it invalid when the
     /// text is not a JSON object. Empty text means "no arguments".
     pub fn tool_call_from_raw(id: String, name: String, args: String) -> Self {
         if args.trim().is_empty() {
-            return Self::ToolCall(ToolCall { id, name, args: Value::Object(Map::new()) });
-        }
-        match serde_json::from_str::<Value>(&args) {
-            Ok(value @ Value::Object(_)) => Self::ToolCall(ToolCall { id, name, args: value }),
-            Ok(_) => Self::InvalidToolCall {
+            return Self::ToolCall(ToolCall {
+                extras: Default::default(),
                 id,
                 name,
-                args,
-                error: "arguments are not a JSON object".into(),
-                index: None,
-            },
-            Err(e) => Self::InvalidToolCall { id, name, args, error: e.to_string(), index: None },
+                args: Value::Object(Map::new()),
+            });
+        }
+        match crate::output_parsers::loads(&args) {
+            Ok(value @ Value::Object(_)) => {
+                Self::ToolCall(ToolCall { extras: Default::default(), id, name, args: value })
+            }
+            Ok(_) => Self::invalid_tool_call(id, name, args, "arguments are not a JSON object"),
+            Err(e) => Self::invalid_tool_call(id, name, args, e.to_string()),
         }
     }
 }
@@ -700,6 +732,8 @@ enum WireBlock {
         error: String,
         #[serde(default)]
         index: Option<Value>,
+        #[serde(default)]
+        extras: Map<String, Value>,
     },
     ServerToolCall(ServerToolCall),
     ServerToolCallChunk(ServerToolCallChunk),
@@ -784,8 +818,8 @@ impl From<WireBlock> for ContentBlock {
                 }
             }
             WireBlock::ToolCall(call) => Self::ToolCall(call),
-            WireBlock::InvalidToolCall { id, name, args, error, index } => {
-                Self::InvalidToolCall { id, name, args, error, index }
+            WireBlock::InvalidToolCall { id, name, args, error, index, extras } => {
+                Self::InvalidToolCall { id, name, args, error, index, extras }
             }
             WireBlock::ServerToolCall(c) => Self::ServerToolCall(c),
             WireBlock::ServerToolCallChunk(c) => Self::ServerToolCallChunk(c),
@@ -1079,6 +1113,9 @@ mod tests {
                    "index": 6}),
             json!({"type": "invalid_tool_call", "id": "i", "name": "n", "args": "{",
                    "error": "e", "index": 7}),
+            // `InvalidToolCall.extras`.
+            json!({"type": "invalid_tool_call", "id": "i", "name": "n", "args": "{",
+                   "error": "e", "extras": {"item_id": "fc_1"}}),
             json!({"type": "non_standard", "value": {"k": 1}, "index": 8}),
             json!({"type": "refusal", "refusal": "no", "index": 9}),
         ] {

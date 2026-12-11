@@ -27,6 +27,9 @@ const API_KEY_VARIABLE: &str = "MOONSHOT_API_KEY";
 
 const COMPAT: Compatibility = Compatibility {
     provider: "moonshot",
+    // `langchain_community`'s `convert_message_to_dict` sends
+    // `additional_kwargs["tool_calls"]` as the server sent them.
+    raw_tool_calls: true,
     native_structured_output: false,
     reasoning_field: Some("reasoning_content"),
     echo_reasoning: true,

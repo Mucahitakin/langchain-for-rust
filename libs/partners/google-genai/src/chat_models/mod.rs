@@ -2,7 +2,10 @@
 
 pub(crate) mod request;
 pub(crate) mod response;
+pub(crate) mod settings;
 pub(crate) mod stream;
+
+pub use settings::GeminiSettings;
 
 use async_trait::async_trait;
 use langchain_core::language_models::{
@@ -123,6 +126,7 @@ pub struct ChatGoogleGenerativeAi {
     /// The profile set with `with_profile`.
     profile: Option<ModelProfile>,
     thinking: Thinking,
+    settings: GeminiSettings,
 }
 
 impl ChatGoogleGenerativeAi {
@@ -147,6 +151,7 @@ impl ChatGoogleGenerativeAi {
             model: model_name(model)?,
             profile: None,
             thinking: Thinking::default(),
+            settings: GeminiSettings::default(),
         })
     }
 
@@ -183,6 +188,30 @@ impl ChatGoogleGenerativeAi {
     pub fn with_include_thoughts(mut self, include: bool) -> Self {
         self.thinking.include_thoughts = Some(include);
         self
+    }
+
+    /// Sets the generation settings beyond those of a request, such as
+    /// `top_k`, safety settings, cached content or built-in tools; see
+    /// [`GeminiSettings`]. Per-call values go in the request's provider
+    /// options under `"google_genai"`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`](langchain_core::Error::InvalidInput) for a
+    /// value out of range, with LangChain's message.
+    pub fn with_settings(mut self, mut settings: GeminiSettings) -> Result<Self> {
+        settings.validate()?;
+        // LangChain's `_build_model_kwargs` moves an unknown constructor
+        // argument to `model_kwargs`, which it never sends for this one.
+        if settings.generation_config.take().is_some() {
+            tracing::warn!(
+                "WARNING! generation_config is not default parameter.\n                \
+                 generation_config was transferred to model_kwargs.\n                Please \
+                 confirm that generation_config is what you intended."
+            );
+        }
+        self.settings = settings;
+        Ok(self)
     }
 
     /// Whether the model takes a tool choice, LangChain's
@@ -235,7 +264,14 @@ impl ChatGoogleGenerativeAi {
     /// settings, and a conversation that ends with a model turn is refused
     /// for them, as LangChain does.
     fn body<'a>(&self, request: &'a ChatRequest) -> Result<WireRequest<'a>> {
-        let mut body = WireRequest::new(request, PROVIDER)?;
+        let settings = self.settings.for_request(request, PROVIDER)?;
+        if settings.labels.as_ref().is_some_and(|labels| !labels.is_empty()) {
+            return Err(langchain_core::Error::InvalidInput(
+                "labels parameter is not supported in Gemini API.".into(),
+            ));
+        }
+        let mut body =
+            WireRequest::new(request, PROVIDER)?.with_settings(&settings, &self.model, false)?;
         if uses_fixed_sampling_and_disallows_prefill(serving_model(&self.model)) {
             if body.ends_with_model_turn() {
                 return Err(langchain_core::Error::InvalidInput(format!(
@@ -244,7 +280,7 @@ impl ChatGoogleGenerativeAi {
                     self.model
                 )));
             }
-            body = body.without_sampling();
+            body = body.without_sampling(&self.model);
         }
         Ok(match self.thinking_config() {
             Some(config) => body.with_thinking_config(config),

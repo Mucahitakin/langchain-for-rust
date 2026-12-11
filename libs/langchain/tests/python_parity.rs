@@ -24,7 +24,12 @@ fn says(text: &str) -> Result<AiMessage> {
 }
 
 fn calls(tool: &str, text: &str) -> Result<AiMessage> {
-    let call = ToolCall { id: "1".into(), name: tool.into(), args: json!({ "text": text }) };
+    let call = ToolCall {
+        extras: Default::default(),
+        id: "1".into(),
+        name: tool.into(),
+        args: json!({ "text": text }),
+    };
     Ok(AiMessage { content: vec![ContentBlock::ToolCall(call)], ..Default::default() })
 }
 

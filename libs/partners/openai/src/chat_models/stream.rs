@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::response::{reasoning, stop_reason, usage_from};
+use super::typed_content::{Indexer, WireText};
 use crate::Compatibility;
 use crate::compat::{chat_finish_reason_fields, kept_fields, response_fields_block};
 
@@ -42,9 +43,9 @@ struct Choice {
 
 #[derive(Default, Deserialize)]
 struct Delta {
-    content: Option<String>,
+    content: Option<WireText>,
     refusal: Option<String>,
-    tool_calls: Option<Vec<CallDelta>>,
+    tool_calls: Option<super::response::Raw<Vec<CallDelta>>>,
     /// Other fields, such as the reasoning of some servers.
     #[serde(flatten)]
     rest: Map<String, Value>,
@@ -84,7 +85,13 @@ pub(super) struct Decoder {
     /// The last usage the server reported, for
     /// [`Compatibility::cumulative_stream_usage`].
     reported_usage: Option<Usage>,
+    /// Block positions of content lists, for
+    /// [`Compatibility::typed_content_lists`].
+    indexer: Indexer,
 }
+
+/// Where tool calls start when content lists number the blocks before them.
+const TYPED_TOOL_CALLS: u32 = 1 << 16;
 
 impl Decoder {
     pub fn new(compat: Compatibility, max_reasoning_bytes: usize) -> Self {
@@ -100,6 +107,7 @@ impl Decoder {
             refused: false,
             saw_tool_call: false,
             reported_usage: None,
+            indexer: Indexer::default(),
         }
     }
 
@@ -172,6 +180,11 @@ impl ChunkDecoder for Decoder {
                     extras: Map::new(),
                 });
             }
+            for field in self.compat.reasoning_kwargs {
+                if let Some(text) = rest.get(*field).filter(|v| super::response::is_text(v)) {
+                    chunk.additional_kwargs.insert((*field).into(), text.clone());
+                }
+            }
             // Refusal deltas are not kept on the chunk, as in LangChain; they
             // only make the finish reason a refusal.
             if refusal.as_ref().is_some_and(|t| !t.is_empty()) {
@@ -179,20 +192,42 @@ impl ChunkDecoder for Decoder {
             }
             // `_convert_delta_to_message_chunk` reads the text alone: neither
             // the refusal nor `annotations` become content.
-            if let Some(text) = content.filter(|t| !t.is_empty()) {
-                chunk.deltas.push(ContentDelta::Text { index: self.offset, text });
+            match content {
+                Some(content) if self.compat.typed_content_lists => {
+                    chunk.deltas.extend(self.indexer.deltas(content));
+                }
+                Some(WireText::Text(text)) if !text.is_empty() => {
+                    chunk.deltas.push(ContentDelta::Text { index: self.offset, text });
+                }
+                Some(WireText::Chunks(_)) => {
+                    return Err(Error::Parse(format!(
+                        "unexpected {provider} stream event: the content is a list"
+                    )));
+                }
+                _ => {}
             }
             if let Some(logprobs) = choice.logprobs.filter(|l| !l.is_null()) {
                 chunk.response_metadata.insert("logprobs".into(), logprobs);
             }
             // Servers that send each call whole in one delta may leave out the index.
-            let tool_calls = tool_calls.unwrap_or_default();
+            let tool_calls = match tool_calls {
+                Some(super::response::Raw { raw, parsed }) => {
+                    // Merged by `index` as chunks are added.
+                    if self.compat.raw_tool_calls && !parsed.is_empty() {
+                        chunk.additional_kwargs.insert("tool_calls".into(), raw);
+                    }
+                    parsed
+                }
+                None => Vec::new(),
+            };
             self.saw_tool_call |= !tool_calls.is_empty();
             for (position, call) in tool_calls.into_iter().enumerate() {
                 let index = call.index.unwrap_or(u32::try_from(position).unwrap_or(u32::MAX));
                 let (name, args) = call.function.map_or((None, None), |f| (f.name, f.arguments));
                 chunk.deltas.push(ContentDelta::ToolCall {
-                    index: index.saturating_add(1).saturating_add(self.offset),
+                    index: index.saturating_add(1).saturating_add(self.offset).saturating_add(
+                        if self.compat.typed_content_lists { TYPED_TOOL_CALLS } else { 0 },
+                    ),
                     id: call.id,
                     name,
                     args: args.unwrap_or_default(),
@@ -204,7 +239,7 @@ impl ChunkDecoder for Decoder {
                 let refused = self.refused.then_some(StopReason::Refusal);
                 let reason = match refused {
                     Some(refused) => refused,
-                    None => stop_reason(provider, reason)?,
+                    None => stop_reason(reason),
                 };
                 chunk.stop_reason = Some(reason);
                 let metadata = &mut chunk.response_metadata;
@@ -231,8 +266,10 @@ impl ChunkDecoder for Decoder {
                 self.flush_fields(&mut chunk);
             }
         }
-        let useful =
-            !chunk.deltas.is_empty() || chunk.stop_reason.is_some() || chunk.usage.is_some();
+        let useful = !chunk.deltas.is_empty()
+            || chunk.stop_reason.is_some()
+            || chunk.usage.is_some()
+            || !chunk.additional_kwargs.is_empty();
         Ok(useful.then_some(chunk))
     }
 

@@ -173,6 +173,7 @@ async fn anthropic_models_get_prompt_caching() {
 fn open_tool_calls_get_results() {
     let call = |id: &str| {
         ContentBlock::ToolCall(langchain::ToolCall {
+            extras: Default::default(),
             id: id.into(),
             name: "ls".into(),
             args: json!({}),

@@ -12,6 +12,7 @@ use mongodb::error::{ErrorKind, RETRYABLE_WRITE_ERROR, TRANSIENT_TRANSACTION_ERR
 use mongodb::{Client, Collection, SearchIndexModel, SearchIndexType};
 use serde_json::{Map, Value};
 
+use crate::AutoEmbeddings;
 use crate::filter::check_key;
 use crate::{
     DEFAULT_EMBEDDING_KEY, DEFAULT_INDEX_NAME, DEFAULT_TEXT_KEY, MongoFilter, URI_VARIABLE,
@@ -102,6 +103,17 @@ pub(crate) struct Settings {
     num_candidates: Option<usize>,
     filter: Option<bson::Document>,
     post_filter: Vec<bson::Document>,
+    /// The model of an `autoEmbed` index ([`AutoEmbeddings`]): the server
+    /// embeds the text field, and no embedding is stored.
+    auto_model: Option<String>,
+}
+
+/// What a search looks for: a vector, or the text an `autoEmbed` index
+/// embeds itself.
+#[derive(Clone, Copy)]
+pub(crate) enum SearchQuery<'a> {
+    Vector(&'a [f32]),
+    Text(&'a str),
 }
 
 impl Default for Settings {
@@ -113,6 +125,7 @@ impl Default for Settings {
             num_candidates: None,
             filter: None,
             post_filter: Vec::new(),
+            auto_model: None,
         }
     }
 }
@@ -126,6 +139,12 @@ impl Settings {
         similarity: MongoSimilarity,
         filter_paths: &[&str],
     ) -> Result<bson::Document> {
+        if self.auto_model.is_some() {
+            return Err(Error::InvalidInput(
+                "dimensions can't be specified for auto-embeddings; use the auto-embedding index"
+                    .into(),
+            ));
+        }
         if dimensions == 0 || dimensions > 8192 {
             return Err(Error::InvalidInput("dimensions must be between 1 and 8192".into()));
         }
@@ -134,6 +153,29 @@ impl Settings {
             "path": &self.embedding_key,
             "numDimensions": dimensions as i64,
             "similarity": similarity.name(),
+        })];
+        for path in filter_paths {
+            check_key(path)?;
+            fields.push(Bson::Document(doc! {"type": "filter", "path": *path}));
+        }
+        Ok(doc! {"fields": fields})
+    }
+
+    /// pymongo-search-utils' `vector_search_index_definition` with an
+    /// `auto_embedding_model`: an `autoEmbed` field on the text, plus
+    /// `filter` fields.
+    pub(crate) fn auto_embedding_index_definition(
+        &self,
+        filter_paths: &[&str],
+    ) -> Result<bson::Document> {
+        let Some(model) = &self.auto_model else {
+            return Err(Error::InvalidInput("an auto-embedding index needs AutoEmbeddings".into()));
+        };
+        let mut fields = vec![Bson::Document(doc! {
+            "type": "autoEmbed",
+            "path": &self.text_key,
+            "model": model,
+            "modality": "text",
         })];
         for path in filter_paths {
             check_key(path)?;
@@ -156,15 +198,17 @@ impl Settings {
             record.insert(key.clone(), to_bson(value)?);
         }
         record.insert(self.text_key.clone(), document.page_content.clone());
-        let vector: Vec<Bson> = vector.iter().map(|&x| Bson::Double(f64::from(x))).collect();
-        record.insert(self.embedding_key.clone(), vector);
+        if self.auto_model.is_none() {
+            let vector: Vec<Bson> = vector.iter().map(|&x| Bson::Double(f64::from(x))).collect();
+            record.insert(self.embedding_key.clone(), vector);
+        }
         Ok(record)
     }
 
     fn check_metadata_key(&self, key: &str) -> Result<()> {
         check_field(key)?;
-        if key == "_id" || *key == self.text_key || *key == self.embedding_key || key == SCORE_FIELD
-        {
+        let embedding = self.auto_model.is_none() && *key == self.embedding_key;
+        if key == "_id" || *key == self.text_key || embedding || key == SCORE_FIELD {
             return Err(Error::InvalidInput(format!(
                 "metadata key {key:?} is used by the store itself"
             )));
@@ -199,28 +243,55 @@ impl Settings {
         vector: &[f32],
         limit: usize,
         with_vectors: bool,
+        pre_filter: Option<&bson::Document>,
+    ) -> Vec<bson::Document> {
+        self.query_pipeline(SearchQuery::Vector(vector), limit, with_vectors, pre_filter)
+    }
+
+    /// The pipeline of a search for a vector, or for text with
+    /// pymongo-search-utils' `autoembedding_vector_search_stage` (`query:
+    /// {text}`, the text field as `path`, and the `model`). An auto-embedding
+    /// search stores no embedding, so there is none to leave out.
+    pub(crate) fn query_pipeline(
+        &self,
+        query: SearchQuery<'_>,
+        limit: usize,
+        with_vectors: bool,
+        pre_filter: Option<&bson::Document>,
     ) -> Vec<bson::Document> {
         let limit = limit.clamp(1, MAX_CANDIDATES);
         let candidates = self
             .num_candidates
             .unwrap_or(limit.saturating_mul(CANDIDATES_PER_HIT))
             .clamp(limit, MAX_CANDIDATES);
-        let query: Vec<f64> = vector.iter().map(|&x| f64::from(x)).collect();
-        let mut search = doc! {
-            "index": &self.index_name,
-            "path": &self.embedding_key,
-            "queryVector": query,
-            "numCandidates": candidates as i64,
-            "limit": limit as i64,
+        let mut search = match query {
+            SearchQuery::Vector(vector) => {
+                let query: Vec<f64> = vector.iter().map(|&x| f64::from(x)).collect();
+                doc! {
+                    "index": &self.index_name,
+                    "path": &self.embedding_key,
+                    "queryVector": query,
+                    "numCandidates": candidates as i64,
+                    "limit": limit as i64,
+                }
+            }
+            SearchQuery::Text(text) => doc! {
+                "index": &self.index_name,
+                "path": &self.text_key,
+                "query": {"text": text},
+                "numCandidates": candidates as i64,
+                "limit": limit as i64,
+                "model": self.auto_model.as_deref().unwrap_or_default(),
+            },
         };
-        if let Some(filter) = &self.filter {
+        if let Some(filter) = pre_filter.or(self.filter.as_ref()) {
             search.insert("filter", filter.clone());
         }
         let mut pipeline = vec![
             doc! {"$vectorSearch": search},
             doc! {"$set": {SCORE_FIELD: {"$meta": "vectorSearchScore"}}},
         ];
-        if !with_vectors {
+        if !with_vectors && self.auto_model.is_none() {
             pipeline.push(doc! {"$project": {&self.embedding_key: 0}});
         }
         pipeline.extend(self.post_filter.iter().cloned());
@@ -251,7 +322,8 @@ impl Settings {
             Some(Bson::Int64(score)) => score as f32,
             _ => 0.0,
         };
-        let stored = record.remove(&self.embedding_key);
+        let stored =
+            if self.auto_model.is_none() { record.remove(&self.embedding_key) } else { None };
         let vector = if with_vectors {
             stored.as_ref().and_then(read_vector).ok_or_else(|| {
                 Error::Parse("MongoDB returned a document without its embedding".into())
@@ -271,6 +343,26 @@ impl MongoDBAtlasVectorSearch {
     /// Uses a collection from a client you configured yourself.
     pub fn new(collection: Collection<bson::Document>, embeddings: Arc<dyn Embeddings>) -> Self {
         Self { collection, embeddings, secrets: Vec::new(), settings: Settings::default() }
+    }
+
+    /// langchain-mongodb with [`AutoEmbeddings`]: the `autoEmbed` index
+    /// embeds the text field with the model, so documents are stored
+    /// without an embedding and queries are sent as text. Create the index
+    /// with [`create_auto_embedding_index`](Self::create_auto_embedding_index);
+    /// searches by vector, and with vectors (MMR), are refused.
+    pub fn with_auto_embeddings(
+        collection: Collection<bson::Document>,
+        embeddings: AutoEmbeddings,
+    ) -> Self {
+        let settings =
+            Settings { auto_model: Some(embeddings.model().to_owned()), ..Settings::default() };
+        Self { collection, embeddings: Arc::new(embeddings), secrets: Vec::new(), settings }
+    }
+
+    /// The model of the `autoEmbed` index, for a store made with
+    /// [`with_auto_embeddings`](Self::with_auto_embeddings).
+    pub fn auto_embedding_model(&self) -> Option<&str> {
+        self.settings.auto_model.as_deref()
     }
 
     /// Connects with a connection string, such as the `mongodb+srv://` URI
@@ -311,6 +403,26 @@ impl MongoDBAtlasVectorSearch {
         &self.collection
     }
 
+    /// The embedding model, Python's `_embedding`.
+    pub fn embeddings(&self) -> &Arc<dyn Embeddings> {
+        &self.embeddings
+    }
+
+    /// The vector search index name, Python's `_index_name`.
+    pub fn index_name(&self) -> &str {
+        &self.settings.index_name
+    }
+
+    /// The field holding the text, Python's `_text_key`.
+    pub fn text_key(&self) -> &str {
+        &self.settings.text_key
+    }
+
+    /// The field holding the embedding, Python's `_embedding_key`.
+    pub fn embedding_key(&self) -> &str {
+        &self.settings.embedding_key
+    }
+
     /// Searches with the vector search index of this name instead of
     /// `default`.
     pub fn with_index_name(mut self, name: &str) -> Result<Self> {
@@ -330,6 +442,9 @@ impl MongoDBAtlasVectorSearch {
 
     /// Keeps the embedding in this field instead of `embedding`.
     pub fn with_embedding_key(mut self, key: &str) -> Result<Self> {
+        if self.settings.auto_model.is_some() {
+            return Err(Error::InvalidInput("Auto-embeddings cannot have embedding key".into()));
+        }
         check_field(key)?;
         self.settings.embedding_key = key.into();
         Ok(self)
@@ -385,7 +500,7 @@ impl MongoDBAtlasVectorSearch {
         limit: usize,
         with_vectors: bool,
     ) -> Vec<bson::Document> {
-        self.settings.search_pipeline(vector, limit, with_vectors)
+        self.settings.search_pipeline(vector, limit, with_vectors, None)
     }
 
     /// Creates the vector search index (`createSearchIndexes`) and returns
@@ -405,26 +520,57 @@ impl MongoDBAtlasVectorSearch {
             .name(self.settings.index_name.clone())
             .index_type(SearchIndexType::VectorSearch)
             .build();
+        ensure_collection(&self.collection).await.map_err(|e| self.error(e))?;
         self.collection.create_search_index(model).await.map_err(|e| self.error(e))
     }
 
-    fn error(&self, error: mongodb::error::Error) -> Error {
-        convert_error(error, &self.secrets)
+    /// The definition of the `autoEmbed` index of an auto-embedding store:
+    /// the text field with the model and `modality: text`, plus `filter`
+    /// fields for `filter_paths`.
+    pub fn auto_embedding_index_definition(&self, filter_paths: &[&str]) -> Result<bson::Document> {
+        self.settings.auto_embedding_index_definition(filter_paths)
     }
 
-    /// Stores documents with vectors computed elsewhere, returning their ids.
-    pub async fn add_vectors(
-        &self,
-        documents: Vec<Document>,
-        vectors: Vec<Vec<f32>>,
-    ) -> Result<Vec<String>> {
+    /// Creates the `autoEmbed` vector search index of an auto-embedding
+    /// store and returns its name.
+    pub async fn create_auto_embedding_index(&self, filter_paths: &[&str]) -> Result<String> {
+        let definition = self.settings.auto_embedding_index_definition(filter_paths)?;
+        let model = SearchIndexModel::builder()
+            .definition(definition)
+            .name(self.settings.index_name.clone())
+            .index_type(SearchIndexType::VectorSearch)
+            .build();
+        ensure_collection(&self.collection).await.map_err(|e| self.error(e))?;
+        self.collection.create_search_index(model).await.map_err(|e| self.error(e))
+    }
+
+    /// The aggregation pipeline of an auto-embedding search for the text
+    /// `query`.
+    pub fn auto_embedding_search_pipeline(&self, query: &str, limit: usize) -> Vec<bson::Document> {
+        self.settings.query_pipeline(SearchQuery::Text(query), limit, false, None)
+    }
+
+    fn refuse_vectors(&self) -> Result<()> {
+        if self.settings.auto_model.is_some() {
+            return Err(Error::InvalidInput(
+                "an auto-embedding store embeds on the server: search with text".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Writes the documents (upserts), each with its vector unless the
+    /// store auto-embeds.
+    async fn write(&self, documents: Vec<Document>, vectors: Vec<Vec<f32>>) -> Result<Vec<String>> {
         let ids = self.settings.check_documents(&documents)?;
-        check_vectors(&vectors, documents.len())?;
         let records = ids
             .iter()
             .zip(&documents)
-            .zip(&vectors)
-            .map(|((id, document), vector)| self.settings.to_record(id, document, vector))
+            .enumerate()
+            .map(|(i, (id, document))| {
+                let vector = vectors.get(i).map(Vec::as_slice).unwrap_or_default();
+                self.settings.to_record(id, document, vector)
+            })
             .collect::<Result<Vec<_>>>()?;
         // Owned values only, so the futures do not borrow from this call.
         let writes = ids.iter().cloned().zip(records).map(|(id, record)| {
@@ -440,6 +586,22 @@ impl MongoDBAtlasVectorSearch {
         });
         stream::iter(writes).buffer_unordered(CONCURRENT_WRITES).try_collect::<Vec<()>>().await?;
         Ok(ids)
+    }
+
+    fn error(&self, error: mongodb::error::Error) -> Error {
+        convert_error(error, &self.secrets)
+    }
+
+    /// Stores documents with vectors computed elsewhere, returning their ids.
+    pub async fn add_vectors(
+        &self,
+        documents: Vec<Document>,
+        vectors: Vec<Vec<f32>>,
+    ) -> Result<Vec<String>> {
+        self.refuse_vectors()?;
+        self.settings.check_documents(&documents)?;
+        check_vectors(&vectors, documents.len())?;
+        self.write(documents, vectors).await
     }
 
     /// Searches with a vector computed elsewhere.
@@ -474,12 +636,50 @@ impl MongoDBAtlasVectorSearch {
         filter: Option<&Filter>,
         with_vectors: bool,
     ) -> Result<Vec<ScoredVector>> {
+        self.refuse_vectors()?;
+        self.run(SearchQuery::Vector(vector), k, filter, None, with_vectors).await
+    }
+
+    /// A search for `query`: embedded here, or sent as text to an
+    /// `autoEmbed` index.
+    async fn search_text(
+        &self,
+        query: &str,
+        k: usize,
+        filter: Option<&Filter>,
+        pre_filter: Option<&bson::Document>,
+    ) -> Result<Vec<ScoredDocument>> {
         if k == 0 {
             return Ok(Vec::new());
         }
-        check_vector(vector)?;
+        let hits = if self.settings.auto_model.is_some() {
+            self.run(SearchQuery::Text(query), k, filter, pre_filter, false).await?
+        } else {
+            let vector = self.embeddings.embed_query(query).await?;
+            self.run(SearchQuery::Vector(&vector), k, filter, pre_filter, false).await?
+        };
+        Ok(hits
+            .into_iter()
+            .map(|hit| ScoredDocument { document: hit.document, score: hit.score })
+            .collect())
+    }
+
+    async fn run(
+        &self,
+        query: SearchQuery<'_>,
+        k: usize,
+        filter: Option<&Filter>,
+        pre_filter: Option<&bson::Document>,
+        with_vectors: bool,
+    ) -> Result<Vec<ScoredVector>> {
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        if let SearchQuery::Vector(vector) = query {
+            check_vector(vector)?;
+        }
         let limit = if filter.is_some() { k.saturating_mul(OVERFETCH) } else { k };
-        let pipeline = self.settings.search_pipeline(vector, limit, with_vectors);
+        let pipeline = self.settings.query_pipeline(query, limit, with_vectors, pre_filter);
         let mut cursor = self.collection.aggregate(pipeline).await.map_err(|e| self.error(e))?;
         let mut hits = Vec::with_capacity(k);
         while let Some(record) = cursor.try_next().await.map_err(|e| self.error(e))? {
@@ -517,6 +717,9 @@ impl VectorStore for MongoDBAtlasVectorSearch {
             return Ok(Vec::new());
         }
         self.settings.check_documents(&documents)?;
+        if self.settings.auto_model.is_some() {
+            return self.write(documents, Vec::new()).await;
+        }
         let texts: Vec<String> = documents.iter().map(|d| d.page_content.clone()).collect();
         let vectors = self.embeddings.embed_documents(&texts).await?;
         self.add_vectors(documents, vectors).await
@@ -536,11 +739,7 @@ impl VectorStore for MongoDBAtlasVectorSearch {
         k: usize,
         filter: Option<&Filter>,
     ) -> Result<Vec<ScoredDocument>> {
-        if k == 0 {
-            return Ok(Vec::new());
-        }
-        let vector = self.embeddings.embed_query(query).await?;
-        self.search_by_vector(&vector, k, filter).await
+        self.search_text(query, k, filter, None).await
     }
 
     async fn similarity_search_with_vectors(
@@ -553,9 +752,72 @@ impl VectorStore for MongoDBAtlasVectorSearch {
         let hits = self.search_by_vector_with_vectors(&query_vector, k, filter).await?;
         Ok(VectorCandidates { query_vector, hits })
     }
+    /// langchain-mongodb's `get_by_ids`: one `$match` on `_id`, without
+    /// the embedding. Ids match as strings and, for 24-digit hex strings,
+    /// as `ObjectId`s.
+    async fn get_by_ids(&self, ids: &[String]) -> Result<Vec<Document>> {
+        let mut out = Vec::new();
+        for chunk in ids.chunks(DELETE_BATCH) {
+            let mut pipeline = vec![doc! {"$match": {"_id": {"$in": Self::id_values(chunk)}}}];
+            if self.settings.auto_model.is_none() {
+                pipeline.push(doc! {"$project": {&self.settings.embedding_key: 0}});
+            }
+            let mut cursor =
+                self.collection.aggregate(pipeline).await.map_err(|e| self.error(e))?;
+            while let Some(record) = cursor.try_next().await.map_err(|e| self.error(e))? {
+                out.push(self.settings.record_to_hit(record, false)?.document);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn similarity_search_by_vector(
+        &self,
+        embedding: &[f32],
+        k: usize,
+        filter: Option<&Filter>,
+    ) -> Result<Vec<ScoredDocument>> {
+        self.search_by_vector(embedding, k, filter).await
+    }
+
+    /// `filter` is langchain-mongodb's `pre_filter`: an MQL document that
+    /// becomes the `filter` of `$vectorSearch` (its fields must be indexed
+    /// as filter paths), used instead of the store's own.
+    async fn similarity_search_with_native_filter(
+        &self,
+        query: &str,
+        k: usize,
+        filter: &Value,
+    ) -> Result<Vec<ScoredDocument>> {
+        let pre_filter = match to_bson(filter)? {
+            Bson::Document(document) => document,
+            _ => return Err(Error::InvalidInput("a MongoDB pre_filter must be an object".into())),
+        };
+        self.search_text(query, k, None, Some(&pre_filter)).await
+    }
 }
 
 /// A JSON value as BSON: integers become `Int64`, other numbers `Double`.
+/// `database.create_collection(name)` with `CollectionInvalid` (the
+/// collection exists) ignored, as `create_vector_search_index` does before
+/// creating the index: Atlas refuses search indexes on missing collections.
+pub(crate) async fn ensure_collection<T: Send + Sync>(
+    collection: &Collection<T>,
+) -> std::result::Result<(), mongodb::error::Error> {
+    /// The server's `NamespaceExists` code.
+    const NAMESPACE_EXISTS: i32 = 48;
+    let database = collection.client().database(&collection.namespace().db);
+    match database.create_collection(collection.name()).await {
+        Err(error)
+            if matches!(&*error.kind, ErrorKind::Command(command)
+                if command.code == NAMESPACE_EXISTS) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 pub(crate) fn to_bson(value: &Value) -> Result<Bson> {
     Ok(match value {
         Value::Null => Bson::Null,
@@ -731,7 +993,7 @@ mod tests {
     #[test]
     fn builds_the_search_pipeline() {
         let mut settings = Settings::default();
-        let pipeline = settings.search_pipeline(&[0.5, -1.0], 3, false);
+        let pipeline = settings.search_pipeline(&[0.5, -1.0], 3, false, None);
         assert_eq!(
             pipeline,
             vec![
@@ -752,7 +1014,10 @@ mod tests {
         settings.num_candidates = Some(2);
         settings.filter = Some(MongoFilter::new().eq("lang", "en").to_document().unwrap());
         settings.post_filter = vec![doc! {"$match": {"year": {"$gt": 2000}}}];
-        let pipeline = settings.search_pipeline(&[1.0], 20_000, true);
+        let pipeline = settings.search_pipeline(&[1.0], 1, false, Some(&doc! {"k": 1}));
+        let search = pipeline[0].get_document("$vectorSearch").unwrap();
+        assert_eq!(search.get_document("filter").unwrap(), &doc! {"k": 1}, "pre_filter wins");
+        let pipeline = settings.search_pipeline(&[1.0], 20_000, true, None);
         let search = pipeline[0].get_document("$vectorSearch").unwrap();
         assert_eq!(search.get_str("index").unwrap(), "vec_idx");
         assert_eq!(search.get_str("path").unwrap(), "vec");
@@ -842,6 +1107,44 @@ mod tests {
         );
         assert!(settings.vector_index_definition(0, MongoSimilarity::Cosine, &[]).is_err());
         assert!(settings.vector_index_definition(4, MongoSimilarity::Cosine, &["$x"]).is_err());
+    }
+
+    #[test]
+    fn auto_embedding_indexes_searches_and_records() {
+        let settings = Settings { auto_model: Some("voyage-3.5".into()), ..Settings::default() };
+        assert_eq!(
+            settings.auto_embedding_index_definition(&["lang"]).unwrap(),
+            doc! {"fields": [
+                {"type": "autoEmbed", "path": "text", "model": "voyage-3.5", "modality": "text"},
+                {"type": "filter", "path": "lang"},
+            ]}
+        );
+        assert!(settings.vector_index_definition(4, MongoSimilarity::Cosine, &[]).is_err());
+        assert!(Settings::default().auto_embedding_index_definition(&[]).is_err());
+
+        let filter = doc! {"lang": {"$eq": "en"}};
+        let pipeline = settings.query_pipeline(SearchQuery::Text("q"), 4, false, Some(&filter));
+        assert_eq!(
+            pipeline,
+            vec![
+                doc! {"$vectorSearch": {
+                    "index": "default",
+                    "path": "text",
+                    "query": {"text": "q"},
+                    "numCandidates": 40_i64,
+                    "limit": 4_i64,
+                    "model": "voyage-3.5",
+                    "filter": {"lang": {"$eq": "en"}},
+                }},
+                doc! {"$set": {SCORE_FIELD: {"$meta": "vectorSearchScore"}}},
+            ]
+        );
+
+        let document = Document::new("hi").with_metadata("embedding", 1);
+        let record = settings.to_record("a", &document, &[]).unwrap();
+        assert_eq!(record, doc! {"_id": "a", "embedding": 1_i64, "text": "hi"});
+        let hit = settings.record_to_hit(record, false).unwrap();
+        assert_eq!(hit.document.metadata.get("embedding"), Some(&serde_json::json!(1)));
     }
 
     #[test]

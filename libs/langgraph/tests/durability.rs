@@ -374,7 +374,12 @@ async fn nodes_report_tool_progress() {
     let graph = StateGraph::<Log>::new()
         .add_node("tools", |_, ctx: Context| async move {
             assert!(ctx.tool_progress("too early").is_err());
-            let call = ToolCall { id: "c1".into(), name: "search".into(), args: json!({}) };
+            let call = ToolCall {
+                extras: Default::default(),
+                id: "c1".into(),
+                name: "search".into(),
+                args: json!({}),
+            };
             ctx.tool_started(&call);
             ctx.tool_progress(json!({"done": 0.5}))?;
             ctx.tool_progress_for("c2", "other call")?;

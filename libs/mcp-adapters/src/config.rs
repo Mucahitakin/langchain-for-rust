@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use langchain_core::{Result, SecretString};
-use rmcp::model::{Implementation, SamplingCapability};
+use rmcp::model::{Implementation, ProtocolVersion, SamplingCapability};
 
 use crate::callbacks::{
     ElicitationCallback, ListRootsCallback, LoggingMessageCallback, SamplingCallback,
@@ -38,6 +38,16 @@ impl Connection {
             Self::StreamableHttp(c) => &c.session_kwargs,
             Self::Sse(c) => &c.session_kwargs,
             Self::Websocket(c) => &c.session_kwargs,
+        }
+    }
+
+    /// The options of the client session, to change them.
+    pub fn session_kwargs_mut(&mut self) -> &mut SessionOptions {
+        match self {
+            Self::Stdio(c) => &mut c.session_kwargs,
+            Self::StreamableHttp(c) => &mut c.session_kwargs,
+            Self::Sse(c) => &mut c.session_kwargs,
+            Self::Websocket(c) => &mut c.session_kwargs,
         }
     }
 }
@@ -388,16 +398,51 @@ impl WebsocketConnection {
 /// Supplies credentials for HTTP connections, in the role of Python's
 /// `auth` (an `httpx.Auth`).
 ///
-/// It is asked once for every session that is opened (with
+/// It is asked for every session that is opened (with
 /// [`MultiServerMcpClient`](crate::MultiServerMcpClient), for every tool
-/// call), so it can hand out fresh tokens. Its headers are sent with every
-/// request of the session, replace configured headers of the same name, and
-/// are treated as secrets.
+/// call) and, over Streamable HTTP, before every request, as an
+/// `httpx.Auth` flow runs for every request, so it can hand out fresh
+/// tokens. Its headers replace configured headers of the same name and are
+/// treated as secrets.
 #[async_trait]
 pub trait McpAuth: Send + Sync {
     /// The credential headers for a new session, for example
     /// `("Authorization", "Bearer …")`.
     async fn headers(&self) -> Result<BTreeMap<String, SecretString>>;
+
+    /// The credential headers for one request that carries this
+    /// `MCP-Protocol-Version` header (`None` before one is negotiated), the
+    /// part of an `httpx.Auth` flow that runs before a request is sent. The
+    /// default is [`headers`](Self::headers).
+    async fn request_headers(
+        &self,
+        protocol_version: Option<&str>,
+    ) -> Result<BTreeMap<String, SecretString>> {
+        let _ = protocol_version;
+        self.headers().await
+    }
+
+    /// Called when the server refused a request with these credentials
+    /// (HTTP 401, or 403), the step of an `httpx.Auth` flow that reacts to
+    /// the response: when a session is opened and, over Streamable HTTP, for
+    /// any later request. Return `true` once new credentials are ready: the
+    /// request (or the opening of the session) is then made once more with
+    /// fresh headers. The default gives up.
+    async fn on_unauthorized(&self, challenge: &AuthChallenge) -> Result<bool> {
+        let _ = challenge;
+        Ok(false)
+    }
+}
+
+/// Why a server refused a request, for [`McpAuth::on_unauthorized`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthChallenge {
+    /// The URL of the server.
+    pub server_url: String,
+    /// The HTTP status: 401, or 403 for `insufficient_scope`.
+    pub status: u16,
+    /// The `WWW-Authenticate` header of the answer.
+    pub www_authenticate: String,
 }
 
 impl std::fmt::Debug for dyn McpAuth {
@@ -470,6 +515,67 @@ pub struct SessionOptions {
     /// What the client says about itself in the handshake, Python's
     /// `client_info`.
     pub client_info: Option<Implementation>,
+    /// How the session starts, FastMCP's `mode`: the legacy `initialize`
+    /// handshake (the default here, as with the MCP SDK's `ClientSession`),
+    /// a `server/discover` probe that falls back to it, or a pinned modern
+    /// protocol version.
+    pub mode: ConnectMode,
+}
+
+/// How a session establishes its lifecycle, FastMCP's `ConnectMode`
+/// (`"legacy"`, `"auto"` or a modern protocol version such as
+/// `"2026-07-28"`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ConnectMode {
+    /// The `initialize` / `notifications/initialized` handshake, FastMCP's
+    /// `"legacy"`.
+    #[default]
+    Legacy,
+    /// Probes `server/discover` at the newest modern protocol version
+    /// ([`ProtocolVersion::LATEST`], `2026-07-28`) and falls back to the
+    /// `initialize` handshake for a server that is not a modern peer,
+    /// FastMCP's default `"auto"`.
+    Auto,
+    /// Adopts this modern protocol version through `server/discover`,
+    /// FastMCP's `mode="2026-07-28"`.
+    Version(ProtocolVersion),
+}
+
+impl ConnectMode {
+    /// Parses FastMCP's spelling: `"legacy"`, `"auto"` or a protocol version.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`](langchain_core::Error::InvalidInput) for an
+    /// unknown protocol version.
+    pub fn parse(mode: &str) -> Result<Self> {
+        match mode {
+            "legacy" => Ok(Self::Legacy),
+            "auto" => Ok(Self::Auto),
+            version => ProtocolVersion::KNOWN_VERSIONS
+                .iter()
+                .find(|known| known.as_str() == version)
+                .map(|known| Self::Version(known.clone()))
+                .ok_or_else(|| {
+                    langchain_core::Error::InvalidInput(format!(
+                        "unknown MCP connect mode `{version}`: expected \"legacy\", \"auto\" or a protocol version"
+                    ))
+                }),
+        }
+    }
+
+    pub(crate) fn lifecycle(&self) -> rmcp::ClientLifecycleMode {
+        match self {
+            Self::Legacy => rmcp::ClientLifecycleMode::Initialize,
+            Self::Auto => rmcp::ClientLifecycleMode::Auto {
+                preferred_versions: vec![ProtocolVersion::LATEST],
+                legacy_version: Some(ProtocolVersion::LATEST_WITH_INITIALIZE),
+            },
+            Self::Version(version) => {
+                rmcp::ClientLifecycleMode::Discover { preferred_versions: vec![version.clone()] }
+            }
+        }
+    }
 }
 
 impl SessionOptions {
@@ -519,6 +625,13 @@ impl SessionOptions {
         self.client_info = Some(info);
         self
     }
+
+    /// Sets how the session starts; see [`ConnectMode`].
+    #[must_use]
+    pub fn mode(mut self, mode: ConnectMode) -> Self {
+        self.mode = mode;
+        self
+    }
 }
 
 impl std::fmt::Debug for SessionOptions {
@@ -531,6 +644,7 @@ impl std::fmt::Debug for SessionOptions {
             .field("logging_callback", &self.logging_callback.is_some())
             .field("elicitation_callback", &self.elicitation_callback.is_some())
             .field("client_info", &self.client_info)
+            .field("mode", &self.mode)
             .finish()
     }
 }
@@ -543,9 +657,10 @@ pub struct McpLimits {
     pub startup_timeout: Duration,
     /// Longest time for one request, such as a tool call.
     pub call_timeout: Duration,
-    /// Most tools taken from one server.
+    /// Most tools taken from one server; no bound by default, as in Python.
     pub max_tools: usize,
-    /// Most pages read for one listing.
+    /// Most pages read for one listing; 1000 by default, the `MAX_ITERATIONS`
+    /// of `langchain-mcp-adapters`.
     pub max_pages: usize,
     /// Longest tool description kept, in bytes; longer ones are shortened.
     pub max_description_bytes: usize,
@@ -564,8 +679,8 @@ impl Default for McpLimits {
         Self {
             startup_timeout: Duration::from_secs(30),
             call_timeout: Duration::from_secs(60),
-            max_tools: 512,
-            max_pages: 64,
+            max_tools: usize::MAX,
+            max_pages: 1000,
             max_description_bytes: 8 * 1024,
             max_schema_bytes: 64 * 1024,
             max_result_bytes: 100_000,

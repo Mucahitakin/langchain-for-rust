@@ -185,7 +185,15 @@ fn error_summary(blocks: &[ContentBlock]) -> String {
     }
 }
 
-/// Python's `_convert_mcp_content_to_lc_block`. Links are never followed.
+/// Converts one MCP content block into a LangChain content block, Python's
+/// `_convert_mcp_content_to_lc_block`: text and embedded text resources are
+/// text, images and embedded `image/*` blobs are base64 images, other blobs
+/// are base64 files, a resource link is an image or file by URL (never
+/// fetched here), and audio is an error.
+pub fn convert_content_block(content: &McpContent) -> Result<ContentBlock> {
+    content_block(content)
+}
+
 fn content_block(content: &McpContent) -> Result<ContentBlock> {
     Ok(match content {
         McpContent::Text(text) => ContentBlock::text(text.text.clone()),

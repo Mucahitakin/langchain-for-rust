@@ -107,6 +107,7 @@ async fn sends_tools_and_history_and_reads_tool_calls() {
         Message::human("Weather?"),
         Message::Ai(AiMessage {
             content: vec![ContentBlock::ToolCall(ToolCall {
+                extras: Default::default(),
                 id: "c0".into(),
                 name: "weather".into(),
                 args: json!({"city": "Rome"}),
@@ -160,6 +161,7 @@ async fn llama_embeds_tool_calls_and_json_text_becomes_a_call() {
     .await;
     let history = vec![Message::Ai(AiMessage {
         content: vec![ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
             id: "a".into(),
             name: "f".into(),
             args: json!({"x": "é"}),

@@ -149,7 +149,12 @@ fn text(reply: &str) -> AiMessage {
 
 fn call(id: &str, name: &str, args: Value) -> AiMessage {
     AiMessage {
-        content: vec![ContentBlock::ToolCall(ToolCall { id: id.into(), name: name.into(), args })],
+        content: vec![ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
+            id: id.into(),
+            name: name.into(),
+            args,
+        })],
         ..AiMessage::default()
     }
 }

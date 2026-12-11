@@ -11,6 +11,7 @@ publish.workspace = true
 default = []
 all = [
     "airtable",
+    "alloydb",
     "arxiv",
     "assemblyai",
     "astradb",
@@ -19,6 +20,8 @@ all = [
     "azure-aisearch",
     "azure-blob",
     "baseten",
+    "azure-cosmosdb",
+    "bigquery",
     "bm25",
     "brave-search",
     "calculator",
@@ -36,8 +39,10 @@ all = [
     "firecrawl",
     "firestore",
     "fireworks",
+    "fastembed",
     "gcs",
     "gitbook",
+    "google-drive",
     "github",
     "gmail",
     "google-calendar",
@@ -48,6 +53,7 @@ all = [
     "google-scholar",
     "google-search",
     "google-trends",
+    "faiss",
     "hnsw",
     "huggingface",
     "ibm",
@@ -61,21 +67,34 @@ all = [
     "loader-srt",
     "milvus",
     "moonshot",
+    "cerebras",
+    "litellm",
+    "databricks",
+    "azure-ai",
+    "nvidia",
     "notion-api",
     "novita",
     "openai-whisper",
+    "outlook-message",
+    "unstructured",
+    "unstructured-email",
+    "unstructured-excel",
+    "sentence-transformers",
     "opensearch",
     "perplexity",
     "pgvector",
     "postgres-history",
     "recursive-url",
     "replicate",
+    "requests",
     "searchapi",
     "searxng",
     "serpapi",
     "serper",
     "s3",
     "sitemap",
+    "sql-database",
+    "sql-database-postgres",
     "sqlite-record-manager",
     "stackexchange",
     "supabase",
@@ -99,6 +118,24 @@ astradb = ["vector-http"]
 # Azure AI Search vector store over its REST API (vector, hybrid, semantic).
 azure-aisearch = ["vector-http"]
 baseten = ["openai-compatible"]
+# Azure Cosmos DB for NoSQL vector store (langchain-azure-cosmosdb
+# `AzureCosmosDBNoSqlVectorSearch`) over the REST API, with the SDK's
+# cross-partition query pipeline.
+azure-cosmosdb = [
+    "vector-http",
+    "dep:aws-lc-rs",
+    "dep:base64",
+    "dep:tracing",
+]
+# BigQuery vector store (langchain-google-community `BigQueryVectorStore`)
+# over the BigQuery REST API v2, with Google credentials.
+bigquery = [
+    "vector-http",
+    "dep:langchain-google-vertexai",
+    "dep:tokio",
+    "dep:tracing",
+    "tokio/time",
+]
 # Okapi BM25 keyword retriever, pure Rust.
 bm25 = ["dep:async-trait", "dep:langchain-core", "dep:serde_json"]
 # Apache Cassandra 5 / ScyllaDB vector store with SAI indexes, through the
@@ -131,6 +168,8 @@ file-history = ["dep:async-trait", "dep:fastrand", "dep:langchain-core", "dep:se
 firestore = ["rest", "dep:fastrand", "dep:langchain-google-vertexai"]
 fireworks = ["openai-compatible", "dep:tokio"]
 # HNSW vector store in process memory, persisted to a file.
+# LangChain's FAISS store with flat indexes, reading and writing `save_local` files.
+faiss = ["dep:async-trait", "dep:langchain-core", "dep:serde_json", "dep:tracing"]
 hnsw = ["dep:async-trait", "dep:fastrand", "dep:langchain-core", "dep:serde", "dep:serde_json"]
 huggingface = ["openai-compatible", "native"]
 ibm = ["openai-compatible", "native"]
@@ -140,11 +179,69 @@ llamacpp = ["openai-compatible"]
 milvus = ["vector-http"]
 moonshot = ["openai-compatible"]
 novita = ["openai-compatible"]
+nvidia = ["openai-compatible"]
+cerebras = ["openai-compatible"]
+# A LiteLLM proxy server (the in-process `litellm` library is Python-only).
+litellm = ["openai-compatible"]
+# Databricks Model Serving endpoints (`ChatDatabricks`).
+databricks = [
+    "openai-compatible",
+    "dep:reqwest",
+    "dep:aws-lc-rs",
+    "dep:base64",
+    "dep:chrono",
+    "dep:futures",
+    "dep:langchain-google-vertexai",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:url",
+    "tokio/io-util",
+    "tokio/net",
+    "tokio/process",
+    "tokio/time",
+]
+# Microsoft Foundry through its OpenAI v1 API (`AzureAIOpenAIApiChatModel`).
+azure-ai = [
+    "openai-compatible",
+    "dep:aws-lc-rs",
+    "dep:p12-keystore",
+    "dep:pkcs8",
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:base64",
+    "dep:chrono",
+    "dep:tokio",
+    "dep:tracing",
+    "dep:url",
+    "tokio/process",
+    "tokio/time",
+]
 # OpenSearch vector store over its REST API and the k-NN plugin.
 opensearch = ["vector-http"]
 perplexity = ["openai-compatible", "dep:serde"]
+# Google AlloyDB vector store (langchain-google-alloydb-pg): pgvector v2
+# with ScaNN / IVF indexes and image embeddings.
+alloydb = [
+    "pgvector",
+    "rest",
+    "dep:aws-lc-rs",
+    "dep:base64",
+    "dep:futures",
+    "dep:langchain-google-vertexai",
+    "dep:tokio",
+    "dep:url",
+    "tokio/fs",
+]
 # PostgreSQL + pgvector vector store; tokio-postgres with TLS through rustls.
-pgvector = ["postgres", "dep:async-trait", "dep:fastrand", "dep:serde_json"]
+pgvector = [
+    "postgres",
+    "dep:async-trait",
+    "dep:bytes",
+    "dep:fastrand",
+    "dep:serde_json",
+    "dep:tokio",
+    "dep:tracing",
+]
 # Chat message history in a PostgreSQL table.
 postgres-history = ["postgres", "dep:async-trait", "dep:serde_json", "dep:tokio"]
 replicate = ["native", "dep:serde_json", "dep:tokio"]
@@ -156,6 +253,11 @@ sqlite-record-manager = [
     "dep:serde_json",
     "dep:tokio",
 ]
+# `SQLDatabase` on SQLite (rusqlite), with the SQL tools and the
+# `SQLDatabaseToolkit`.
+sql-database = ["tools", "dep:rusqlite", "dep:tokio", "dep:serde_json", "dep:regex"]
+# `SQLDatabase` on PostgreSQL as well.
+sql-database-postgres = ["sql-database", "postgres"]
 # Supabase vector store over PostgREST and a match function.
 supabase = ["vector-http"]
 # Tavily Search API retriever, and the Tavily search and extract tools.
@@ -202,6 +304,9 @@ google-places = ["tools-http"]
 google-search = ["tools-http"]
 # Tools: SearchApi.io (`SearchApiRun`, `SearchApiResults`).
 searchapi = ["tools-http"]
+# Tools: HTTP requests to any URL (`RequestsGetTool` and others, and the
+# `RequestsToolkit`); they must be created with `allow_dangerous_requests`.
+requests = ["tools", "dep:reqwest"]
 # Tool: a SearxNG instance's JSON search API.
 searxng = ["tools-http"]
 # Tool: SerpApi (Google results).
@@ -273,6 +378,23 @@ assemblyai = ["document-loaders", "rest"]
 # Document loader: audio files transcribed by OpenAI's transcription API
 # (`OpenAIWhisperAudio`).
 openai-whisper = ["document-loaders", "rest"]
+# The Unstructured partition API (`UnstructuredLoader`, `partition_via_api=True`).
+# Outlook `.msg` files (`OutlookMessageLoader`), read as OLE compound files.
+outlook-message = ["document-loaders", "dep:cfb", "dep:chrono", "dep:encoding_rs"]
+# Local embeddings of Qdrant FastEmbed (`FastEmbedEmbeddings`) on ONNX
+# Runtime, loaded at run time (`ort-load-dynamic`): no binary is downloaded
+# at build time.
+fastembed = ["dep:fastembed", "dep:async-trait", "dep:langchain-core", "dep:reqwest", "dep:tokio", "tokio/fs"]
+# Local sentence-transformers embeddings (langchain-huggingface
+# `HuggingFaceEmbeddings`) on the ONNX export of the model, run by FastEmbed.
+sentence-transformers = ["fastembed", "dep:serde_json"]
+# Google Drive loader (langchain-google-community `GoogleDriveLoader`).
+google-drive = ["document-loaders", "rest", "loader-pdf", "dep:langchain-google-vertexai", "dep:tracing"]
+# Unstructured Excel loader (`UnstructuredExcelLoader`), read with calamine.
+unstructured-excel = ["document-loaders", "dep:calamine", "dep:chrono", "dep:sha2"]
+# Unstructured e-mail loader (`UnstructuredEmailLoader`), `.eml` files.
+unstructured-email = ["document-loaders", "dep:mail-parser", "dep:scraper", "dep:chrono", "dep:sha2"]
+unstructured = ["document-loaders", "rest", "dep:lopdf", "dep:tokio", "dep:tracing", "tokio/fs"]
 # File formats of the blob loaders beyond text, Markdown, CSV, JSON and HTML,
 # forwarded to `langchain-document-loaders`.
 loader-pdf = ["langchain-document-loaders?/pdf"]
@@ -340,9 +462,15 @@ native = [
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
+# RS256 assertions of Google service account keys and SHA-256 (Databricks).
+aws-lc-rs = { version = "1.19", optional = true, default-features = false, features = ["aws-lc-sys", "prebuilt-nasm", "alloc"] }
 # Values of the Upstash Redis byte store travel base64-encoded in JSON, and
 # the Atlassian loaders send Basic credentials.
 base64 = { version = "0.22", optional = true }
+# Text-format query parameters of langchain-postgres v2 (`ToSql`).
+bytes = { workspace = true, optional = true }
+# Naive local expiry times of the Databricks SDK token caches.
+chrono = { version = "0.4", optional = true, default-features = false, features = ["clock", "std"] }
 deadpool-postgres = { version = "0.15", optional = true, default-features = false, features = ["rt_tokio_1"] }
 fastrand = { workspace = true, optional = true }
 # Stack Exchange compresses every reply with gzip.
@@ -355,6 +483,21 @@ langchain-document-loaders = { workspace = true, optional = true }
 langchain-http = { workspace = true, optional = true }
 langchain-google-vertexai = { workspace = true, optional = true }
 langchain-openai = { workspace = true, optional = true }
+# Excel workbooks of the Unstructured Excel loader.
+calamine = { version = "0.40", optional = true, default-features = false, features = ["chrono"] }
+# Local ONNX embeddings; ONNX Runtime is loaded dynamically at run time.
+fastembed = { version = "7.8", optional = true, default-features = false, features = ["ort-load-dynamic", "fancy-regex"] }
+# Element ids of the local Unstructured partitioners.
+sha2 = { version = "0.10", optional = true }
+# MIME parsing of `.eml` files.
+mail-parser = { version = "1", optional = true }
+p12-keystore = { version = "0.2", optional = true }
+pkcs8 = { version = "0.10", optional = true, features = ["encryption", "std"] }
+# Outlook `.msg` compound files and their code pages.
+cfb = { version = "0.10", optional = true }
+encoding_rs = { version = "0.8", optional = true }
+# Client-side page batches of PDFs for the Unstructured API.
+lopdf = { version = "0.48", optional = true, default-features = false }
 # Atom feeds of the arXiv API, read with serde.
 quick-xml = { version = "0.42", optional = true, features = ["serialize", "overlapped-lists"] }
 # URL filters of the sitemap loader.
@@ -373,10 +516,15 @@ serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync"], optional = true }
 tokio-postgres = { version = "0.7.19", optional = true, default-features = false, features = ["runtime", "with-serde_json-1"] }
 tokio-postgres-rustls = { version = "0.14", optional = true, features = ["aws-lc-rs"] }
+tracing = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
+cfb = "0.10"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+lopdf = { version = "0.48", default-features = false }
 fastrand.workspace = true
 futures.workspace = true
 langchain-core.workspace = true
@@ -384,7 +532,7 @@ langchain-http = { workspace = true, features = ["aws-sigv4"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util"] }
 wiremock.workspace = true
 
 [package.metadata.docs.rs]

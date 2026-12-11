@@ -1,8 +1,7 @@
 //! Responses. A stream is a series of the same objects, one per line.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use langchain_core::messages::{AiMessageChunk, ContentDelta};
+use langchain_core::utils::uuid4;
 use langchain_core::{AiMessage, ContentBlock, Error, Result, StopReason, ToolCall, Usage};
 use langchain_http::{ChunkDecoder, stream_error};
 use serde::Deserialize;
@@ -38,7 +37,6 @@ struct Reply {
 
 #[derive(Deserialize)]
 struct Call {
-    id: Option<String>,
     function: Function,
 }
 
@@ -49,21 +47,92 @@ struct Function {
     arguments: Value,
 }
 
+/// Python's type name of a JSON value, for `json.loads`'s `TypeError`.
+fn python_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(n) if n.is_f64() => "float",
+        Value::Number(_) => "int",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
+/// `_parse_json_string`: `json.loads`, then `ast.literal_eval`.
+fn parse_json_string(text: &str) -> Option<Value> {
+    serde_json::from_str(text).ok().or_else(|| super::literal::literal_eval(text))
+}
+
 impl Call {
-    fn into_block(self) -> ContentBlock {
-        /// Not every server version sends identifiers, and results need one.
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let id = self
-            .id
-            .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| format!("ollama-call-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed)));
+    /// LangChain's `_get_tool_calls_from_response`: a new `uuid4` id (the
+    /// server's is not read) and the arguments of
+    /// `_parse_arguments_from_tool_call`.
+    fn into_block(self) -> Result<ContentBlock> {
         let Function { name, arguments } = self.function;
-        match arguments {
-            args @ Value::Object(_) => ContentBlock::ToolCall(ToolCall { id, name, args }),
-            Value::Null => ContentBlock::tool_call_from_raw(id, name, String::new()),
-            Value::String(raw) => ContentBlock::tool_call_from_raw(id, name, raw),
-            other => ContentBlock::tool_call_from_raw(id, name, other.to_string()),
-        }
+        let args = match arguments {
+            Value::Object(fields) => {
+                let mut parsed = Map::new();
+                for (key, value) in fields {
+                    // A `functionName` that echoes the function name is
+                    // metadata, not an argument.
+                    if key == "functionName" && value.as_str() == Some(name.as_str()) {
+                        continue;
+                    }
+                    // A string that holds a dict or list is decoded (Ollama
+                    // sometimes nests JSON in strings).
+                    let value = match &value {
+                        Value::String(text) => match parse_json_string(text) {
+                            Some(nested @ (Value::Object(_) | Value::Array(_))) => nested,
+                            _ => value,
+                        },
+                        _ => value,
+                    };
+                    parsed.insert(key, value);
+                }
+                Value::Object(parsed)
+            }
+            Value::String(text) => parse_json_string(&text).ok_or_else(|| {
+                Error::Parse(format!(
+                    "Function {name} arguments:\n\n{text}\n\nare not valid JSON or a Python \
+                     literal. Received error: {}",
+                    super::literal::literal_error(&text)
+                ))
+            })?,
+            other => {
+                return Err(Error::Parse(format!(
+                    "Function {name} arguments:\n\n{}\n\nare not a string or a dictionary. \
+                     Received TypeError the JSON object must be str, bytes or bytearray, not {}",
+                    python_repr(&other),
+                    python_type(&other)
+                )));
+            }
+        };
+        // `... or {}`: a falsy value becomes an empty dict.
+        let args = if is_truthy(&args) { args } else { Value::Object(Map::new()) };
+        Ok(ContentBlock::ToolCall(ToolCall { extras: Default::default(), id: uuid4(), name, args }))
+    }
+}
+
+fn is_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// How Python prints a non-string argument value in the error.
+fn python_repr(value: &Value) -> String {
+    match value {
+        Value::Null => "None".into(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        other => other.to_string(),
     }
 }
 
@@ -116,18 +185,22 @@ impl WireResponse {
         metadata
     }
 
-    pub fn into_message(mut self) -> Result<AiMessage> {
+    /// The reply as a message. The model's thinking is kept only with
+    /// `reasoning` on, as LangChain keeps `reasoning_content` only then.
+    pub fn into_message(mut self, reasoning: bool) -> Result<AiMessage> {
         self.check()?;
         let metadata = self.metadata(self.done_reason.clone().as_deref());
         let (stop_reason, usage) = (self.stop_reason(), self.usage());
         let mut content = Vec::new();
-        if !self.message.thinking.is_empty() {
+        if reasoning && !self.message.thinking.is_empty() {
             content.push(ContentBlock::reasoning(std::mem::take(&mut self.message.thinking)));
         }
         if !self.message.content.is_empty() {
             content.push(ContentBlock::text(self.message.content));
         }
-        content.extend(self.message.tool_calls.into_iter().flatten().map(Call::into_block));
+        for call in self.message.tool_calls.into_iter().flatten() {
+            content.push(call.into_block()?);
+        }
         Ok(AiMessage {
             content,
             model: self.model,
@@ -145,6 +218,8 @@ impl WireResponse {
 pub(super) struct Decoder {
     tool_calls: u32,
     done: bool,
+    /// Whether thinking is kept, LangChain's truthy `reasoning`.
+    pub reasoning: bool,
 }
 
 const REASONING_INDEX: u32 = 0;
@@ -160,11 +235,30 @@ impl ChunkDecoder for Decoder {
         let mut wire: WireResponse = serde_json::from_slice(&line)
             .map_err(|e| Error::Parse(format!("unexpected ollama stream line: {e}")))?;
         wire.check()?;
+        // `_iterate_over_stream` skips a response that only says the model
+        // was loaded.
+        if wire.done
+            && wire.done_reason.as_deref() == Some("load")
+            && wire.message.content.trim().is_empty()
+        {
+            tracing::warn!(
+                "Ollama returned empty response with done_reason='load'.This typically \
+                 indicates the model was loaded but no content was generated. Skipping this \
+                 response."
+            );
+            return Ok(None);
+        }
         self.done = wire.done;
-        let metadata = wire.metadata(wire.done_reason.clone().as_deref());
+        let mut metadata = wire.metadata(wire.done_reason.clone().as_deref());
+        // LangChain's `generation_info` of a chunk before the last: its logprobs.
+        if !wire.done
+            && let Some(logprobs) = wire.rest.get("logprobs").filter(|l| !l.is_null())
+        {
+            metadata.insert("logprobs".into(), logprobs.clone());
+        }
         let (stop_reason, usage) = (wire.stop_reason(), wire.usage());
         let mut deltas = Vec::new();
-        if !wire.message.thinking.is_empty() {
+        if self.reasoning && !wire.message.thinking.is_empty() {
             deltas.push(ContentDelta::Reasoning {
                 index: REASONING_INDEX,
                 reasoning: wire.message.thinking,
@@ -177,9 +271,10 @@ impl ChunkDecoder for Decoder {
         for call in wire.message.tool_calls.into_iter().flatten() {
             self.tool_calls += 1;
             let index = TEXT_INDEX + self.tool_calls;
-            deltas.push(ContentDelta::Block { index, block: call.into_block() });
+            deltas.push(ContentDelta::Block { index, block: call.into_block()? });
         }
-        Ok((!deltas.is_empty() || wire.done).then_some(AiMessageChunk {
+        let useful = !deltas.is_empty() || wire.done || metadata.contains_key("logprobs");
+        Ok(useful.then_some(AiMessageChunk {
             deltas,
             model: wire.model,
             stop_reason,
@@ -191,5 +286,11 @@ impl ChunkDecoder for Decoder {
 
     fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// Always: LangChain aggregates whatever arrived, a stream cut off
+    /// before its `done` line included.
+    fn may_end(&self) -> bool {
+        true
     }
 }

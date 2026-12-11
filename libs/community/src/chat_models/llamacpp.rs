@@ -28,6 +28,8 @@ pub const DEFAULT_BASE_URL: &str = "http://localhost:8080/v1";
 
 pub(crate) const COMPAT: Compatibility = Compatibility {
     provider: "llamacpp",
+    // `_lc_tool_call_to_openai_tool_call` writes `json.dumps(tool_call["args"])`.
+    tool_call_arguments: langchain_openai::ToolCallArguments::Dumps,
     legacy_max_tokens: true,
     stream_usage_option: false,
     reasoning_field: Some("reasoning_content"),

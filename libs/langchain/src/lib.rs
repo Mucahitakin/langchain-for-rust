@@ -62,7 +62,7 @@ pub use langchain_google_vertexai as google_vertexai;
 #[cfg(feature = "groq")]
 pub use langchain_groq as groq;
 #[cfg(feature = "mcp")]
-pub use langchain_mcp_adapters as mcp;
+pub mod mcp;
 #[cfg(feature = "mistralai")]
 pub use langchain_mistralai as mistralai;
 #[cfg(feature = "mongodb")]

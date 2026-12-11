@@ -16,6 +16,16 @@
 //! - [`SERVER_TOOLS`] (`"server_tools"`): server tool objects, such as
 //!   `{"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"}`,
 //!   sent after the client tools exactly as given.
+//! - [`CONTEXT_MANAGEMENT`], [`MCP_SERVERS`], [`CONTAINER`],
+//!   [`USER_PROFILE_ID`] and [`OUTPUT_CONFIG`]: LangChain's call-time
+//!   `context_management`, `mcp_servers`, `container`, `user_profile_id` and
+//!   `output_config`, which win over the model's (see
+//!   [`ChatAnthropic::with_mcp_servers`] and the like).
+//!
+//! Beta features a request needs are added to the `anthropic-beta` header as
+//! LangChain adds them: those of server tool types (such as
+//! `web_fetch_20250910`), `input_examples`, `mcp_servers`,
+//! `output_config.task_budget` and `user_profile_id`.
 //!
 //! A field of the wrong type fails the request before it is sent.
 //!
@@ -54,9 +64,14 @@
 
 mod chat_models;
 mod profiles;
+mod vertex;
 
-pub use chat_models::{ChatAnthropic, Effort, Thinking, ThinkingDisplay};
+pub use chat_models::{ChatAnthropic, Effort, Thinking, ThinkingDisplay, VERTEX_ANTHROPIC_VERSION};
 pub use langchain_http::HttpConfig;
+pub use langchain_http::TokenSource;
+pub use vertex::{
+    ChatAnthropicVertex, DEFAULT_VERTEX_LOCATION, VertexRetry, endpoint as vertex_endpoint,
+};
 
 /// Provider name, also the key of this crate's entry in the provider options.
 pub const PROVIDER: &str = "anthropic";
@@ -66,6 +81,20 @@ pub const CACHE_CONTROL: &str = "cache_control";
 pub const DEFER_LOADING: &str = "defer_loading";
 /// Provider option with server tools to add.
 pub const SERVER_TOOLS: &str = "server_tools";
+/// Provider option with the context management settings for one call,
+/// LangChain's `context_management`.
+pub const CONTEXT_MANAGEMENT: &str = "context_management";
+/// Provider option with the MCP servers for one call, LangChain's `mcp_servers`.
+pub const MCP_SERVERS: &str = "mcp_servers";
+/// Provider option with the code execution container (an id or an object) for
+/// one call, LangChain's `container`.
+pub const CONTAINER: &str = "container";
+/// Provider option with the user profile id for one call, LangChain's
+/// `user_profile_id`.
+pub const USER_PROFILE_ID: &str = "user_profile_id";
+/// Provider option with `output_config` fields for one call, such as
+/// `task_budget`; LangChain's call-time `output_config`.
+pub const OUTPUT_CONFIG: &str = "output_config";
 /// Stop reason of a turn the server paused, for example during a long server
 /// tool call. Send the reply back unchanged to let the model go on.
 pub const PAUSE_TURN: &str = "pause_turn";

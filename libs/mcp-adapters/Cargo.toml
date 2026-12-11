@@ -9,8 +9,10 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64 = "0.22"
 bytes.workspace = true
 futures.workspace = true
+getrandom = "0.3"
 langchain-core.workspace = true
 reqwest.workspace = true
 rmcp = { version = "3.12", default-features = false, features = [
@@ -18,7 +20,10 @@ rmcp = { version = "3.12", default-features = false, features = [
     "transport-async-rw",
     "transport-streamable-http-client-reqwest",
 ] }
+serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
+sse-stream = "0.2"
 tokio = { workspace = true, features = ["io-util", "process", "rt", "sync"] }
 tracing.workspace = true
 url.workspace = true

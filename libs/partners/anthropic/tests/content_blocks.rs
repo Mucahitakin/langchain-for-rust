@@ -427,6 +427,7 @@ async fn invalid_tool_calls_go_back_as_langchain_sends_them() {
     let (server, model) =
         serve(respond(json!([{"type": "text", "text": "ok"}]), "end_turn", json!({}))).await;
     let invalid = |id: &str, args: &str| ContentBlock::InvalidToolCall {
+        extras: Default::default(),
         id: id.into(),
         name: "f".into(),
         args: args.into(),

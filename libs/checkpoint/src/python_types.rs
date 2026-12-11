@@ -543,14 +543,19 @@ fn ai_dump(ai: &AiMessage) -> Option<Map<String, Value>> {
                 "id": call.id,
                 "type": "tool_call",
             })),
-            ContentBlock::InvalidToolCall { id, name, args, error, index: None } => {
-                invalid_tool_calls.push(json!({
+            ContentBlock::InvalidToolCall { id, name, args, error, index: None, extras } => {
+                let mut call = json!({
                     "type": "invalid_tool_call",
                     "name": name,
                     "args": args,
                     "id": id,
                     "error": error,
-                }));
+                });
+                // `InvalidToolCall.extras`, when there are any.
+                if !extras.is_empty() {
+                    call["extras"] = Value::Object(extras.clone());
+                }
+                invalid_tool_calls.push(call);
             }
             other => blocks.push(other.clone()),
         }
@@ -658,6 +663,7 @@ fn message_from_python(class: &str, dump: &Map<String, Value>) -> Option<Value> 
                 .filter(not_placed)
             {
                 blocks.push(ContentBlock::ToolCall(langchain_core::messages::ToolCall {
+                    extras: Default::default(),
                     id: call.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
                     name: call.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
                     args: call.get("args").cloned().unwrap_or_else(|| json!({})),
@@ -681,6 +687,11 @@ fn message_from_python(class: &str, dump: &Map<String, Value>) -> Option<Value> 
                     args: field("args"),
                     error: field("error"),
                     index: None,
+                    extras: call
+                        .get("extras")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default(),
                 });
             }
             let model = match response_metadata.remove("model_name") {

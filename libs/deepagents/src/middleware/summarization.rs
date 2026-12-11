@@ -1850,8 +1850,12 @@ mod tests {
     use serde_json::json;
 
     fn call(id: &str) -> Message {
-        let call =
-            ToolCall { id: id.into(), name: "ls".into(), args: json!({"a": 1, "b": [1, 2]}) };
+        let call = ToolCall {
+            extras: Default::default(),
+            id: id.into(),
+            name: "ls".into(),
+            args: json!({"a": 1, "b": [1, 2]}),
+        };
         Message::Ai(AiMessage { content: vec![ContentBlock::ToolCall(call)], ..Default::default() })
     }
 
@@ -1940,6 +1944,7 @@ mod tests {
         // `repr` of the tool calls has 61 characters, "assistant" 9.
         let mut reply = AiMessage::new("hi");
         reply.content.push(ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
             id: "c1".into(),
             name: "ls".into(),
             args: json!({}),

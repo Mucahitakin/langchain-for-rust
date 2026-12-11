@@ -175,7 +175,12 @@ fn retention_days_resolve_through_the_manifest() {
 
 fn tool_call(id: &str, name: &str, args: serde_json::Value) -> AiMessage {
     AiMessage {
-        content: vec![ContentBlock::ToolCall(ToolCall { id: id.into(), name: name.into(), args })],
+        content: vec![ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
+            id: id.into(),
+            name: name.into(),
+            args,
+        })],
         ..Default::default()
     }
 }

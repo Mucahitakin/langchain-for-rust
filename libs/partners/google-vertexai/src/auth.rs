@@ -78,6 +78,7 @@ struct ServiceAccount {
     /// Token endpoint, which is also the assertion's audience.
     token_uri: String,
     http: HttpClient,
+    scope: String,
 }
 
 struct AuthorizedUser {
@@ -124,6 +125,25 @@ impl GoogleCredentials {
     fn wrap(kind: Kind, project_id: Option<String>) -> Self {
         let inner = Inner { kind, project_id, cache: TokenCache::new(REFRESH_MARGIN) };
         Self { inner: Arc::new(inner) }
+    }
+
+    /// Requests tokens of a service account for `scopes` (joined by spaces,
+    /// as `google.oauth2.service_account.Credentials.with_scopes`) instead
+    /// of [`CLOUD_PLATFORM_SCOPE`]. Other kinds of credentials are returned
+    /// unchanged: their scopes were fixed when they were granted. The
+    /// credentials must not be shared yet (no clone of them may exist).
+    pub fn with_scopes(self, scopes: &[&str]) -> Result<Self> {
+        let Inner { kind, project_id, .. } = Arc::try_unwrap(self.inner).map_err(|_| {
+            Error::Config("scopes can only be set on credentials that are not shared".into())
+        })?;
+        let kind = match kind {
+            Kind::ServiceAccount(mut account) => {
+                account.scope = scopes.join(" ");
+                Kind::ServiceAccount(account)
+            }
+            other => other,
+        };
+        Ok(Self::wrap(kind, project_id))
     }
 
     /// Uses an access token you already have, for example from
@@ -217,6 +237,21 @@ impl GoogleCredentials {
         self.inner.project_id.as_deref()
     }
 
+    /// google-auth's `service_account_email`: the `client_email` of a
+    /// service account key, the default account's email from the metadata
+    /// server, `None` for other credentials.
+    pub async fn service_account_email(&self) -> Result<Option<String>> {
+        match &self.inner.kind {
+            Kind::ServiceAccount(account) => Ok(Some(account.email.clone())),
+            Kind::Metadata(http) => {
+                let reply =
+                    http.send_raw("GET", "/instance/service-accounts/default/email", None).await?;
+                Ok(Some(String::from_utf8_lossy(&reply.body).trim().to_owned()))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Returns a valid access token, fetching a new one when the cached
     /// token is about to expire.
     pub async fn access_token(&self) -> Result<SecretString> {
@@ -285,7 +320,7 @@ impl ServiceAccount {
         };
         let claims = json!({
             "iss": self.email,
-            "scope": CLOUD_PLATFORM_SCOPE,
+            "scope": self.scope,
             "aud": self.token_uri,
             "iat": now,
             "exp": now + ASSERTION_SECONDS,
@@ -328,7 +363,14 @@ fn service_account(file: CredentialFile) -> Result<GoogleCredentials> {
         .filter(|u| !u.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_TOKEN_URI.to_owned());
     let http = token_client(&token_uri)?;
-    let account = ServiceAccount { email, key_id: file.private_key_id, key, token_uri, http };
+    let account = ServiceAccount {
+        email,
+        key_id: file.private_key_id,
+        key,
+        token_uri,
+        http,
+        scope: CLOUD_PLATFORM_SCOPE.to_owned(),
+    };
     Ok(GoogleCredentials::wrap(Kind::ServiceAccount(account), file.project_id))
 }
 

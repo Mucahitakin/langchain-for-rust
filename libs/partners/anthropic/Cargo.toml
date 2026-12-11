@@ -9,10 +9,12 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
-langchain-core.workspace = true
+langchain-core = { workspace = true, features = ["tiktoken"] }
 langchain-http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 futures.workspace = true

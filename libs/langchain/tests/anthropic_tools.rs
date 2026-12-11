@@ -35,7 +35,12 @@ impl ChatModel for Named {
 }
 
 fn call(id: &str, name: &str, args: Value) -> ContentBlock {
-    ContentBlock::ToolCall(ToolCall { id: id.into(), name: name.into(), args })
+    ContentBlock::ToolCall(ToolCall {
+        extras: Default::default(),
+        id: id.into(),
+        name: name.into(),
+        args,
+    })
 }
 
 /// One model turn per group of calls, then an answer.

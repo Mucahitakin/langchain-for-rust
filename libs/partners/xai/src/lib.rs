@@ -30,6 +30,7 @@ const BASE_URL: &str = "https://api.x.ai/v1";
 
 const COMPAT: Compatibility = Compatibility {
     provider: "xai",
+    stream_chunk_timeout: true,
     reasoning_field: Some("reasoning_content"),
     // Images only, as before; its LangChain integration sends them as
     // `image_url` parts.

@@ -58,6 +58,7 @@ fn calls(list: &[(&str, &str, Value)]) -> Result<AiMessage> {
         .iter()
         .map(|(id, name, args)| {
             ContentBlock::ToolCall(ToolCall {
+                extras: Default::default(),
                 id: (*id).to_owned(),
                 name: (*name).to_owned(),
                 args: args.clone(),

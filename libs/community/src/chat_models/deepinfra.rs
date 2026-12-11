@@ -25,6 +25,8 @@ pub(crate) const BASE_URL: &str = "https://api.deepinfra.com/v1/openai";
 
 pub(crate) const COMPAT: Compatibility = Compatibility {
     provider: "deepinfra",
+    // `_convert_message_to_dict` writes `json.dumps(tool_call["args"])`.
+    tool_call_arguments: langchain_openai::ToolCallArguments::Dumps,
     legacy_max_tokens: true,
     stream_usage_option: false,
     reasoning_field: Some("reasoning_content"),

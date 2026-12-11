@@ -72,6 +72,8 @@ async fn generates_with_a_static_token() {
     assert_eq!(body["contents"], json!([{"role": "user", "parts": [{"text": "Hi"}]}]));
     assert_eq!(body["systemInstruction"]["parts"][0]["text"], "Be brief");
     assert_eq!(body["generationConfig"]["maxOutputTokens"], 20);
+    // `_default_params` sends `candidate_count=n`, 1 by default.
+    assert_eq!(body["generationConfig"]["candidateCount"], 1);
 }
 
 #[tokio::test]
@@ -116,7 +118,11 @@ async fn calls_tools_and_sends_the_raw_parts_back() {
     let body = sent(&server, 1).await;
     // The signature only survives through the provider block of this provider.
     assert_eq!(body["contents"][1]["parts"][0]["thoughtSignature"], "sig");
-    assert_eq!(body["contents"][2]["parts"][0]["functionResponse"]["response"]["result"], "sunny");
+    // `ChatVertexAI`: text that is not a JSON object goes under `content`.
+    assert_eq!(
+        body["contents"][2]["parts"][0]["functionResponse"]["response"],
+        json!({"content": "sunny"})
+    );
 }
 
 #[tokio::test]
@@ -140,6 +146,8 @@ async fn streams_from_the_sse_endpoint() {
     let reply = collect_stream(stream).await.unwrap();
     assert_eq!(reply.text(), "Hello");
     assert_eq!(reply.usage.unwrap().total(), 3);
+    // `_prepare_params(stream=True)` drops `candidate_count`.
+    assert!(sent(&server, 0).await.get("generationConfig").is_none());
 }
 
 /// A token endpoint that checks the signed assertion against `public_key`.
@@ -422,4 +430,129 @@ async fn data_blocks_go_as_chat_vertex_ai_sends_them() {
     assert!(error.unwrap_err().to_string().contains("source_type must be url or base64"));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     assert!(model.supports_media("audio/wav"));
+}
+
+#[tokio::test]
+async fn sends_thinking_settings_one_tool_labels_and_a_full_cache_name() {
+    let server = serve_chat(TOKEN, text_reply("ok")).await;
+    let settings: langchain_google_vertexai::GeminiSettings = serde_json::from_value(json!({
+        "top_k": 20, "seed": 3, "labels": {"team": "a"},
+        "safety_settings": {"HARM_CATEGORY_HATE_SPEECH": "BLOCK_LOW_AND_ABOVE"},
+        "tools": [{"google_search": {}}, {"code_execution": {}}]
+    }))
+    .unwrap();
+    let model = model(&server, &static_token())
+        .with_thinking_budget(128)
+        .with_include_thoughts(true)
+        .with_settings(settings)
+        .unwrap();
+    let mut request = ChatRequest::new(vec![Message::human("h")]);
+    request.tools = vec![ToolDefinition {
+        name: "t".into(),
+        description: "d".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    model.generate(&request).await.unwrap();
+    let body = sent(&server, 0).await;
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"],
+        json!({"thinkingBudget": 128, "includeThoughts": true})
+    );
+    assert_eq!(body["generationConfig"]["topK"], 20);
+    assert_eq!(body["generationConfig"]["seed"], 3);
+    assert_eq!(body["labels"], json!({"team": "a"}));
+    assert_eq!(
+        body["safetySettings"],
+        json!([{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_LOW_AND_ABOVE"}])
+    );
+    assert_eq!(
+        body["tools"],
+        json!([{
+            "googleSearch": {},
+            "codeExecution": {},
+            "functionDeclarations": [{"name": "t", "description": "d",
+                                      "parametersJsonSchema": {"type": "object"}}]
+        }])
+    );
+
+    let mut request = ChatRequest::new(vec![Message::human("h")]);
+    request.provider_options.insert("google_vertexai".into(), json!({"cached_content": "abc"}));
+    model.generate(&request).await.unwrap();
+    let body = sent(&server, 1).await;
+    assert_eq!(body["cachedContent"], "projects/my-proj/locations/us-central1/cachedContents/abc");
+    assert!(body.get("tools").is_none());
+}
+
+#[tokio::test]
+async fn sends_and_reads_logprobs_and_merges_tool_config_as_vertex_does() {
+    let reply = ResponseTemplate::new(200).set_body_json(json!({
+        "candidates": [{
+            "content": {"role": "model", "parts": [{"text": "J'adore"}]},
+            "finishReason": "STOP",
+            "avgLogprobs": -0.5,
+            "logprobsResult": {
+                "chosenCandidates": [
+                    {"token": "J", "logProbability": -0.1},
+                    {"token": "'", "logProbability": 0.5},
+                    {"token": "adore", "logProbability": 0.0},
+                    // The JSON wire leaves out proto3 defaults (0.0, "").
+                    {"token": "!"},
+                    {}
+                ],
+                "topCandidates": [
+                    {"candidates": [{"token": "J", "logProbability": -0.1},
+                                    {"token": "I", "logProbability": -2.0}]},
+                    {"candidates": []},
+                    {"candidates": [{"token": "adore", "logProbability": 0.0}]},
+                    {"candidates": [{"token": "!"}]},
+                    {"candidates": []}
+                ]
+            }
+        }]
+    }));
+    let server = serve_chat(TOKEN, reply).await;
+    let settings: langchain_google_vertexai::GeminiSettings = serde_json::from_value(json!({
+        "logprobs": 1, "audio_timestamp": true,
+        "tool_config": {"function_calling_config": {"mode": "NONE"}}
+    }))
+    .unwrap();
+    let model = model(&server, &static_token()).with_settings(settings).unwrap();
+    let mut request = ChatRequest::new(vec![Message::human("h")]);
+    request.tools = vec![ToolDefinition {
+        name: "t".into(),
+        description: "d".into(),
+        parameters: json!({"type": "object"}),
+    }];
+    request.tool_choice = Some(langchain_core::language_models::ToolChoice::Auto);
+    let message = model.generate(&request).await.unwrap();
+    let body = sent(&server, 0).await;
+    assert_eq!(body["generationConfig"]["responseLogprobs"], true);
+    assert_eq!(body["generationConfig"]["logprobs"], 1);
+    assert_eq!(body["generationConfig"]["audioTimestamp"], true);
+    // Vertex AI sends the tool config instead of the tool choice.
+    assert_eq!(body["toolConfig"], json!({"functionCallingConfig": {"mode": "NONE"}}));
+    assert_eq!(message.response_metadata["avg_logprobs"], -0.5);
+    assert_eq!(
+        message.response_metadata["logprobs_result"],
+        json!([
+            {"token": "J", "logprob": -0.1, "top_logprobs": [{"token": "J", "logprob": -0.1}]},
+            {"token": "adore", "logprob": 0.0, "top_logprobs": [{"token": "adore", "logprob": 0.0}]},
+            {"token": "!", "logprob": 0.0, "top_logprobs": [{"token": "!", "logprob": 0.0}]},
+            {"token": "", "logprob": 0.0, "top_logprobs": []}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn ignores_a_generation_config_as_chat_vertex_ai_does() {
+    let server = serve_chat(TOKEN, text_reply("ok")).await;
+    let model = model(&server, &static_token());
+    let mut request = ChatRequest::new(vec![Message::human("h")]);
+    // Not in `_allowed_params`, so the call's value is dropped.
+    request.provider_options.insert(
+        "google_vertexai".into(),
+        json!({"generation_config": {"seed": 5, "response_modalities": ["NOPE"]}}),
+    );
+    model.generate(&request).await.unwrap();
+    assert_eq!(sent(&server, 0).await["generationConfig"], json!({"candidateCount": 1}));
 }

@@ -988,7 +988,12 @@ fn parse_text_tool_calls(content: &str, valid: &BTreeSet<String>) -> (Vec<ToolCa
             let key = strip_chars(group(&param, 1).unwrap_or(""), "\"'").to_owned();
             args.insert(key, Value::String(strip(group(&param, 2).unwrap_or("")).to_owned()));
         }
-        calls.push(ToolCall { id: new_call_id(), name, args: Value::Object(args) });
+        calls.push(ToolCall {
+            extras: Default::default(),
+            id: new_call_id(),
+            name,
+            args: Value::Object(args),
+        });
     }
     if calls.is_empty() {
         return parse_alternate_text_tool_calls(content, valid);
@@ -1009,6 +1014,7 @@ fn parse_alternate_text_tool_calls(
             continue;
         }
         calls.push(ToolCall {
+            extras: Default::default(),
             id: new_call_id(),
             name,
             args: Value::Object(alternate_function_args(body)),
@@ -1085,7 +1091,12 @@ fn parse_json_tool_calls(content: &str, valid: &BTreeSet<String>) -> Vec<ToolCal
             }
         }
     };
-    vec![ToolCall { id: new_call_id(), name, args: Value::Object(args) }]
+    vec![ToolCall {
+        extras: Default::default(),
+        id: new_call_id(),
+        name,
+        args: Value::Object(args),
+    }]
 }
 
 fn repair_text_tool_calls(reply: &mut AiMessage, valid: &BTreeSet<String>) {

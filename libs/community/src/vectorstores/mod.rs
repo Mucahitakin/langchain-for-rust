@@ -3,14 +3,24 @@
 //!
 //! All of them implement `langchain_core::VectorStore`,
 //! including `similarity_search_with_vectors`, so maximal marginal relevance
-//! search works, and report scores where higher means closer.
+//! search works. Each store documents its scores: most report a similarity
+//! (higher is closer); the langchain-postgres and BigQuery stores report
+//! the distance their Python counterparts return.
 
+#[cfg(feature = "alloydb")]
+pub mod alloydb;
+#[cfg(feature = "alloydb")]
+mod alloydb_connector;
 #[cfg(feature = "astradb")]
 pub mod astradb;
 #[cfg(feature = "astradb")]
 mod astradb_translator;
 #[cfg(feature = "azure-aisearch")]
 pub mod azure_aisearch;
+#[cfg(feature = "azure-cosmosdb")]
+pub mod azure_cosmos_db_no_sql;
+#[cfg(feature = "bigquery")]
+pub mod bigquery;
 #[cfg(feature = "cassandra")]
 pub mod cassandra;
 #[cfg(feature = "chroma")]
@@ -22,6 +32,8 @@ pub mod clickhouse;
 #[cfg(any(
     feature = "astradb",
     feature = "azure-aisearch",
+    feature = "azure-cosmosdb",
+    feature = "bigquery",
     feature = "cassandra",
     feature = "chroma",
     feature = "clickhouse",
@@ -38,6 +50,8 @@ mod common;
 pub mod elasticsearch;
 #[cfg(feature = "elasticsearch")]
 mod elasticsearch_translator;
+#[cfg(feature = "faiss")]
+pub mod faiss;
 #[cfg(feature = "hnsw")]
 pub mod hnsw;
 #[cfg(feature = "milvus")]
@@ -62,6 +76,8 @@ mod supabase_translator;
 pub mod turbopuffer;
 #[cfg(feature = "upstash")]
 pub mod upstash;
+#[cfg(feature = "bigquery")]
+pub mod vertex_fs;
 
 #[cfg(feature = "astradb")]
 pub use astradb::{AstraDBFilter, AstraDBMetric, AstraDBVectorStore};
@@ -89,6 +105,8 @@ pub use elasticsearch::{
 };
 #[cfg(feature = "elasticsearch")]
 pub use elasticsearch_translator::ElasticsearchTranslator;
+#[cfg(feature = "faiss")]
+pub use faiss::{DistanceStrategy, FaissVectorStore};
 #[cfg(feature = "hnsw")]
 pub use hnsw::{Distance, HnswConfig, HnswVectorStore};
 #[cfg(feature = "milvus")]
@@ -102,9 +120,7 @@ pub use opensearch::{
 #[cfg(feature = "opensearch")]
 pub use opensearch_translator::OpenSearchTranslator;
 #[cfg(feature = "pgvector")]
-pub use pgvector::{
-    PGVectorTranslator, PgColumns, PgDistance, PgFilter, PgIndex, PgVectorConfig, PgVectorStore,
-};
+pub use pgvector::{PGVector, PGVectorOptions, PGVectorTranslator, PgFilter};
 #[cfg(any(feature = "elasticsearch", feature = "opensearch"))]
 pub use search_common::ElasticFilter;
 #[cfg(feature = "supabase")]

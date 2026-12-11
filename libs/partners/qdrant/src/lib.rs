@@ -20,10 +20,14 @@
 //! # }
 //! ```
 //!
-//! Each point's payload holds the document text under `content` and its
-//! metadata under `metadata` (both keys configurable), as in
-//! `@langchain/qdrant`, so payload filters address metadata as
-//! `metadata.<key>`.
+//! Each point's payload holds the document text under `page_content` and
+//! its metadata under `metadata` (both keys configurable), as in
+//! langchain-qdrant, so payload filters address metadata as
+//! `metadata.<key>`. Found documents carry `_id` and `_collection_name` in
+//! their metadata, as Python's `_document_from_point` adds them.
+//!
+//! [`RetrievalMode`] selects dense, sparse ([`SparseEmbeddings`]) or hybrid
+//! (reciprocal rank fusion) search, as langchain-qdrant's `retrieval_mode`.
 
 mod filter;
 mod store;
@@ -31,7 +35,10 @@ mod translator;
 
 pub use filter::QdrantFilter;
 pub use langchain_http::HttpConfig;
-pub use store::{Distance, QdrantVectorStore};
+pub use store::{
+    DEFAULT_SPARSE_VECTOR_NAME, Distance, QdrantVectorStore, RetrievalMode, SparseEmbeddings,
+    SparseVector,
+};
 pub use translator::QdrantTranslator;
 
 /// Environment variable read by [`QdrantVectorStore::from_env`] for the URL.
@@ -42,7 +49,7 @@ pub const URL_VARIABLE: &str = "QDRANT_URL";
 pub const API_KEY_VARIABLE: &str = "QDRANT_API_KEY";
 
 /// Payload key that holds the document text by default.
-pub const DEFAULT_CONTENT_KEY: &str = "content";
+pub const DEFAULT_CONTENT_KEY: &str = "page_content";
 
 /// Payload key that holds the document metadata by default.
 pub const DEFAULT_METADATA_KEY: &str = "metadata";

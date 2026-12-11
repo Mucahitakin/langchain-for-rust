@@ -57,7 +57,15 @@ struct WireResponse {
 impl ModerationClient {
     /// Creates a client for `omni-moderation-latest`.
     pub fn new(api_key: &SecretString) -> Result<Self> {
-        Self::with_config(api_key, HttpConfig::new(BASE_URL))
+        Self::with_config(
+            api_key,
+            // `OpenAI()`: the SDK's `DEFAULT_TIMEOUT` (600 s, 5 s to connect).
+            HttpConfig {
+                connect_timeout: std::time::Duration::from_secs(5),
+                retry: langchain_core::utils::RetryPolicy::openai_sdk(),
+                ..HttpConfig::new(BASE_URL)
+            },
+        )
     }
 
     /// Creates a client with the key from `OPENAI_API_KEY`.

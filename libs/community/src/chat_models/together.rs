@@ -28,6 +28,8 @@ pub(crate) const BASE_URL: &str = "https://api.together.xyz/v1";
 
 pub(crate) const COMPAT: Compatibility = Compatibility {
     provider: "together",
+    // A `BaseChatOpenAI`: its `stream_chunk_timeout`.
+    stream_chunk_timeout: true,
     legacy_max_tokens: true,
     stream_usage_option: false,
     native_structured_output: false,
@@ -51,7 +53,7 @@ delegate_chat_model!(ChatTogetherAi);
 impl ChatTogetherAi {
     /// Creates a model with default settings.
     pub fn new(model: impl Into<String>, api_key: &SecretString) -> Result<Self> {
-        Self::with_config(model, api_key, HttpConfig::new(BASE_URL))
+        Self::with_config(model, api_key, langchain_openai::sdk_http_config(BASE_URL))
     }
 
     /// Creates a model with the key from `TOGETHER_API_KEY`.

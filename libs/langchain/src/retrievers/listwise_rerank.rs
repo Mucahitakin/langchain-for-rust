@@ -240,6 +240,7 @@ mod tests {
     async fn reads_a_tool_call_answer() {
         let reply = AiMessage {
             content: vec![langchain_core::ContentBlock::ToolCall(langchain_core::ToolCall {
+                extras: Default::default(),
                 id: "c1".into(),
                 name: "RankDocuments".into(),
                 args: json!({"ranked_document_ids": [2]}),

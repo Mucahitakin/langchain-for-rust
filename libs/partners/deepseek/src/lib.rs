@@ -56,5 +56,6 @@ const COMPAT: Compatibility = Compatibility {
         json_schema: Some(langchain_core::language_models::StructuredOutputMethod::FunctionCalling),
         ..langchain_core::language_models::StructuredOutputStyle::BASE_OPENAI
     },
+    stream_chunk_timeout: true,
     ..Compatibility::openai()
 };

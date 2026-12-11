@@ -26,7 +26,8 @@ async fn serve(compat: Compatibility) -> (MockServer, ChatOpenAi) {
 }
 
 fn call() -> Message {
-    let call = ToolCall { id: "c1".into(), name: "t".into(), args: json!({}) };
+    let call =
+        ToolCall { extras: Default::default(), id: "c1".into(), name: "t".into(), args: json!({}) };
     Message::Ai(AiMessage { content: vec![ContentBlock::ToolCall(call)], ..AiMessage::default() })
 }
 

@@ -26,6 +26,8 @@ const BASE_URL: &str = "https://inference.baseten.co/v1";
 
 const COMPAT: Compatibility = Compatibility {
     provider: "baseten",
+    // A `BaseChatOpenAI`: its `stream_chunk_timeout`.
+    stream_chunk_timeout: true,
     legacy_max_tokens: true,
     stream_usage_option: false,
     reasoning_field: Some("reasoning_content"),
@@ -49,7 +51,9 @@ delegate_chat_model!(ChatBaseten);
 impl ChatBaseten {
     /// Creates a model with default settings.
     pub fn new(model: impl Into<String>, api_key: &SecretString) -> Result<Self> {
-        Self::with_config(model, api_key, HttpConfig::new(BASE_URL))
+        // `ChatBaseten` leaves `timeout=None` out of the client's arguments,
+        // so the OpenAI SDK's 600 s (5 s to connect) applies.
+        Self::with_config(model, api_key, super::openai_sdk_default_timeouts(BASE_URL))
     }
 
     /// Creates a model with the key from `BASETEN_API_KEY`.

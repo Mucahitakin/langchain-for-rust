@@ -8,6 +8,8 @@
 //!   `SCAN`, never `KEYS`.
 //! - [`RedisCache`]: a `ChatCache` for `langchain_core::Cached`, with an
 //!   optional TTL.
+//! - [`RedisSemanticCache`]: a semantic `ChatCache` on the search module,
+//!   langchain-redis's `RedisSemanticCache`.
 //!
 //! The history, store and cache work with any Redis-compatible server; the
 //! vector store needs the search module. Connections use RESP2, TLS through
@@ -50,6 +52,7 @@ mod cache;
 mod connection;
 mod history;
 mod query;
+mod semantic_cache;
 mod store;
 mod translator;
 
@@ -58,6 +61,10 @@ pub use cache::{DEFAULT_CACHE_PREFIX, RedisCache};
 pub use history::{DEFAULT_HISTORY_PREFIX, RedisChatMessageHistory};
 
 pub use query::{RedisFilter, escape_tag};
+pub use semantic_cache::{
+    DEFAULT_DISTANCE_THRESHOLD, DEFAULT_SEMANTIC_CACHE_NAME, DEFAULT_SEMANTIC_CACHE_PREFIX,
+    LLM_STRING_HASH_FIELD, LlmString, RedisSemanticCache, RedisSemanticCacheOptions,
+};
 pub use store::{
     MetadataField, RedisConfig, RedisDistance, RedisVectorStore, StorageType, VectorAlgorithm,
 };

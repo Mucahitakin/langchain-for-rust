@@ -420,7 +420,12 @@ mod tests {
     use crate::messages::{AiMessage, ToolCall, ToolMessage};
 
     fn call(id: &str) -> ContentBlock {
-        ContentBlock::ToolCall(ToolCall { id: id.into(), name: "search".into(), args: json!({}) })
+        ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
+            id: id.into(),
+            name: "search".into(),
+            args: json!({}),
+        })
     }
 
     fn result(id: &str, name: &str) -> Message {

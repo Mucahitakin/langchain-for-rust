@@ -1,13 +1,13 @@
 //! Streamed responses: each event is a fragment of a complete response.
 
-use langchain_core::messages::{AiMessageChunk, ContentDelta};
+use langchain_core::messages::{AiMessageChunk, Annotation, ContentBlock, ContentDelta};
 use langchain_core::{Error, Result, StopReason, Usage};
 use langchain_http::{ChunkDecoder, SseEvent, stream_error};
 use serde_json::{Map, Value};
 
 use super::response::{
-    Meaning, PromptFeedback, WireResponse, candidate_metadata, prompt_feedback_metadata,
-    provider_block, read_part, stop_reason, usage_of,
+    Meaning, PromptFeedback, WireResponse, candidate_metadata, grounding_citations,
+    grounding_metadata, prompt_feedback_metadata, provider_block, read_part, stop_reason, usage_of,
 };
 
 /// Decodes the server-sent events of `streamGenerateContent?alt=sse` into
@@ -30,6 +30,21 @@ pub struct Decoder {
     /// The sum of the usage sent so far: Gemini reports cumulative counts
     /// with every fragment, and chunks carry increments.
     sent_usage: Option<Usage>,
+    /// The first text block, which grounding citations annotate.
+    first_text_index: Option<u32>,
+    /// Citations that arrived before any text.
+    pending_citations: Vec<Annotation>,
+    /// Whether to add `ChatVertexAI`'s log probability metadata.
+    vertex: bool,
+    /// How many alternatives each `logprobs_result` entry lists.
+    logprobs_top: Option<u64>,
+    /// The last audio part of the fragment being read: LangChain keeps it in
+    /// the chunk's `additional_kwargs["audio"]`, so it follows the chunk's
+    /// other blocks.
+    chunk_audio: Option<ContentBlock>,
+    /// The function calls of the fragment being read, which follow its
+    /// audio as the chunk's `tool_calls`.
+    chunk_calls: Vec<ContentBlock>,
 }
 
 impl Decoder {
@@ -47,7 +62,23 @@ impl Decoder {
             max_bytes,
             finished: false,
             sent_usage: None,
+            first_text_index: None,
+            pending_citations: Vec::new(),
+            vertex: false,
+            logprobs_top: None,
+            chunk_audio: None,
+            chunk_calls: Vec::new(),
         }
+    }
+
+    /// Adds `ChatVertexAI`'s log probability metadata to chunks:
+    /// `avg_logprobs`, and with `top` (`Some(0)` for `logprobs=True`)
+    /// `logprobs_result`.
+    #[must_use]
+    pub fn with_vertex_logprobs(mut self, top: Option<u64>) -> Self {
+        self.vertex = true;
+        self.logprobs_top = top;
+        self
     }
 
     /// LangChain's `subtract_usage(cumulative, prev_usage)`, every count
@@ -101,6 +132,7 @@ impl Decoder {
                     None => {
                         let index = self.next_index();
                         self.text_index = Some(index);
+                        self.first_text_index.get_or_insert(index);
                         index
                     }
                 };
@@ -108,6 +140,14 @@ impl Decoder {
             }
             Meaning::Call(block) => {
                 self.calls += 1;
+                self.text_index = None;
+                self.reasoning_index = None;
+                self.chunk_calls.push(*block);
+            }
+            Meaning::Block(block) if matches!(*block, ContentBlock::Audio(_)) => {
+                self.chunk_audio = Some(*block);
+            }
+            Meaning::Block(block) => {
                 self.text_index = None;
                 self.reasoning_index = None;
                 deltas.push(ContentDelta::Block { index: self.next_index(), block: *block });
@@ -177,9 +217,30 @@ impl ChunkDecoder for Decoder {
                 .response_metadata
                 .insert("prompt_feedback".into(), prompt_feedback_metadata(feedback));
         }
-        if let Some(candidate) = wire.candidates.into_iter().next() {
-            for part in candidate.content.unwrap_or_default().parts {
+        if let Some(mut candidate) = wire.candidates.into_iter().next() {
+            if self.vertex {
+                chunk.response_metadata.extend(candidate.logprob_metadata(self.logprobs_top));
+            }
+            if let Some(metadata) = candidate.grounding_metadata.take().filter(|m| !m.is_null()) {
+                let metadata = grounding_metadata(metadata);
+                self.pending_citations.extend(grounding_citations(&metadata));
+                chunk.response_metadata.insert("grounding_metadata".into(), metadata);
+            }
+            for part in candidate.content.take().unwrap_or_default().parts {
                 self.read(part, &mut chunk.deltas);
+            }
+            // As in LangChain's content blocks of a chunk: its other blocks,
+            // then its audio, then its tool calls.
+            let tail: Vec<ContentBlock> =
+                self.chunk_audio.take().into_iter().chain(self.chunk_calls.drain(..)).collect();
+            for block in tail {
+                chunk.deltas.push(ContentDelta::Block { index: self.next_index(), block });
+            }
+            // LangChain annotates the first text block of the merged message.
+            if let Some(index) = self.first_text_index {
+                for annotation in self.pending_citations.drain(..) {
+                    chunk.deltas.push(ContentDelta::TextAnnotation { index, annotation });
+                }
             }
             if let Some(reason) = candidate.finish_reason {
                 self.finished = true;
@@ -199,8 +260,11 @@ impl ChunkDecoder for Decoder {
             self.finished = true;
             chunk.stop_reason = Some(StopReason::Refusal);
         }
-        let useful =
-            !chunk.deltas.is_empty() || chunk.stop_reason.is_some() || chunk.usage.is_some();
+        let useful = !chunk.deltas.is_empty()
+            || chunk.stop_reason.is_some()
+            || chunk.usage.is_some()
+            || chunk.response_metadata.contains_key("grounding_metadata")
+            || chunk.response_metadata.contains_key("logprobs_result");
         Ok(useful.then_some(chunk))
     }
 

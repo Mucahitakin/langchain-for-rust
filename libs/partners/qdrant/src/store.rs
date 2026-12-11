@@ -56,6 +56,40 @@ impl Distance {
     }
 }
 
+/// Which vectors a search uses, langchain-qdrant's `RetrievalMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RetrievalMode {
+    /// The dense vector of [`Embeddings`] (the default).
+    #[default]
+    Dense,
+    /// The sparse vector of [`SparseEmbeddings`].
+    Sparse,
+    /// Both, fused by Qdrant with reciprocal rank fusion.
+    Hybrid,
+}
+
+/// A sparse vector: the indices of its non-zero entries and their values.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SparseVector {
+    /// Indices of the non-zero entries.
+    pub indices: Vec<u32>,
+    /// Their values.
+    pub values: Vec<f32>,
+}
+
+/// Sparse embeddings, langchain-qdrant's `SparseEmbeddings` (such as BM25
+/// or SPLADE models).
+#[async_trait]
+pub trait SparseEmbeddings: Send + Sync {
+    /// Embeds documents to store.
+    async fn embed_documents(&self, texts: &[String]) -> Result<Vec<SparseVector>>;
+    /// Embeds a query.
+    async fn embed_query(&self, text: &str) -> Result<SparseVector>;
+}
+
+/// Name of the sparse vector by default (`"langchain-sparse"`).
+pub const DEFAULT_SPARSE_VECTOR_NAME: &str = "langchain-sparse";
+
 #[derive(Clone)]
 enum ServerFilter {
     Typed(QdrantFilter),
@@ -101,6 +135,22 @@ pub struct QdrantVectorStore {
     metadata_key: String,
     filter: Option<ServerFilter>,
     exists: Arc<AtomicBool>,
+    mode: RetrievalMode,
+    sparse: Option<Arc<dyn SparseEmbeddings>>,
+    sparse_vector_name: String,
+}
+
+/// The query of one search.
+enum Query<'a> {
+    Dense(&'a [f32]),
+    Sparse(SparseVector),
+    Hybrid(&'a [f32], SparseVector),
+    /// Qdrant's maximal marginal relevance (`NearestQuery` with `mmr`).
+    Mmr {
+        vector: &'a [f32],
+        diversity: f32,
+        candidates: usize,
+    },
 }
 
 /// A point id, the document id, its text and its metadata.
@@ -127,6 +177,13 @@ struct Exists {
 struct QueryResult {
     #[serde(default)]
     points: Vec<ScoredPoint>,
+}
+
+#[derive(Deserialize)]
+struct ScoredPointPayload {
+    id: Value,
+    #[serde(default)]
+    payload: Option<Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -179,7 +236,44 @@ impl QdrantVectorStore {
             metadata_key: DEFAULT_METADATA_KEY.to_owned(),
             filter: None,
             exists: Arc::new(AtomicBool::new(false)),
+            mode: RetrievalMode::Dense,
+            sparse: None,
+            sparse_vector_name: DEFAULT_SPARSE_VECTOR_NAME.to_owned(),
         })
+    }
+
+    /// Searches (and stores) with these vectors, `retrieval_mode`. Sparse
+    /// and hybrid modes need [`with_sparse_embeddings`](Self::with_sparse_embeddings).
+    #[must_use]
+    pub fn with_retrieval_mode(mut self, mode: RetrievalMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// `sparse_embedding`, for the sparse and hybrid modes.
+    #[must_use]
+    pub fn with_sparse_embeddings(mut self, sparse: Arc<dyn SparseEmbeddings>) -> Self {
+        self.sparse = Some(sparse);
+        self
+    }
+
+    /// `sparse_vector_name` (`"langchain-sparse"` by default).
+    #[must_use]
+    pub fn with_sparse_vector_name(mut self, name: impl Into<String>) -> Self {
+        self.sparse_vector_name = name.into();
+        self
+    }
+
+    fn sparse(&self) -> Result<&Arc<dyn SparseEmbeddings>> {
+        self.sparse.as_ref().ok_or_else(|| {
+            Error::Config(format!("retrieval mode {:?} requires sparse embeddings", self.mode))
+        })
+    }
+
+    /// The dense vector's name in sparse and hybrid collections (`""` when
+    /// unnamed, as `VECTOR_NAME`).
+    fn dense_name(&self) -> String {
+        self.vector_name.clone().unwrap_or_default()
     }
 
     /// Uses this named vector of the collection instead of the default one.
@@ -202,7 +296,8 @@ impl QdrantVectorStore {
         self
     }
 
-    /// Stores the document text under this payload key instead of `content`.
+    /// Stores the document text under this payload key instead of
+    /// `page_content`.
     #[must_use]
     pub fn with_content_payload_key(mut self, key: impl Into<String>) -> Self {
         self.content_key = key.into();
@@ -256,20 +351,29 @@ impl QdrantVectorStore {
     /// Creates the collection for vectors of `dimension` with the configured
     /// distance (and vector name), unless it exists already.
     pub async fn create_collection(&self, dimension: usize) -> Result<()> {
-        if dimension == 0 {
+        if dimension == 0 && self.mode != RetrievalMode::Sparse {
             return Err(Error::InvalidInput("the dimension must be at least 1".into()));
         }
         if self.collection_exists().await? {
             return Ok(());
         }
         let params = json!({"size": dimension, "distance": self.distance.name()});
-        let vectors = match &self.vector_name {
-            Some(name) => json!({ name: params }),
-            None => params,
+        let body = match self.mode {
+            RetrievalMode::Dense => match &self.vector_name {
+                Some(name) => json!({"vectors": { name: params }}),
+                None => json!({"vectors": params}),
+            },
+            RetrievalMode::Sparse => {
+                json!({"vectors": {}, "sparse_vectors": { self.sparse_vector_name.clone(): {} }})
+            }
+            RetrievalMode::Hybrid => json!({
+                "vectors": { self.dense_name(): params },
+                "sparse_vectors": { self.sparse_vector_name.clone(): {} },
+            }),
         };
         let path = format!("/collections/{}", self.collection);
         let created: Result<Reply<IgnoredAny>> =
-            self.http.put_json(&path, &json!({"vectors": vectors})).await.map_err(readable);
+            self.http.put_json(&path, &body).await.map_err(readable);
         // Another process may have created it in the meantime.
         if let Err(error) = created
             && !self.collection_exists().await.unwrap_or(false)
@@ -305,7 +409,7 @@ impl QdrantVectorStore {
         k: usize,
         filter: Option<&Filter>,
     ) -> Result<Vec<ScoredDocument>> {
-        let hits = self.query(vector, k, filter, false).await?;
+        let hits = self.query(Query::Dense(vector), k, filter, None, false).await?;
         Ok(hits
             .into_iter()
             .map(|h| ScoredDocument { document: h.document, score: h.score })
@@ -320,37 +424,92 @@ impl QdrantVectorStore {
         k: usize,
         filter: Option<&Filter>,
     ) -> Result<Vec<ScoredVector>> {
-        self.query(vector, k, filter, true).await
+        self.query(Query::Dense(vector), k, filter, None, true).await
+    }
+
+    /// The query of a text in the store's retrieval mode.
+    async fn text_query<'a>(&self, query: &str, dense: &'a mut Vec<f32>) -> Result<Query<'a>> {
+        Ok(match self.mode {
+            RetrievalMode::Dense => {
+                *dense = self.embeddings.embed_query(query).await?;
+                Query::Dense(dense)
+            }
+            RetrievalMode::Sparse => Query::Sparse(self.sparse()?.embed_query(query).await?),
+            RetrievalMode::Hybrid => {
+                let sparse = self.sparse()?.embed_query(query).await?;
+                *dense = self.embeddings.embed_query(query).await?;
+                Query::Hybrid(dense, sparse)
+            }
+        })
     }
 
     async fn query(
         &self,
-        vector: &[f32],
+        query: Query<'_>,
         k: usize,
         filter: Option<&Filter>,
+        native: Option<&Value>,
         with_vectors: bool,
     ) -> Result<Vec<ScoredVector>> {
         if k == 0 {
             return Ok(Vec::new());
         }
-        check_vector(vector)?;
+        let server_filter = match (native, &self.filter) {
+            (Some(native), _) => Some(native.clone()),
+            (None, Some(ServerFilter::Typed(f))) => Some(f.to_json(&self.metadata_key)),
+            (None, Some(ServerFilter::Raw(f))) => Some(f.clone()),
+            (None, None) => None,
+        };
         let limit = if filter.is_some() { k.saturating_mul(OVERFETCH) } else { k };
+        let limit = limit.min(MAX_LIMIT);
         let mut body = json!({
-            "query": vector,
-            "limit": limit.min(MAX_LIMIT),
+            "limit": limit,
             "with_payload": true,
             "with_vector": with_vectors,
         });
-        if let Some(name) = &self.vector_name {
-            body["using"] = json!(name);
-            if with_vectors {
-                body["with_vector"] = json!([name]);
+        let dense_using = match self.mode {
+            RetrievalMode::Dense => self.vector_name.clone(),
+            _ => Some(self.dense_name()),
+        };
+        match query {
+            Query::Dense(vector) => {
+                check_vector(vector)?;
+                body["query"] = json!(vector);
+                if let Some(name) = &dense_using {
+                    body["using"] = json!(name);
+                }
+            }
+            Query::Mmr { vector, diversity, candidates } => {
+                check_vector(vector)?;
+                body["query"] = json!({"nearest": vector,
+                                       "mmr": {"diversity": diversity, "candidates_limit": candidates}});
+                if let Some(name) = &dense_using {
+                    body["using"] = json!(name);
+                }
+            }
+            Query::Sparse(sparse) => {
+                body["query"] = json!(sparse);
+                body["using"] = json!(self.sparse_vector_name);
+            }
+            Query::Hybrid(vector, sparse) => {
+                check_vector(vector)?;
+                let mut dense =
+                    json!({"using": self.dense_name(), "query": vector, "limit": limit});
+                let mut sparse =
+                    json!({"using": self.sparse_vector_name, "query": sparse, "limit": limit});
+                if let Some(f) = &server_filter {
+                    dense["filter"] = f.clone();
+                    sparse["filter"] = f.clone();
+                }
+                body["prefetch"] = json!([dense, sparse]);
+                body["query"] = json!({"fusion": "rrf"});
             }
         }
-        match &self.filter {
-            Some(ServerFilter::Typed(f)) => body["filter"] = f.to_json(&self.metadata_key),
-            Some(ServerFilter::Raw(f)) => body["filter"] = f.clone(),
-            None => {}
+        if with_vectors && let Some(name) = &dense_using {
+            body["with_vector"] = json!([name]);
+        }
+        if let Some(f) = server_filter {
+            body["filter"] = f;
         }
         let path = format!("/collections/{}/points/query", self.collection);
         let reply: Reply<QueryResult> =
@@ -391,14 +550,33 @@ impl QdrantVectorStore {
     }
 
     async fn upsert(&self, prepared: Vec<Prepared>, vectors: Vec<Vec<f32>>) -> Result<Vec<String>> {
-        if prepared.len() != vectors.len() {
+        self.upsert_points(prepared, vectors, None).await
+    }
+
+    async fn upsert_points(
+        &self,
+        prepared: Vec<Prepared>,
+        vectors: Vec<Vec<f32>>,
+        sparse: Option<Vec<SparseVector>>,
+    ) -> Result<Vec<String>> {
+        if self.mode != RetrievalMode::Sparse && prepared.len() != vectors.len() {
             return Err(Error::InvalidInput(format!(
                 "got {} vectors for {} documents",
                 vectors.len(),
                 prepared.len()
             )));
         }
-        let Some(dimension) = vectors.first().map(Vec::len) else { return Ok(Vec::new()) };
+        if prepared.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(sparse) = &sparse
+            && sparse.len() != prepared.len()
+        {
+            return Err(Error::InvalidInput(
+                "Mismatched length between dense and sparse embeddings.".into(),
+            ));
+        }
+        let dimension = vectors.first().map_or(0, Vec::len);
         for vector in &vectors {
             check_vector(vector)?;
             if vector.len() != dimension {
@@ -413,10 +591,22 @@ impl QdrantVectorStore {
         }
         let mut ids = Vec::with_capacity(prepared.len());
         let mut points = Vec::with_capacity(prepared.len());
-        for ((point_id, id, content, metadata), vector) in prepared.into_iter().zip(vectors) {
-            let vector = match &self.vector_name {
-                Some(name) => json!({ name: vector }),
-                None => json!(vector),
+        let mut sparse = sparse.map(Vec::into_iter);
+        let mut dense = vectors.into_iter();
+        for (point_id, id, content, metadata) in prepared {
+            let vector = match self.mode {
+                RetrievalMode::Dense => match (&self.vector_name, dense.next()) {
+                    (Some(name), Some(vector)) => json!({ name: vector }),
+                    (None, Some(vector)) => json!(vector),
+                    (_, None) => Value::Null,
+                },
+                RetrievalMode::Sparse => json!({
+                    self.sparse_vector_name.clone(): sparse.as_mut().and_then(Iterator::next),
+                }),
+                RetrievalMode::Hybrid => json!({
+                    self.dense_name(): dense.next(),
+                    self.sparse_vector_name.clone(): sparse.as_mut().and_then(Iterator::next),
+                }),
             };
             points.push(Point { id: point_id, vector, payload: self.payload(content, metadata) });
             ids.push(id);
@@ -454,6 +644,9 @@ impl QdrantVectorStore {
                 _ => Map::new(),
             }
         };
+        let mut metadata = metadata;
+        metadata.insert("_id".into(), id.clone());
+        metadata.insert("_collection_name".into(), Value::String(self.collection.clone()));
         let id = match id {
             Value::String(id) => id.clone(),
             other => other.to_string(),
@@ -482,8 +675,107 @@ impl VectorStore for QdrantVectorStore {
         let texts: Vec<String> = documents.iter().map(|d| d.page_content.clone()).collect();
         // Check ids first so a bad one does not cost an embedding call.
         let prepared = self.prepare(documents)?;
-        let vectors = self.embeddings.embed_documents(&texts).await?;
-        self.upsert(prepared, vectors).await
+        let vectors = match self.mode {
+            RetrievalMode::Sparse => Vec::new(),
+            _ => self.embeddings.embed_documents(&texts).await?,
+        };
+        let sparse = match self.mode {
+            RetrievalMode::Dense => None,
+            _ => Some(self.sparse()?.embed_documents(&texts).await?),
+        };
+        self.upsert_points(prepared, vectors, sparse).await
+    }
+
+    async fn get_by_ids(&self, ids: &[String]) -> Result<Vec<Document>> {
+        let points: Vec<Value> = ids.iter().filter_map(|id| point_id(id)).collect();
+        if points.is_empty() {
+            return Ok(Vec::new());
+        }
+        let path = format!("/collections/{}/points", self.collection);
+        let reply: Reply<Vec<ScoredPointPayload>> = self
+            .http
+            .post_json(&path, &json!({"ids": points, "with_payload": true}))
+            .await
+            .map_err(readable)?;
+        Ok(reply
+            .result
+            .into_iter()
+            .map(|p| self.to_document(&p.id, p.payload.unwrap_or_default()))
+            .collect())
+    }
+
+    async fn similarity_search_by_vector(
+        &self,
+        embedding: &[f32],
+        k: usize,
+        filter: Option<&Filter>,
+    ) -> Result<Vec<ScoredDocument>> {
+        self.search_by_vector(embedding, k, filter).await
+    }
+
+    /// `filter` is a Qdrant filter in its JSON form (payload paths such as
+    /// `metadata.lang`); it replaces the store's own filter for this search.
+    async fn similarity_search_with_native_filter(
+        &self,
+        query: &str,
+        k: usize,
+        filter: &Value,
+    ) -> Result<Vec<ScoredDocument>> {
+        let mut dense = Vec::new();
+        let query = self.text_query(query, &mut dense).await?;
+        let hits = self.query(query, k, None, Some(filter), false).await?;
+        Ok(hits
+            .into_iter()
+            .map(|h| ScoredDocument { document: h.document, score: h.score })
+            .collect())
+    }
+
+    /// langchain-qdrant's `_select_relevance_score_fn`: `(s + 1) / 2` for
+    /// cosine, LangChain's inner product and Euclidean functions for dot
+    /// product and Euclidean distance; Manhattan scores are kept (Python
+    /// rejects that distance).
+    fn relevance_score(&self, score: f32) -> f32 {
+        match self.distance {
+            Distance::Cosine => (score + 1.0) / 2.0,
+            Distance::Dot => {
+                if score > 0.0 {
+                    1.0 - score
+                } else {
+                    -score
+                }
+            }
+            Distance::Euclid => {
+                let distance = if score > 0.0 { 1.0 / score - 1.0 } else { f32::INFINITY };
+                1.0 - distance / std::f32::consts::SQRT_2
+            }
+            Distance::Manhattan => score,
+        }
+    }
+
+    /// Qdrant's own maximal marginal relevance, as langchain-qdrant asks
+    /// for it: a `nearest` query with `mmr` (`diversity` is `lambda`,
+    /// `candidates_limit` is `fetch_k`) on the dense vector. Scores are
+    /// Qdrant's. Needs Qdrant 1.15 or later.
+    async fn max_marginal_relevance_search(
+        &self,
+        query: &str,
+        k: usize,
+        fetch_k: usize,
+        lambda: f32,
+        filter: Option<&Filter>,
+    ) -> Result<Vec<ScoredDocument>> {
+        if self.mode == RetrievalMode::Sparse {
+            return Err(Error::Config(
+                "max_marginal_relevance_search requires dense embeddings".into(),
+            ));
+        }
+        let vector = self.embeddings.embed_query(query).await?;
+        let query = Query::Mmr { vector: &vector, diversity: lambda, candidates: fetch_k };
+        let hits = self.query(query, k, filter, None, true).await?;
+        Ok(hits
+            .into_iter()
+            .map(|h| ScoredDocument { document: h.document, score: h.score })
+            .collect())
     }
 
     async fn delete(&self, ids: &[String]) -> Result<()> {
@@ -508,8 +800,13 @@ impl VectorStore for QdrantVectorStore {
         if k == 0 {
             return Ok(Vec::new());
         }
-        let vector = self.embeddings.embed_query(query).await?;
-        self.search_by_vector(&vector, k, filter).await
+        let mut dense = Vec::new();
+        let query = self.text_query(query, &mut dense).await?;
+        let hits = self.query(query, k, filter, None, false).await?;
+        Ok(hits
+            .into_iter()
+            .map(|h| ScoredDocument { document: h.document, score: h.score })
+            .collect())
     }
 
     async fn similarity_search_with_vectors(
@@ -533,8 +830,17 @@ fn point_id(id: &str) -> Option<Value> {
     is_uuid(id).then(|| Value::String(id.to_owned()))
 }
 
-/// The hyphenated 8-4-4-4-12 form, any case.
+/// A UUID in a form Qdrant parses (`Uuid::parse_str`), any case: simple
+/// (32 hex digits, as Python's `uuid4().hex`), hyphenated 8-4-4-4-12,
+/// braced `{...}` or `urn:uuid:...`.
 fn is_uuid(id: &str) -> bool {
+    let id = id
+        .strip_prefix("urn:uuid:")
+        .or_else(|| id.strip_prefix('{').and_then(|i| i.strip_suffix('}')))
+        .unwrap_or(id);
+    if id.len() == 32 {
+        return id.bytes().all(|b| b.is_ascii_hexdigit());
+    }
     let groups: Vec<&str> = id.split('-').collect();
     groups.len() == 5
         && groups
@@ -543,11 +849,11 @@ fn is_uuid(id: &str) -> bool {
             .all(|(group, len)| group.len() == len && group.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// A random version 4 UUID.
+/// A random version 4 UUID in the simple form, as langchain-qdrant's
+/// `uuid.uuid4().hex`.
 fn fresh_uuid() -> String {
     let bits = fastrand::u128(..) & !(0xF << 76) & !(0x3 << 62) | (0x4 << 76) | (0x2 << 62);
-    let hex = format!("{bits:032x}");
-    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+    format!("{bits:032x}")
 }
 
 /// Collection names become a path segment: keep them to a safe alphabet.
@@ -612,18 +918,23 @@ mod tests {
         assert_eq!(point_id("99999999999999999999"), None);
         let uuid = "550e8400-e29b-41d4-a716-446655440000";
         assert_eq!(point_id(uuid), Some(json!(uuid)));
-        for bad in [
-            "",
-            "doc-1",
+        for other in [
             "550e8400e29b41d4a716446655440000",
-            "550e8400-e29b-41d4-a716-44665544000g",
+            "{550e8400-e29b-41d4-a716-446655440000}",
+            "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
         ] {
+            assert_eq!(point_id(other), Some(json!(other)), "{other}");
+        }
+        for bad in
+            ["", "doc-1", "550e8400e29b41d4a71644665544000", "550e8400-e29b-41d4-a716-44665544000g"]
+        {
             assert_eq!(point_id(bad), None, "{bad}");
         }
         let fresh = fresh_uuid();
         assert!(is_uuid(&fresh), "{fresh}");
-        assert_eq!(&fresh[14..15], "4");
-        assert!(matches!(&fresh[19..20], "8" | "9" | "a" | "b"), "{fresh}");
+        assert_eq!(fresh.len(), 32);
+        assert_eq!(&fresh[12..13], "4");
+        assert!(matches!(&fresh[16..17], "8" | "9" | "a" | "b"), "{fresh}");
         assert_ne!(fresh, fresh_uuid());
     }
 

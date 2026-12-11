@@ -177,6 +177,7 @@ mod tests {
     fn calling() -> Message {
         Message::Ai(AiMessage {
             content: vec![ContentBlock::ToolCall(ToolCall {
+                extras: Default::default(),
                 id: "1".into(),
                 name: "t".into(),
                 args: json!({}),

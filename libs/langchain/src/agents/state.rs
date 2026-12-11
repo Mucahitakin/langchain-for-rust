@@ -1134,7 +1134,12 @@ mod tests {
 
     #[test]
     fn new_input_leaves_open_calls_as_python_does() {
-        let call = langchain_core::ToolCall { id: "1".into(), name: "t".into(), args: json!({}) };
+        let call = langchain_core::ToolCall {
+            extras: Default::default(),
+            id: "1".into(),
+            name: "t".into(),
+            args: json!({}),
+        };
         let reply = AiMessage {
             content: vec![langchain_core::ContentBlock::ToolCall(call)],
             ..AiMessage::default()

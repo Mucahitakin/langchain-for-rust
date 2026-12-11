@@ -549,6 +549,7 @@ async fn middleware_runs_tool_hooks() {
             .unwrap();
     let call = |id: &str, name: &str| {
         ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
             id: id.into(),
             name: name.into(),
             args: json!({"command": "rm -rf /"}),
@@ -618,6 +619,7 @@ fn pre_tool_setup(name: &str, output: &str) -> (PreToolSetup, FnTool) {
     })
     .unwrap();
     let call = ContentBlock::ToolCall(ToolCall {
+        extras: Default::default(),
         id: "c1".into(),
         name: "execute".into(),
         args: json!({"command": "ls"}),

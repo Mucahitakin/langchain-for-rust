@@ -776,7 +776,12 @@ mod tests {
     use super::*;
 
     fn wipe() -> ToolCall {
-        ToolCall { id: "1".into(), name: "wipe".into(), args: json!({}) }
+        ToolCall {
+            extras: Default::default(),
+            id: "1".into(),
+            name: "wipe".into(),
+            args: json!({}),
+        }
     }
 
     #[test]

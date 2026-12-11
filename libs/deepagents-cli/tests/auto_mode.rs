@@ -236,6 +236,7 @@ fn session_resolution_and_policy() {
 fn write_call() -> langchain::Result<AiMessage> {
     Ok(AiMessage {
         content: vec![ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
             id: "c0".into(),
             name: "write_file".into(),
             args: json!({"file_path": "/a.txt", "content": "x"}),

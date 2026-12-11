@@ -215,6 +215,7 @@ async fn streams_thinking_text_and_tools() {
             }),
             ContentBlock::text("Merhaba"),
             ContentBlock::ToolCall(ToolCall {
+                extras: Default::default(),
                 id: "a".into(),
                 name: "t".into(),
                 args: json!({"x": 1}),
@@ -426,5 +427,36 @@ async fn rejects_thinking_the_model_does_not_take() {
         .with_effort(Effort::High);
     let result = model.generate(&request).await;
     assert!(!matches!(result, Err(Error::InvalidInput(_))));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+/// LangChain's `_assert_valid_model_configuration` checks the resolved
+/// `output_config.effort`: the model's `output_config` and the call's count,
+/// not only the model's effort.
+#[tokio::test]
+async fn rejects_disabled_thinking_at_a_strong_effort_from_output_config() {
+    let server = MockServer::start().await;
+    let model = || {
+        ChatAnthropic::with_config("claude-opus-5", &"k".into(), HttpConfig::new(server.uri()))
+            .unwrap()
+            .with_thinking(Thinking::Disabled)
+            .unwrap()
+    };
+    let request = ChatRequest::new(vec![Message::human("h")]);
+    let mut config = serde_json::Map::new();
+    config.insert("effort".into(), json!("xhigh"));
+    let error =
+        model().with_output_config(config).generate(&request).await.unwrap_err().to_string();
+    assert!(error.contains("`output_config.effort='xhigh'`"), "{error}");
+
+    // The call's `output_config` wins over the model's effort.
+    let mut call = request.clone();
+    call.provider_options.insert("anthropic".into(), json!({"output_config": {"effort": "max"}}));
+    let error = model().with_effort(Effort::High).generate(&call).await.unwrap_err().to_string();
+    assert!(error.contains("`output_config.effort='max'`"), "{error}");
+    let mut call = request.clone();
+    call.provider_options.insert("anthropic".into(), json!({"output_config": {"effort": "low"}}));
+    let result = model().with_effort(Effort::Max).generate(&call).await;
+    assert!(!matches!(result, Err(Error::InvalidInput(_))), "{result:?}");
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

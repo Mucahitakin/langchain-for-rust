@@ -23,6 +23,9 @@ pub(super) struct WireResponse {
     /// Kept raw: LangChain puts it in `response_metadata["usage"]`.
     usage: Option<Value>,
     container: Option<Value>,
+    /// Edits context management applied, LangChain's
+    /// `response_metadata["context_management"]`.
+    context_management: Option<Value>,
     /// Why the model refused, when it did.
     stop_details: Option<Value>,
 }
@@ -273,9 +276,10 @@ pub(super) fn block(mut data: Value) -> ContentBlock {
             let (id, name) = (field("id"), field("name"));
             match data.get_mut("input").map(Value::take) {
                 Some(args @ Value::Object(_)) => {
-                    ContentBlock::ToolCall(ToolCall { id, name, args })
+                    ContentBlock::ToolCall(ToolCall { extras: Default::default(), id, name, args })
                 }
                 other => ContentBlock::InvalidToolCall {
+                    extras: Default::default(),
                     id,
                     name,
                     args: other.unwrap_or_default().to_string(),
@@ -353,6 +357,9 @@ impl WireResponse {
                 metadata.insert("container_id".into(), id.clone());
             }
             metadata.insert("container".into(), container);
+        }
+        if let Some(edits) = self.context_management.filter(|c| !c.is_null()) {
+            metadata.insert("context_management".into(), edits);
         }
         metadata.insert("model_provider".into(), PROVIDER.into());
         finish_reason_fields(self.stop_reason.as_deref(), &mut metadata);

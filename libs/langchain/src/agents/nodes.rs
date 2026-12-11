@@ -253,6 +253,7 @@ impl<'de> Deserialize<'de> for ToolTask {
         let call = |value: &Value| -> std::result::Result<Self, D::Error> {
             Ok(Self::Run {
                 call: ToolCall {
+                    extras: Default::default(),
                     id: value.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
                     name: value.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
                     args: value.get("args").cloned().unwrap_or(Value::Null),

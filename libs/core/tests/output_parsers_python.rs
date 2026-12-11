@@ -164,7 +164,12 @@ fn combining_merges_outputs() {
 
 fn tool_reply() -> AiMessage {
     let call = |id: &str, name: &str, args: Value| {
-        ContentBlock::ToolCall(ToolCall { id: id.into(), name: name.into(), args })
+        ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
+            id: id.into(),
+            name: name.into(),
+            args,
+        })
     };
     AiMessage {
         content: vec![
@@ -239,6 +244,7 @@ async fn tool_parsers_match_python() {
     // Non-dict arguments are shown with `str()`, as Python's f-string does.
     let mut bad = AiMessage::default();
     bad.content.push(ContentBlock::ToolCall(ToolCall {
+        extras: Default::default(),
         id: "1".into(),
         name: "Joke".into(),
         args: json!("not a dict"),

@@ -72,6 +72,17 @@ pub enum Error {
     /// An operation ran out of time.
     #[error("timed out after {0:?}")]
     Timeout(Duration),
+    /// No streamed chunk arrived in time, `langchain_openai`'s
+    /// `StreamChunkTimeoutError` (a `TimeoutError`). Retryable.
+    #[error("{}", stream_chunk_timeout_message(*timeout, model_name.as_deref(), *chunks_received))]
+    StreamChunkTimeout {
+        /// `timeout_s`.
+        timeout: Duration,
+        /// The model, when known.
+        model_name: Option<String>,
+        /// Chunks received before the stall.
+        chunks_received: u64,
+    },
     /// A safety limit was reached.
     #[error("limit exceeded: {0}")]
     LimitExceeded(String),
@@ -191,6 +202,27 @@ impl TimeoutKind {
 }
 
 /// Python's message of `NodeTimeoutError`.
+fn stream_chunk_timeout_message(
+    timeout: Duration,
+    model_name: Option<&str>,
+    chunks_received: u64,
+) -> String {
+    let mut context = Vec::new();
+    if let Some(model) = model_name.filter(|m| !m.is_empty()) {
+        context.push(format!("model={model}"));
+    }
+    context.push(format!("chunks_received={chunks_received}"));
+    format!(
+        "No streaming chunk received for {:.1}s ({}). The connection may be alive at the TCP \
+         layer but is not producing content. Tune or disable via the `stream_chunk_timeout` \
+         constructor kwarg (set to None or 0 to disable) or the \
+         `LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S` env var. See also `http_socket_options` for \
+         the kernel-level TCP timeout that catches dead TCP peers.",
+        timeout.as_secs_f64(),
+        context.join(", ")
+    )
+}
+
 fn node_timeout_message(
     node: &str,
     elapsed: Duration,
@@ -412,7 +444,10 @@ impl Error {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Provider { retryable, .. } | Self::Transport { retryable, .. } => *retryable,
-            Self::Timeout(_) | Self::NodeTimeout { .. } | Self::IncompleteStream { .. } => true,
+            Self::Timeout(_)
+            | Self::StreamChunkTimeout { .. }
+            | Self::NodeTimeout { .. }
+            | Self::IncompleteStream { .. } => true,
             _ => false,
         }
     }

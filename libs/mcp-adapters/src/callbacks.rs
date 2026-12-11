@@ -241,6 +241,9 @@ pub(crate) struct Handler {
     pub(crate) list_roots: Option<Arc<dyn ListRootsCallback>>,
     pub(crate) context: CallbackContext,
     pub(crate) routes: SharedRoutes,
+    /// The response cache of a FastMCP client, whose list entries a
+    /// list-changed notification evicts.
+    pub(crate) cache: Option<Arc<crate::cache::ResponseCache>>,
 }
 
 impl Handler {
@@ -281,6 +284,7 @@ impl Handler {
             list_roots: options.list_roots_callback.clone(),
             context,
             routes: SharedRoutes::default(),
+            cache: None,
         }
     }
 }
@@ -347,6 +351,13 @@ impl ClientHandler for Handler {
     ) {
         if let Some(callback) = &self.callbacks.on_logging_message {
             callback.on_logging_message(params, &self.context).await;
+        }
+    }
+
+    /// FastMCP's `_evicting_message_handler`: the cached tool list goes.
+    async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+        if let Some(cache) = &self.cache {
+            cache.evict_method("tools/list");
         }
     }
 

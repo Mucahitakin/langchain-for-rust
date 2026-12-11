@@ -34,7 +34,12 @@ fn echo() -> FnTool {
 }
 
 fn calls_echo() -> Result<AiMessage> {
-    let call = ToolCall { id: "1".into(), name: "echo".into(), args: json!({"text": "x"}) };
+    let call = ToolCall {
+        extras: Default::default(),
+        id: "1".into(),
+        name: "echo".into(),
+        args: json!({"text": "x"}),
+    };
     Ok(AiMessage { content: vec![ContentBlock::ToolCall(call)], ..Default::default() })
 }
 

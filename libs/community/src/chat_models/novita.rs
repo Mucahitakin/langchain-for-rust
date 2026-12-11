@@ -25,6 +25,9 @@ const BASE_URL: &str = "https://api.novita.ai/openai";
 
 const COMPAT: Compatibility = Compatibility {
     provider: "novita",
+    // No Python integration exists; LangChain.js `ChatNovitaAI` writes
+    // `JSON.stringify(args)`.
+    tool_call_arguments: langchain_openai::ToolCallArguments::Compact,
     legacy_max_tokens: true,
     stream_usage_option: false,
     native_structured_output: false,

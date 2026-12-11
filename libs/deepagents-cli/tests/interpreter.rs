@@ -373,6 +373,7 @@ fn sandbox_and_settings_are_checked() {
 fn call(name: &str, args: Value) -> langchain::Result<AiMessage> {
     Ok(AiMessage {
         content: vec![ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
             id: "c0".into(),
             name: name.into(),
             args,

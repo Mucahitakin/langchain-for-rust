@@ -30,7 +30,12 @@ fn screenshot() -> FnTool {
 }
 
 fn call() -> Message {
-    let call = ToolCall { id: "1".into(), name: "screenshot".into(), args: json!({}) };
+    let call = ToolCall {
+        extras: Default::default(),
+        id: "1".into(),
+        name: "screenshot".into(),
+        args: json!({}),
+    };
     Message::Ai(AiMessage { content: vec![ContentBlock::ToolCall(call)], ..AiMessage::default() })
 }
 

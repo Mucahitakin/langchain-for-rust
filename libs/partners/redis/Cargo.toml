@@ -1,6 +1,6 @@
 [package]
 name = "langchain-redis"
-description = "Redis vector store (RediSearch), chat message history, byte store and model cache."
+description = "Redis vector store (RediSearch), chat message history, byte store, model cache and semantic cache."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ async-trait.workspace = true
 fastrand.workspace = true
 futures.workspace = true
 langchain-core.workspace = true
+md-5 = "0.11"
 # Async connections with automatic reconnects; TLS (`rediss://`) through
 # rustls with the operating system's roots, or Mozilla's when it has none.
 redis = { version = "1.8", default-features = false, features = [
@@ -24,6 +25,7 @@ redis = { version = "1.8", default-features = false, features = [
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
 url.workspace = true
 
 [dev-dependencies]

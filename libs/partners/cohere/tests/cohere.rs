@@ -315,11 +315,13 @@ async fn streams_thinking_plan_and_tool_calls() {
                 data: json!({"type": "tool_plan", "tool_plan": "I will check."}),
             },
             ContentBlock::ToolCall(ToolCall {
+                extras: Default::default(),
                 id: "c0".into(),
                 name: "weather".into(),
                 args: json!({"city": "Oslo"}),
             }),
             ContentBlock::ToolCall(ToolCall {
+                extras: Default::default(),
                 id: "c1".into(),
                 name: "weather".into(),
                 args: json!({}),

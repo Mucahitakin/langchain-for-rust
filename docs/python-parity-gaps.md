@@ -2,7 +2,7 @@
 
 Kaynak: docs.langchain.com Python sayfaları (LangChain ~65, LangGraph 37, Deep Agents ~20 sayfa,
 entegrasyon kategori indeksleri) ve reference.langchain.com. Her madde kodda doğrulandı, README'ye
-güvenilmedi. Kapsam dışı: LangSmith, Agent Server/Studio, frontend (`useStream`), Managed Agents, Bedrock.
+güvenilmedi. Kapsam dışı: LangSmith, Agent Server/Studio, frontend (`useStream`), Managed Agents.
 
 Etiketler: **YOK** = hiç yok, **KISMI** = var ama Python'dan farklı davranıyor.
 
@@ -46,6 +46,32 @@ Etiketler: **YOK** = hiç yok, **KISMI** = var ama Python'dan farklı davranıyo
   alt agent'lar, skills, profiller, `compact_conversation`; QuickJS kod yorumlayıcısı Python'un
   quickjs-rs wasm'ı ve QFGS anlık görüntü biçimiyle; video kare örnekleme; Modal, Vercel, AgentCore,
   Databricks, OpenShell sandbox'ları.
+- **Faz I — tamamlandı.** `langchain-mcp-adapters` (FastMCP istemcisi, oturumlar, yapılandırma,
+  dönüşümler, önbellek), OAuth 2.1 (dinamik istemci kaydı, PKCE, token yenileme), yeni
+  `langchain.mcp.MCPAdapter` (hedefler, `ClientGroup`, `cache_mode`), elicitation'ın interrupt olarak
+  çalışması.
+- **Faz J — tamamlandı.**
+  - OpenAI: Responses API, `include_response_headers`, `stream_chunk_timeout`
+    (`StreamChunkTimeoutError` metni), SDK zaman aşımı/yeniden deneme varsayılanları (`timeout=None`,
+    Retry-After sınırı).
+  - Anthropic: beta özellikleri, `count_tokens`, `ChatAnthropicVertex` (Model Garden davranışı, GPT-2
+    token sayımı `tiktoken` özelliği ile çekirdekte).
+  - Gemini/Vertex: `GeminiSettings`, yerleşik araçlar, grounding, ses, logprobs, `candidate_count=1`,
+    çağrı başına `generation_config`.
+  - Ollama (`think`, seçenekler, stream ile `invoke`, Python literal argüman ayrıştırma) ve Mistral
+    (Python varsayılanları, sha256/base62 araç id'leri, tipli içerik listeleri, tenacity yeniden deneme).
+  - OpenAI uyumlu sağlayıcılarda araç argümanları her paketin `json.dumps` biçimiyle; NVIDIA ve
+    Moonshot ham `tool_calls` geçişi.
+  - Yeni `langchain-aws`: `ChatBedrockConverse`, `ChatBedrock` (InvokeModel, sağlayıcı başına prompt),
+    `BedrockLLM`, `BedrockEmbeddings`, model profilleri, botocore hata metinleri ve legacy yeniden
+    deneme; `init_chat_model("bedrock…")`.
+  - Vektör depoları: trait eklemeleri, Qdrant/Pinecone/Weaviate/MongoDB hibrit arama, eski `PGVector`
+    ve v2 `PGVectorStore`, AlloyDB (bağlayıcı, veritabanı içi embedding), BigQuery, Vertex Feature
+    Store, Cosmos DB NoSQL, FAISS.
+  - Topluluk: LiteLLM, Azure AI Foundry (Entra kimlikleri), NVIDIA, Databricks (OIDC, Azure CLI),
+    Cerebras; yerel embedding (FastEmbed, sentence-transformers ONNX); Unstructured, Google Drive,
+    Excel, e-posta, Outlook yükleyicileri; semantik önbellekler; MongoDB sohbet geçmişi; SQL ve
+    Requests toolkit'leri; TavilyCrawl/Map; Elasticsearch/Wikipedia/MongoDB retriever'ları.
 - **Bağımsız inceleme turu (2026-12) — tamamlandı.** Beş alanın (core, langchain, langgraph,
   deepagents, sağlayıcılar) diff'i Python kaynağıyla satır satır karşılaştırıldı; ~80 bulgu düzeltildi.
   Önemlileri: önbellek anahtarları sıralı JSON ile hesaplanır; `RunConfig::merge` etiketleri Python gibi
@@ -67,6 +93,25 @@ Etiketler: **YOK** = hiç yok, **KISMI** = var ama Python'dan farklı davranıyo
     aboneliği (Codex) girişi yok; Unix'e özgü dosya izni kodu Windows'ta test edilmedi.
   - Toplu `with_retry` her girdiyi ayrı dener (Python başarısızları birlikte yeniden çalıştırır).
   - Azure `base_url` reddedilir; watsonx CPD girişi yok.
+  - Faz I/J:
+    - Python REPL aracı yok; Docling taşınamadı (docling-core ve HF tokenizer gerekir).
+    - LiteLLM yalnız proxy istemcisi olarak var.
+    - Kimlik bilgileri işletim sisteminin şifreli deposunda duran Azure yolları (SharedTokenCache,
+      VSCode, WAM broker) ve Databricks `runtime` yöntemleri yok.
+    - Unstructured yükleyicilerinde NLTK cümle/sözcük türü analizi yerine sezgisel kurallar var;
+      `partition_html` sadeleştirilmiş; dil `["eng"]` sabit.
+    - Yerel embedding'ler yalnız ONNX ile çalışır (torch yok).
+    - Python'un `float('nan')`/`Infinity` içeren JSON'u `null` olarak okunur.
+    - Önbellek `llm_string`'i Python'la paylaşmak için `with_llm_string` gerekir.
+    - Bedrock: başka sağlayıcıların reasoning blokları Anthropic/OpenAI dönüşümünde atılır (Python
+      gönderir, API reddeder); boş liste içerik boş metinden ayırt edilemez; Guardrail trace `true`
+      "enabled" olarak gönderilir.
+    - Pinecone `get_by_ids` Python'da olmayan bir ektir.
+    - PGVector v2 metadata'sı `to_jsonb` ile okunur (tarihler ISO metni); AlloyDB eşzamanlı
+      bağlayıcının metadata exchange yolu kullanılmaz (asyncpg yolu).
+    - Cosmos DB V1 hash container'larında batch oturum token'ı gönderilmez.
+    - Python'da istisna veren bir yol (ChatBedrock'ta Anthropic dışı modelle stream) Rust'ta da
+      aynı `UnboundLocalError` metniyle hata verir.
 - **Faz A/B sırasında bulunan farklar — çözüldü:** araç hataları Python gibi çalışmayı durdurur
   (yalnız şemaya uymayan argüman ve bilinmeyen araç mesaj olur; `ToolError`/`ToolRetry` yakalar;
   LangGraph `ToolNode` varsayılanı da aynı); yalnız geçersiz çağrı içeren yanıt çalışmayı bitirir ve

@@ -5,8 +5,11 @@ use langchain_core::language_models::{
     ModelProfile, StructuredOutputMethod, StructuredOutputStyle, StructuredToolChoice,
 };
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Result};
-use langchain_google_genai::gemini::{GeminiRequest, GeminiResponse, GeminiStreamDecoder};
+use langchain_google_genai::gemini::{
+    GeminiRequest, GeminiResponse, GeminiSettings, GeminiStreamDecoder,
+};
 use langchain_http::{HttpClient, HttpConfig, chunk_stream, decode_sse};
+use serde_json::{Map, Value};
 
 use crate::{GoogleCredentials, PROVIDER, Target, endpoint, profiles};
 
@@ -25,6 +28,9 @@ pub struct ChatVertexAi {
     resource: String,
     /// The profile set with `with_profile`.
     profile: Option<ModelProfile>,
+    thinking_budget: Option<i64>,
+    include_thoughts: Option<bool>,
+    settings: GeminiSettings,
 }
 
 impl ChatVertexAi {
@@ -63,7 +69,15 @@ impl ChatVertexAi {
     }
 
     fn from_target(target: Target) -> Self {
-        Self { http: target.http, model: target.model, resource: target.resource, profile: None }
+        Self {
+            http: target.http,
+            model: target.model,
+            resource: target.resource,
+            profile: None,
+            thinking_budget: None,
+            include_thoughts: None,
+            settings: GeminiSettings::default(),
+        }
     }
 
     /// Replaces the model's [profile](ChatModel::profile), LangChain's
@@ -73,6 +87,83 @@ impl ChatVertexAi {
     pub fn with_profile(mut self, profile: ModelProfile) -> Self {
         self.profile = Some(profile);
         self
+    }
+
+    /// Sets how many tokens the model may think with, LangChain's
+    /// `thinking_budget` (`0` turns thinking off where the model allows it).
+    #[must_use]
+    pub fn with_thinking_budget(mut self, budget: i64) -> Self {
+        self.thinking_budget = Some(budget);
+        self
+    }
+
+    /// Whether replies include the model's thought summaries, LangChain's
+    /// `include_thoughts`.
+    #[must_use]
+    pub fn with_include_thoughts(mut self, include: bool) -> Self {
+        self.include_thoughts = Some(include);
+        self
+    }
+
+    /// Sets the generation settings beyond those of a request, such as
+    /// `top_k`, `seed`, safety settings, labels, cached content or built-in
+    /// tools (`google_search`, `google_search_retrieval`, `code_execution`,
+    /// `retrieval`); see [`GeminiSettings`]. Per-call values go in the
+    /// request's provider options under `"google_vertexai"`. As in
+    /// `ChatVertexAI`, all tools are sent as one tool object, and a cache
+    /// name that is not a resource name gets this model's project and
+    /// location.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`](langchain_core::Error::InvalidInput) for a
+    /// value out of range, with LangChain's message.
+    pub fn with_settings(mut self, mut settings: GeminiSettings) -> Result<Self> {
+        settings.validate()?;
+        // LangChain's `_build_model_kwargs` moves an unknown constructor
+        // argument to `model_kwargs`, which it never sends for this one.
+        if settings.generation_config.take().is_some() {
+            tracing::warn!(
+                "WARNING! generation_config is not default parameter.\n                \
+                 generation_config was transferred to model_kwargs.\n                Please \
+                 confirm that generation_config is what you intended."
+            );
+        }
+        self.settings = settings;
+        Ok(self)
+    }
+
+    /// LangChain's `_prepare_request_gemini`.
+    fn body<'a>(&self, request: &'a ChatRequest) -> Result<GeminiRequest<'a>> {
+        let settings = self.settings.for_request(request, PROVIDER)?;
+        let mut body = GeminiRequest::new(request, PROVIDER)?
+            .with_settings(&settings, &self.model, true)?
+            .with_single_tool();
+        let mut thinking = Map::new();
+        if let Some(budget) = self.thinking_budget {
+            thinking.insert("thinkingBudget".into(), budget.into());
+        }
+        if let Some(include) = self.include_thoughts {
+            thinking.insert("includeThoughts".into(), include.into());
+        }
+        if !thinking.is_empty() {
+            body = body.with_thinking_config(Value::Object(thinking));
+        }
+        // `projects/{p}/locations/{l}`, from the model's resource path.
+        let scope = self
+            .resource
+            .trim_start_matches('/')
+            .split("/publishers/")
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        Ok(body.map_cached_content(|name| {
+            if name.starts_with("projects/") || name.contains("/cachedContents/") {
+                name
+            } else {
+                format!("{scope}/cachedContents/{name}")
+            }
+        }))
     }
 }
 
@@ -113,15 +204,20 @@ impl ChatModel for ChatVertexAi {
 
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
         let path = format!("{}:generateContent", self.resource);
-        let body = GeminiRequest::new(request, PROVIDER)?;
+        let body = self.body(request)?;
+        let top = self.settings.for_request(request, PROVIDER)?.logprobs_top();
         let response: GeminiResponse = self.http.post_json(&path, &body).await?;
-        response.into_message(PROVIDER)
+        response.into_message_with_logprobs(PROVIDER, top, true)
     }
 
     async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
         let path = format!("{}:streamGenerateContent?alt=sse", self.resource);
-        let bytes = self.http.post_stream(&path, &GeminiRequest::new(request, PROVIDER)?).await?;
+        // `_prepare_params(stream=True)` drops `candidate_count`.
+        let body = self.body(request)?.without_candidate_count();
+        let bytes = self.http.post_stream(&path, &body).await?;
         let max = self.http.max_response_bytes();
-        Ok(chunk_stream(decode_sse(bytes, max), GeminiStreamDecoder::new(PROVIDER, max)))
+        let top = self.settings.for_request(request, PROVIDER)?.logprobs_top();
+        let decoder = GeminiStreamDecoder::new(PROVIDER, max).with_vertex_logprobs(top);
+        Ok(chunk_stream(decode_sse(bytes, max), decoder))
     }
 }

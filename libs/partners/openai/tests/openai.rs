@@ -40,7 +40,12 @@ async fn sends_a_tool_conversation() {
                   "prompt_tokens_details": {"cached_tokens": 4}}
     })))
     .await;
-    let call = ToolCall { id: "c".into(), name: "t".into(), args: json!({"y": 2}) };
+    let call = ToolCall {
+        extras: Default::default(),
+        id: "c".into(),
+        name: "t".into(),
+        args: json!({"y": 2}),
+    };
     let mut request = ChatRequest::new(vec![
         Message::system("s"),
         Message::human("h"),
@@ -85,8 +90,9 @@ async fn sends_a_tool_conversation() {
                 {"role": "user", "content": "h"},
                 {"role": "assistant", "content": null, "tool_calls": [
                     {"id": "c", "type": "function",
-                     "function": {"name": "t", "arguments": "{\"y\":2}"}}]},
-                {"role": "tool", "content": "Error: no", "tool_call_id": "c"}
+                     // `json.dumps(args, ensure_ascii=False)`.
+                     "function": {"name": "t", "arguments": "{\"y\": 2}"}}]},
+                {"role": "tool", "content": "no", "tool_call_id": "c"}
             ],
             "tools": [{"type": "function", "function":
                 {"name": "t", "description": "d", "parameters": {"type": "object"}}}],
@@ -268,7 +274,8 @@ async fn sends_message_names_but_never_artifacts() {
         "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]
     })))
     .await;
-    let call = ToolCall { id: "c".into(), name: "t".into(), args: json!({}) };
+    let call =
+        ToolCall { extras: Default::default(), id: "c".into(), name: "t".into(), args: json!({}) };
     let reply = AiMessage {
         content: vec![ContentBlock::ToolCall(call)],
         name: Some("agent".into()),
@@ -308,4 +315,102 @@ fn embeddings_refuse_own_fields_with_pythons_message() {
         message,
         "Parameters {'input'} should be specified explicitly. Instead they were passed in as part of `model_kwargs` parameter."
     );
+}
+
+#[tokio::test]
+async fn a_stream_that_does_not_open_in_time_fails_like_stream_chunk_timeout() {
+    let reply = sse(&[delta(json!({"content": "x"}), Some("stop"))], true)
+        .set_delay(std::time::Duration::from_millis(1500));
+    let (_server, model) = serve(reply).await;
+    let model = model.with_stream_chunk_timeout(Some(0.2));
+    let request = ChatRequest::new(vec![Message::human("h")]);
+    let error = match model.stream(&request).await {
+        Ok(_) => panic!("the stream opened"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, Error::StreamChunkTimeout { chunks_received: 0, .. }), "{error:?}");
+    assert!(
+        error.to_string().starts_with(
+            "No streaming chunk received for 0.2s (model=m, chunks_received=0). The connection \
+             may be alive at the TCP layer"
+        ),
+        "{error}"
+    );
+    // `None` (or `0`) turns it off.
+    let (_server, model) = serve(
+        sse(&[delta(json!({"content": "x"}), Some("stop"))], true)
+            .set_delay(std::time::Duration::from_millis(300)),
+    )
+    .await;
+    let model = model.with_stream_chunk_timeout(Some(0.1)).with_stream_chunk_timeout(None);
+    let reply = collect_stream(model.stream(&request).await.unwrap()).await.unwrap();
+    assert_eq!(reply.text(), "x");
+}
+
+#[tokio::test]
+async fn raw_tool_calls_are_kept_and_sent_back_as_the_server_gave_them() {
+    let server = MockServer::start().await;
+    let raw = json!([{"id": "a", "type": "function", "index": 0,
+                      "function": {"name": "t", "arguments": "{ \"x\" :1}"}}]);
+    Mock::given(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "r", "model": "m",
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                         "message": {"role": "assistant", "content": null, "tool_calls": raw}}]
+        })))
+        .mount(&server)
+        .await;
+    let compat = langchain_openai::Compatibility {
+        provider: "nvidia",
+        raw_tool_calls: true,
+        ..langchain_openai::Compatibility::openai()
+    };
+    let model =
+        ChatOpenAi::compatible("m", &"k".into(), HttpConfig::new(server.uri()), compat).unwrap();
+    let reply = model.generate(&ChatRequest::new(vec![Message::human("h")])).await.unwrap();
+    assert_eq!(reply.additional_kwargs["tool_calls"], raw);
+    assert_eq!(reply.tool_calls().count(), 1);
+    // Sent back from `additional_kwargs` alone.
+    let mut without_kwargs = reply.clone();
+    without_kwargs.additional_kwargs.clear();
+    let messages = vec![Message::human("h"), Message::Ai(reply), Message::Ai(without_kwargs)];
+    model.generate(&ChatRequest::new(messages)).await.unwrap();
+    let body: Value = server.received_requests().await.unwrap()[1].body_json().unwrap();
+    assert_eq!(body["messages"][1]["tool_calls"], raw);
+    assert_eq!(body["messages"][1]["content"], Value::Null);
+    assert!(body["messages"][2].get("tool_calls").is_none());
+}
+
+#[tokio::test]
+async fn a_stall_between_events_fails_even_while_keepalives_arrive() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = vec![0u8; 65536];
+        let _ = socket.read(&mut request).await.unwrap();
+        let chunk = |text: &str| format!("{:x}\r\n{text}\r\n", text.len());
+        let first = format!("data: {}\n\n", delta(json!({"content": "x"}), None));
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                    transfer-encoding: chunked\r\n\r\n";
+        socket.write_all(format!("{head}{}", chunk(&first)).as_bytes()).await.unwrap();
+        // Comments only: the SDK's parser never yields them as chunks.
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if socket.write_all(chunk(": keepalive\n\n").as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    });
+    let model =
+        ChatOpenAi::with_config("m", &"k".into(), HttpConfig::new(format!("http://{address}")))
+            .unwrap()
+            .with_stream_chunk_timeout(Some(0.3));
+    let started = std::time::Instant::now();
+    let stream = model.stream(&ChatRequest::new(vec![Message::human("h")])).await.unwrap();
+    let results: Vec<_> = stream.collect().await;
+    let error = results.into_iter().find_map(Result::err).unwrap();
+    assert!(matches!(error, Error::StreamChunkTimeout { chunks_received: 1, .. }), "{error:?}");
+    assert!(started.elapsed() < std::time::Duration::from_millis(1500));
 }

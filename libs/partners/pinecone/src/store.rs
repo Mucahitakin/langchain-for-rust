@@ -5,7 +5,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use langchain_core::vectorstores::{Filter, ScoredDocument};
+use langchain_core::vectorstores::{
+    Filter, ScoredDocument, ScoredVector, VectorCandidates, maximal_marginal_relevance,
+};
 use langchain_core::{Document, Embeddings, Error, Result, SecretString, VectorStore};
 use langchain_http::{HttpClient, HttpConfig};
 use serde::de::IgnoredAny;
@@ -53,12 +55,49 @@ pub struct PineconeVectorStore {
     namespace: String,
     text_key: String,
     metadata_filter: Option<Value>,
+    distance: DistanceStrategy,
+    sparse: Option<Arc<dyn SparseEmbeddings>>,
+}
+
+/// The index metric, langchain-pinecone's `distance_strategy`; it picks
+/// the relevance score function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DistanceStrategy {
+    /// Cosine (the default): relevance `(s + 1) / 2`.
+    #[default]
+    Cosine,
+    /// Dot product: LangChain's inner product relevance.
+    MaxInnerProduct,
+    /// Euclidean distance: LangChain's Euclidean relevance.
+    EuclideanDistance,
+}
+
+/// A sparse vector, Pinecone's `SparseValues`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SparseValues {
+    /// Indices of the non-zero entries.
+    pub indices: Vec<u32>,
+    /// Their values.
+    pub values: Vec<f32>,
+}
+
+/// Sparse embeddings for [`PineconeVectorStore::with_sparse_embeddings`],
+/// the interface of langchain-pinecone's `PineconeSparseEmbeddings`.
+#[async_trait]
+pub trait SparseEmbeddings: Send + Sync {
+    /// Embeds documents to store.
+    async fn embed_documents(&self, texts: &[String]) -> Result<Vec<SparseValues>>;
+    /// Embeds a query.
+    async fn embed_query(&self, text: &str) -> Result<SparseValues>;
 }
 
 #[derive(Serialize)]
 struct Record<'a> {
     id: &'a str,
+    #[serde(skip_serializing_if = "<[f32]>::is_empty")]
     values: &'a [f32],
+    #[serde(rename = "sparseValues", skip_serializing_if = "Option::is_none")]
+    sparse_values: Option<&'a SparseValues>,
     metadata: &'a Map<String, Value>,
 }
 
@@ -72,7 +111,10 @@ struct UpsertRequest<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct QueryRequest<'a> {
-    vector: &'a [f32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vector: Option<&'a [f32]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sparse_vector: Option<&'a SparseValues>,
     top_k: usize,
     #[serde(skip_serializing_if = "str::is_empty")]
     namespace: &'a str,
@@ -91,9 +133,20 @@ struct QueryResponse {
 #[derive(Deserialize)]
 struct Match {
     id: String,
+    #[serde(default)]
     score: f32,
     #[serde(default)]
+    values: Vec<f32>,
+    #[serde(default, rename = "sparseValues")]
+    sparse_values: Option<SparseValues>,
+    #[serde(default)]
     metadata: Option<Map<String, Value>>,
+}
+
+#[derive(Deserialize)]
+struct FetchResponse {
+    #[serde(default)]
+    vectors: Map<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -143,6 +196,8 @@ impl PineconeVectorStore {
             namespace: String::new(),
             text_key: DEFAULT_TEXT_KEY.to_owned(),
             metadata_filter: None,
+            distance: DistanceStrategy::default(),
+            sparse: None,
         })
     }
 
@@ -237,6 +292,24 @@ impl PineconeVectorStore {
         self
     }
 
+    /// `distance_strategy`: the index metric, for relevance scores.
+    #[must_use]
+    pub fn with_distance_strategy(mut self, distance: DistanceStrategy) -> Self {
+        self.distance = distance;
+        self
+    }
+
+    /// Makes this a store for a sparse index, langchain-pinecone's
+    /// `PineconeSparseVectorStore`: records carry `sparse_values` from these
+    /// embeddings instead of dense `values`, queries send `sparse_vector`,
+    /// and maximal marginal relevance compares sparse vectors. The dense
+    /// embeddings are then unused.
+    #[must_use]
+    pub fn with_sparse_embeddings(mut self, sparse: Arc<dyn SparseEmbeddings>) -> Self {
+        self.sparse = Some(sparse);
+        self
+    }
+
     /// Stores documents with vectors computed elsewhere, returning their ids.
     /// Every document and vector is checked before anything is sent; a
     /// failure partway through a multi-request upsert can still leave the
@@ -264,31 +337,56 @@ impl PineconeVectorStore {
         k: usize,
         filter: Option<&Filter>,
     ) -> Result<Vec<ScoredDocument>> {
+        check_vector(vector)?;
+        let hits = self.query(QueryVector::Dense(vector), k, filter, None, false).await?;
+        Ok(hits.into_iter().map(|(hit, _)| hit).collect())
+    }
+
+    /// Runs one query. Matches without the text key are skipped, as
+    /// langchain-pinecone skips them with a warning.
+    async fn query(
+        &self,
+        vector: QueryVector<'_>,
+        k: usize,
+        filter: Option<&Filter>,
+        native: Option<&Value>,
+        include_values: bool,
+    ) -> Result<Vec<(ScoredDocument, Match)>> {
         if k == 0 {
             return Ok(Vec::new());
         }
-        check_vector(vector)?;
         let top_k = if filter.is_some() { k.saturating_mul(OVERFETCH) } else { k };
+        let (vector, sparse_vector) = match vector {
+            QueryVector::Dense(v) => (Some(v), None),
+            QueryVector::Sparse(v) => (None, Some(v)),
+        };
         let body = QueryRequest {
             vector,
+            sparse_vector,
             top_k: top_k.min(MAX_TOP_K),
             namespace: &self.namespace,
-            filter: self.metadata_filter.as_ref(),
+            filter: native.or(self.metadata_filter.as_ref()),
             include_metadata: true,
-            include_values: false,
+            include_values,
         };
         let response: QueryResponse = self.post("/query", &body).await?;
-        let mut hits: Vec<ScoredDocument> = response
+        let mut hits: Vec<(ScoredDocument, Match)> = response
             .matches
             .into_iter()
-            .map(|m| ScoredDocument {
-                document: from_pinecone(m.id, m.metadata.unwrap_or_default(), &self.text_key),
-                score: m.score,
+            .filter(|m| m.metadata.as_ref().is_some_and(|md| md.contains_key(&self.text_key)))
+            .map(|mut m| {
+                let metadata = m.metadata.take().unwrap_or_default();
+                let document = from_pinecone(m.id.clone(), metadata, &self.text_key);
+                (ScoredDocument { document, score: m.score }, m)
             })
-            .filter(|hit| filter.is_none_or(|keep| keep(&hit.document)))
+            .filter(|(hit, _)| filter.is_none_or(|keep| keep(&hit.document)))
             .collect();
         hits.truncate(k);
         Ok(hits)
+    }
+
+    fn sparse(&self) -> Option<&Arc<dyn SparseEmbeddings>> {
+        self.sparse.as_ref()
     }
 
     /// Assigns ids and converts metadata, failing before any network call.
@@ -329,13 +427,44 @@ impl PineconeVectorStore {
         let records: Vec<Record<'_>> = prepared
             .iter()
             .zip(vectors)
-            .map(|((id, metadata), values)| Record { id, values, metadata })
+            .map(|((id, metadata), values)| Record { id, values, sparse_values: None, metadata })
             .collect();
-        for range in self.batches(&records)? {
+        self.send_records(&records).await?;
+        Ok(prepared.into_iter().map(|(id, _)| id).collect())
+    }
+
+    async fn upsert_sparse(
+        &self,
+        prepared: Vec<(String, Map<String, Value>)>,
+        vectors: &[SparseValues],
+    ) -> Result<Vec<String>> {
+        if prepared.len() != vectors.len() {
+            return Err(Error::Parse(format!(
+                "the sparse embeddings returned {} vectors for {} documents",
+                vectors.len(),
+                prepared.len()
+            )));
+        }
+        let records: Vec<Record<'_>> = prepared
+            .iter()
+            .zip(vectors)
+            .map(|((id, metadata), sparse)| Record {
+                id,
+                values: &[],
+                sparse_values: Some(sparse),
+                metadata,
+            })
+            .collect();
+        self.send_records(&records).await?;
+        Ok(prepared.into_iter().map(|(id, _)| id).collect())
+    }
+
+    async fn send_records(&self, records: &[Record<'_>]) -> Result<()> {
+        for range in self.batches(records)? {
             let body = UpsertRequest { vectors: &records[range], namespace: &self.namespace };
             let _: IgnoredAny = self.post("/vectors/upsert", &body).await?;
         }
-        Ok(prepared.into_iter().map(|(id, _)| id).collect())
+        Ok(())
     }
 
     /// Splits records so each request stays under Pinecone's count and size
@@ -384,8 +513,160 @@ impl VectorStore for PineconeVectorStore {
         // Validate first so bad metadata does not cost an embedding call.
         let prepared = self.prepare(&documents)?;
         let texts: Vec<String> = documents.into_iter().map(|d| d.page_content).collect();
+        if let Some(sparse) = self.sparse() {
+            let vectors = sparse.embed_documents(&texts).await?;
+            return self.upsert_sparse(prepared, &vectors).await;
+        }
         let vectors = self.embeddings.embed_documents(&texts).await?;
         self.upsert(prepared, &vectors).await
+    }
+
+    /// Fetches the records with `GET /vectors/fetch`. langchain-pinecone
+    /// itself leaves `get_by_ids` unimplemented; this reads the same
+    /// records its searches return.
+    async fn get_by_ids(&self, ids: &[String]) -> Result<Vec<Document>> {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).filter(|id| is_valid_id(id)).collect();
+        let mut out = Vec::new();
+        for chunk in ids.chunks(MAX_BATCH_VECTORS) {
+            let mut query: Vec<(&str, &str)> = chunk.iter().map(|id| ("ids", *id)).collect();
+            if !self.namespace.is_empty() {
+                query.push(("namespace", &self.namespace));
+            }
+            let path = format!("/vectors/fetch?{}", encode_query(&query));
+            let response: FetchResponse = self.http.get_json(&path).await.map_err(readable)?;
+            let mut found = response.vectors;
+            for id in chunk {
+                if let Some(record) = found.remove(*id) {
+                    let metadata = match record.get("metadata") {
+                        Some(Value::Object(m)) => m.clone(),
+                        _ => Map::new(),
+                    };
+                    out.push(from_pinecone((*id).to_owned(), metadata, &self.text_key));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn similarity_search_by_vector(
+        &self,
+        embedding: &[f32],
+        k: usize,
+        filter: Option<&Filter>,
+    ) -> Result<Vec<ScoredDocument>> {
+        self.search_by_vector(embedding, k, filter).await
+    }
+
+    /// `filter` is a Pinecone metadata filter, such as
+    /// `{"genre": {"$eq": "drama"}}`, used instead of the store's own.
+    async fn similarity_search_with_native_filter(
+        &self,
+        query: &str,
+        k: usize,
+        filter: &Value,
+    ) -> Result<Vec<ScoredDocument>> {
+        let hits = if let Some(sparse) = self.sparse() {
+            let vector = sparse.embed_query(query).await?;
+            self.query(QueryVector::Sparse(&vector), k, None, Some(filter), false).await?
+        } else {
+            let vector = self.embeddings.embed_query(query).await?;
+            check_vector(&vector)?;
+            self.query(QueryVector::Dense(&vector), k, None, Some(filter), false).await?
+        };
+        Ok(hits.into_iter().map(|(hit, _)| hit).collect())
+    }
+
+    fn relevance_score(&self, score: f32) -> f32 {
+        match self.distance {
+            DistanceStrategy::Cosine => (score + 1.0) / 2.0,
+            DistanceStrategy::MaxInnerProduct => {
+                if score > 0.0 {
+                    1.0 - score
+                } else {
+                    -score
+                }
+            }
+            DistanceStrategy::EuclideanDistance => 1.0 - score / std::f32::consts::SQRT_2,
+        }
+    }
+
+    async fn similarity_search_with_vectors(
+        &self,
+        query: &str,
+        k: usize,
+        filter: Option<&Filter>,
+    ) -> Result<VectorCandidates> {
+        let query_vector = self.embeddings.embed_query(query).await?;
+        check_vector(&query_vector)?;
+        let hits = self.query(QueryVector::Dense(&query_vector), k, filter, None, true).await?;
+        let hits = hits
+            .into_iter()
+            .map(|(hit, m)| ScoredVector {
+                document: hit.document,
+                score: hit.score,
+                vector: m.values,
+            })
+            .collect();
+        Ok(VectorCandidates { query_vector, hits })
+    }
+
+    /// As langchain-pinecone: `fetch_k` matches with their values, then
+    /// maximal marginal relevance. For a sparse store, its
+    /// `sparse_maximal_marginal_relevance` over the sparse values.
+    async fn max_marginal_relevance_search(
+        &self,
+        query: &str,
+        k: usize,
+        fetch_k: usize,
+        lambda: f32,
+        filter: Option<&Filter>,
+    ) -> Result<Vec<ScoredDocument>> {
+        if !(0.0..=1.0).contains(&lambda) {
+            return Err(Error::InvalidInput("lambda must be between 0 and 1".into()));
+        }
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(sparse) = self.sparse() {
+            let vector = sparse.embed_query(query).await?;
+            let hits =
+                self.query(QueryVector::Sparse(&vector), fetch_k, filter, None, true).await?;
+            let dense: Vec<Vec<f32>> = {
+                let width = hits
+                    .iter()
+                    .filter_map(|(_, m)| m.sparse_values.as_ref())
+                    .chain(std::iter::once(&vector))
+                    .flat_map(|v| v.indices.iter().copied())
+                    .max()
+                    .map_or(0, |m| m as usize + 1);
+                let densify = |v: &SparseValues| {
+                    let mut out = vec![0.0; width];
+                    for (&i, &x) in v.indices.iter().zip(&v.values) {
+                        out[i as usize] = x;
+                    }
+                    out
+                };
+                std::iter::once(densify(&vector))
+                    .chain(hits.iter().map(|(_, m)| {
+                        m.sparse_values.as_ref().map_or_else(|| vec![0.0; width], densify)
+                    }))
+                    .collect()
+            };
+            let picks = maximal_marginal_relevance(&dense[0], &dense[1..], k, lambda);
+            let mut hits: Vec<Option<ScoredDocument>> =
+                hits.into_iter().map(|(hit, _)| Some(hit)).collect();
+            return Ok(picks.into_iter().filter_map(|i| hits.get_mut(i)?.take()).collect());
+        }
+        // `top_k=fetch_k`: with `k > fetch_k` at most `fetch_k` come back.
+        let candidates = self.similarity_search_with_vectors(query, fetch_k, filter).await?;
+        let vectors: Vec<&[f32]> = candidates.hits.iter().map(|h| h.vector.as_slice()).collect();
+        let picks = maximal_marginal_relevance(&candidates.query_vector, &vectors, k, lambda);
+        let mut hits: Vec<Option<ScoredVector>> = candidates.hits.into_iter().map(Some).collect();
+        Ok(picks
+            .into_iter()
+            .filter_map(|i| hits.get_mut(i)?.take())
+            .map(|h| ScoredDocument { document: h.document, score: h.score })
+            .collect())
     }
 
     async fn delete(&self, ids: &[String]) -> Result<()> {
@@ -407,9 +688,29 @@ impl VectorStore for PineconeVectorStore {
         if k == 0 {
             return Ok(Vec::new());
         }
+        if let Some(sparse) = self.sparse() {
+            let vector = sparse.embed_query(query).await?;
+            let hits = self.query(QueryVector::Sparse(&vector), k, filter, None, false).await?;
+            return Ok(hits.into_iter().map(|(hit, _)| hit).collect());
+        }
         let vector = self.embeddings.embed_query(query).await?;
         self.search_by_vector(&vector, k, filter).await
     }
+}
+
+/// The vector of one query.
+enum QueryVector<'a> {
+    Dense(&'a [f32]),
+    Sparse(&'a SparseValues),
+}
+
+/// Percent-encodes query pairs.
+fn encode_query(pairs: &[(&str, &str)]) -> String {
+    let mut url = Url::parse("http://x/").map(|mut u| {
+        u.query_pairs_mut().extend_pairs(pairs);
+        u
+    });
+    url.as_mut().ok().and_then(|u| u.query().map(str::to_owned)).unwrap_or_default()
 }
 
 /// Turns a bare host into a URL and rejects anything but a host and port.

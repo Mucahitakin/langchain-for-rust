@@ -61,7 +61,27 @@ pub struct ChatOpenRouter(ChatOpenAi);
 impl ChatOpenRouter {
     /// Creates a model with default settings.
     pub fn new(model: impl Into<String>, api_key: &SecretString) -> Result<Self> {
-        Self::with_config(model, api_key, HttpConfig::new(BASE_URL))
+        Self::with_config(model, api_key, Self::http_config(BASE_URL, 2))
+    }
+
+    /// The client settings of `ChatOpenRouter(max_retries=...)`: `httpx`'s
+    /// 5-second default timeouts (no `timeout_ms`), and the `openrouter`
+    /// SDK's retries of transport failures, timeouts and `5xx` statuses
+    /// until `max_retries * 150` seconds have passed. With `0`,
+    /// LangChain passes no `retry_config` and the SDK's own default (an
+    /// hour) applies.
+    pub fn http_config(base_url: impl Into<String>, max_retries: u32) -> HttpConfig {
+        let budget = if max_retries == 0 { 3_600 } else { u64::from(max_retries) * 150 };
+        let five = std::time::Duration::from_secs(5);
+        HttpConfig {
+            timeout: five,
+            connect_timeout: five,
+            stream_idle_timeout: five,
+            retry: langchain_core::utils::RetryPolicy::speakeasy_sdk(
+                std::time::Duration::from_secs(budget),
+            ),
+            ..HttpConfig::new(base_url)
+        }
     }
 
     /// Creates a model with the key from `OPENROUTER_API_KEY`.
@@ -159,5 +179,23 @@ impl ChatModel for ChatOpenRouter {
 
     async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
         self.0.stream(request).await
+    }
+}
+
+#[cfg(test)]
+mod http_config_tests {
+    use std::time::Duration;
+
+    use super::ChatOpenRouter;
+
+    #[test]
+    fn uses_the_openrouter_sdk_settings() {
+        let config = ChatOpenRouter::http_config("https://openrouter.ai/api/v1", 2);
+        assert_eq!(config.timeout, Duration::from_secs(5));
+        assert_eq!(config.stream_idle_timeout, Duration::from_secs(5));
+        assert_eq!(config.retry.max_elapsed, Some(Duration::from_secs(300)));
+        assert_eq!(config.retry.retry_on, langchain_core::utils::RetryOn::TransportAndServerErrors);
+        let config = ChatOpenRouter::http_config("https://openrouter.ai/api/v1", 0);
+        assert_eq!(config.retry.max_elapsed, Some(Duration::from_secs(3_600)));
     }
 }

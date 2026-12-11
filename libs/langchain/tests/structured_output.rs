@@ -30,7 +30,12 @@ struct Weather {
 }
 
 fn call(id: &str, name: &str, args: Value) -> ContentBlock {
-    ContentBlock::ToolCall(ToolCall { id: id.into(), name: name.into(), args })
+    ContentBlock::ToolCall(ToolCall {
+        extras: Default::default(),
+        id: id.into(),
+        name: name.into(),
+        args,
+    })
 }
 
 fn calls(content: Vec<ContentBlock>) -> Result<AiMessage> {

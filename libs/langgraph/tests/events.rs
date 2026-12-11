@@ -226,7 +226,12 @@ fn tool(name: &str, fail: bool) -> Arc<dyn Tool> {
 }
 
 fn call(id: &str, name: &str) -> ToolCall {
-    ToolCall { id: id.into(), name: name.into(), args: json!({"x": id}) }
+    ToolCall {
+        extras: Default::default(),
+        id: id.into(),
+        name: name.into(),
+        args: json!({"x": id}),
+    }
 }
 
 fn reply_with(calls: Vec<ToolCall>) -> Message {
@@ -313,6 +318,7 @@ async fn tool_errors_can_be_custom_or_raised() {
         .unwrap(),
     );
     let wrong = vec![reply_with(vec![ToolCall {
+        extras: Default::default(),
         id: "1".into(),
         name: "typed".into(),
         args: json!({"n": "x"}),

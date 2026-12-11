@@ -18,8 +18,15 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
 thiserror.workspace = true
+tiktoken-rs = { version = "0.12", optional = true }
 tokio = { workspace = true, features = ["rt"] }
+# Warnings Python gives with `warnings.warn`.
+tracing.workspace = true
 zeroize.workspace = true
+
+[features]
+# GPT-2 token counts, the base `get_num_tokens_from_messages`.
+tiktoken = ["dep:tiktoken-rs"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

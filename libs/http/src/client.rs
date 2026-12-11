@@ -33,6 +33,9 @@ pub struct HttpClient {
     secrets: Vec<SecretString>,
     token: Option<DynamicCredential>,
     signer: Option<Arc<dyn RequestSigner>>,
+    /// A header naming the error code of failed replies, put before the
+    /// message as `"{code}: "`; see [`HttpClient::with_error_code_header`].
+    error_code_header: Option<&'static str>,
 }
 
 /// A successful reply of [`HttpClient::send_raw`], read whole.
@@ -44,6 +47,8 @@ pub struct RawResponse {
     pub headers: Vec<(String, String)>,
     /// The body.
     pub body: Bytes,
+    /// Attempts made before this one, as botocore's `RetryAttempts`.
+    pub retry_attempts: u32,
 }
 
 impl RawResponse {
@@ -94,6 +99,7 @@ impl HttpClient {
             secrets: Vec::new(),
             token: None,
             signer: None,
+            error_code_header: None,
         })
     }
 
@@ -145,6 +151,15 @@ impl HttpClient {
     #[must_use]
     pub fn with_signer(mut self, signer: Arc<dyn RequestSigner>) -> Self {
         self.signer = Some(signer);
+        self
+    }
+
+    /// Puts the value of this response header (lowercase name), such as
+    /// AWS's `x-amzn-errortype`, before the message of HTTP errors as
+    /// `"{code}: "`, the part before any `:` as botocore reads it.
+    #[must_use]
+    pub fn with_error_code_header(mut self, name: &'static str) -> Self {
+        self.error_code_header = Some(name);
         self
     }
 
@@ -270,9 +285,11 @@ impl HttpClient {
             .map_err(|_| Error::InvalidInput(format!("`{method}` is not an HTTP method")))?;
         let body = body
             .map(|(content_type, bytes)| Body { bytes, content_type: Cow::Borrowed(content_type) });
+        let attempts = std::sync::atomic::AtomicU32::new(0);
         self.config
             .retry
             .run(|| async {
+                let retry_attempts = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let attempt = async {
                     let response = self.send(method.clone(), path, body.clone()).await?;
                     let status = response.status().as_u16();
@@ -284,7 +301,7 @@ impl HttpClient {
                         })
                         .collect();
                     let body = read_body(response, self.config.max_response_bytes).await?;
-                    Ok(RawResponse { status, headers, body: body.freeze() })
+                    Ok(RawResponse { status, headers, body: body.freeze(), retry_attempts })
                 };
                 tokio::time::timeout(self.config.timeout, attempt)
                     .await
@@ -339,26 +356,81 @@ impl HttpClient {
         self.open_stream(Method::GET, path, None).await
     }
 
+    /// As [`post_stream`](Self::post_stream), with the reply's headers
+    /// (lowercase names; values that are not text are left out).
+    pub async fn post_stream_with_headers(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<(Vec<(String, String)>, ByteStream)> {
+        let (headers, _, stream) = self.post_stream_with_attempts(path, body).await?;
+        Ok((headers, stream))
+    }
+
+    /// As [`post_stream_with_headers`](Self::post_stream_with_headers), with
+    /// the attempts made before the one that opened the stream (botocore's
+    /// `RetryAttempts`).
+    pub async fn post_stream_with_attempts(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<(Vec<(String, String)>, u32, ByteStream)> {
+        let body = Body::json(body)?;
+        let (response, attempts) = self.open_counted(Method::POST, path, Some(body)).await?;
+        let headers = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+            })
+            .collect();
+        Ok((headers, attempts, self.body_stream(response)))
+    }
+
     async fn open_stream(
         &self,
         method: Method,
         path: &str,
         body: Option<Body>,
     ) -> Result<ByteStream> {
-        let response = self
-            .config
+        let response = self.open_response(method, path, body).await?;
+        Ok(self.body_stream(response))
+    }
+
+    async fn open_response(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Body>,
+    ) -> Result<Response> {
+        Ok(self.open_counted(method, path, body).await?.0)
+    }
+
+    async fn open_counted(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Body>,
+    ) -> Result<(Response, u32)> {
+        let attempts = std::sync::atomic::AtomicU32::new(0);
+        self.config
             .retry
             .run(|| async {
+                let before = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tokio::time::timeout(
                     self.config.timeout,
                     self.send(method.clone(), path, body.clone()),
                 )
                 .await
                 .unwrap_or(Err(Error::Timeout(self.config.timeout)))
+                .map(|response| (response, before))
             })
-            .await?;
+            .await
+    }
+
+    fn body_stream(&self, response: Response) -> ByteStream {
         let idle = self.config.stream_idle_timeout;
-        Ok(stream::unfold(Some(response), move |state| async move {
+        stream::unfold(Some(response), move |state| async move {
             let mut response = state?;
             match tokio::time::timeout(idle, response.chunk()).await {
                 Ok(Ok(Some(bytes))) => Some((Ok(bytes), Some(response))),
@@ -367,7 +439,7 @@ impl HttpClient {
                 Err(_) => Some((Err(Error::Timeout(idle)), None)),
             }
         })
-        .boxed())
+        .boxed()
     }
 
     /// Largest accepted body or stream event.
@@ -420,7 +492,13 @@ impl HttpClient {
             let content_type = header_value("content-type", &body.content_type)?;
             request = request.header(CONTENT_TYPE, content_type).body(body.bytes);
         }
-        let response = request.send().await.map_err(from_reqwest)?;
+        // The only deadline reqwest itself enforces is the connect timeout,
+        // so a timeout here is one: a timeout, as `httpx.ConnectTimeout` is
+        // an `httpx.TimeoutException`.
+        let connect_timeout = self.config.connect_timeout;
+        let response = request.send().await.map_err(|e| {
+            if e.is_timeout() { Error::Timeout(connect_timeout) } else { from_reqwest(e) }
+        })?;
         if response.status().is_success() {
             return Ok(response);
         }
@@ -428,7 +506,15 @@ impl HttpClient {
         let body = read_prefix(response, MAX_ERROR_BYTES).await;
         let mut secrets = self.secrets.clone();
         secrets.extend(token);
-        Err(from_response(self.provider, status, &headers, &body, &secrets))
+        let mut error = from_response(self.provider, status, &headers, &body, &secrets);
+        if let (Some(name), Error::Provider { message, .. }) = (self.error_code_header, &mut error)
+            && let Some(code) = headers.get(name).and_then(|v| v.to_str().ok())
+        {
+            // botocore keeps the part before `:` (`ValidationException:http://...`).
+            let code = code.split(':').next().unwrap_or(code);
+            *message = format!("{code}: {message}");
+        }
+        Err(error)
     }
 }
 

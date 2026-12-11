@@ -409,6 +409,7 @@ mod tests {
         );
         let rust = serde_json::to_value(Message::Ai(AiMessage {
             content: vec![ContentBlock::ToolCall(ToolCall {
+                extras: Default::default(),
                 id: "c1".into(),
                 name: "search".into(),
                 args: json!({"q": "x"}),
@@ -722,6 +723,7 @@ mod tests {
         // with their text as it is.
         let mut invalid = serde_json::to_value(Message::Ai(langchain_core::messages::AiMessage {
             content: vec![langchain_core::messages::ContentBlock::InvalidToolCall {
+                extras: Default::default(),
                 id: "c2".into(),
                 name: "t".into(),
                 args: "{oops".into(),

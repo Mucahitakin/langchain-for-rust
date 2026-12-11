@@ -10,15 +10,15 @@ use langchain_http::aws_sigv4::AwsCredentials;
 use langchain_http::{HttpConfig, RequestSigner};
 
 use crate::client::CodeInterpreter;
-use crate::credentials::{ChainSigner, CredentialChain, ResolvedCredentials, not_found};
 use crate::sandbox::{AgentCoreRunner, AgentCoreSandbox};
 use crate::{DEFAULT_REGION, PROVIDER_INTEGRATION_SOURCE};
+use langchain_aws::credentials::{ChainSigner, CredentialChain, ResolvedCredentials, not_found};
 
 /// Signing name of the data plane.
 const SIGNING_NAME: &str = "bedrock-agentcore";
 
 /// Reads one environment variable by its exact name.
-pub type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+pub use langchain_aws::credentials::EnvLookup;
 
 /// `resolve_env_var` of Deep Agents Code: a `DEEPAGENTS_CODE_` prefixed
 /// variable wins when set; empty values count as unset.

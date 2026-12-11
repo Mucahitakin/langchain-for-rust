@@ -226,7 +226,7 @@ mod tests {
     }
 
     async fn run(name: &str, args: Value) -> ToolMessage {
-        let call = ToolCall { id: "1".into(), name: name.into(), args };
+        let call = ToolCall { extras: Default::default(), id: "1".into(), name: name.into(), args };
         registry().execute(&call).await
     }
 
@@ -281,7 +281,12 @@ mod tests {
         let mut registry =
             ToolRegistry::new(ToolLimits { timeout: Duration::from_secs(1), max_output_bytes: 5 });
         registry.register(Arc::new(tool)).unwrap();
-        let call = ToolCall { id: "1".into(), name: "img".into(), args: json!({"mode": "x"}) };
+        let call = ToolCall {
+            extras: Default::default(),
+            id: "1".into(),
+            name: "img".into(),
+            args: json!({"mode": "x"}),
+        };
         let message = registry.execute(&call).await;
         assert_eq!(
             message.content_blocks,

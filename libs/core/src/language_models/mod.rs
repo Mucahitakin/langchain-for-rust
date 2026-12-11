@@ -10,6 +10,8 @@ mod request;
 mod run_id;
 mod runnable;
 mod structured;
+#[cfg(feature = "tiktoken")]
+mod tokens;
 
 pub use chat::{ChatModel, ChunkStream, collect_stream};
 pub use defaults::{DisableStreaming, WithDefaults};
@@ -30,7 +32,9 @@ pub use run_id::{
 };
 pub use runnable::{ModelRunnable, ModelText, StructuredModel};
 pub use structured::{
-    StructuredOutput, StructuredOutputMethod, StructuredOutputOptions, StructuredOutputResult,
-    StructuredOutputStyle, StructuredOutputWithRaw, StructuredSchema, StructuredToolChoice,
-    set_additional_properties_false, with_structured_output,
+    LEAVE_STRICT_UNSET, StructuredOutput, StructuredOutputMethod, StructuredOutputOptions,
+    StructuredOutputResult, StructuredOutputStyle, StructuredOutputWithRaw, StructuredSchema,
+    StructuredToolChoice, set_additional_properties_false, with_structured_output,
 };
+#[cfg(feature = "tiktoken")]
+pub use tokens::gpt2_num_tokens_from_messages;

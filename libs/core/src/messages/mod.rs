@@ -3,6 +3,7 @@
 mod ai;
 mod chunk;
 mod content;
+pub mod python;
 mod tool;
 mod utils;
 
@@ -12,6 +13,12 @@ pub use content::{
     Annotation, Citation, ContentBlock, DataContent, PlainTextContent, ReasoningContent,
     RefusalContent, ServerToolCall, ServerToolCallChunk, ServerToolResult, ServerToolStatus,
     ToolCall, text_of,
+};
+pub use python::{message_from_dict, message_to_dict, messages_from_dict, messages_to_dict};
+// LangChain Python's serialized form (`dumps`), for caches shared with Python.
+pub use python::{
+    cache_prompt, cache_prompt_of, dumps_generations, loads_generations, message_from_lc,
+    message_to_lc, python_json_dumps,
 };
 pub use tool::ToolMessage;
 pub use utils::{
@@ -319,6 +326,7 @@ mod tests {
                         data: json!({"signature": "x"}),
                     },
                     ContentBlock::ToolCall(ToolCall {
+                        extras: Default::default(),
                         id: "1".into(),
                         name: "t".into(),
                         args: json!({}),

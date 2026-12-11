@@ -113,6 +113,7 @@ fn reply(calls: Vec<ToolCall>) -> langchain::Result<AiMessage> {
 
 fn verdict(decision: &str, category: &str, reason: &str) -> langchain::Result<AiMessage> {
     reply(vec![ToolCall {
+        extras: Default::default(),
         id: "v".into(),
         name: "_ClassifierBatch".into(),
         args: json!({"decisions": [{"decision": decision, "category": category,
@@ -125,7 +126,12 @@ async fn run(
     classifier: Option<langchain::Result<AiMessage>>,
 ) -> (langchain::agents::AgentOutcome, Arc<dyn Store>) {
     let main = Arc::new(FakeChatModel::new(vec![
-        reply(vec![ToolCall { id: "c1".into(), name: "danger".into(), args: json!({"n": 1}) }]),
+        reply(vec![ToolCall {
+            extras: Default::default(),
+            id: "c1".into(),
+            name: "danger".into(),
+            args: json!({"n": 1}),
+        }]),
         Ok(AiMessage::new("done")),
     ]));
     let danger =
@@ -235,8 +241,10 @@ async fn yolo_runs_without_review() {
 
 #[test]
 fn batch_ids_hash_the_call_ids() {
-    let a = ToolCall { id: "a".into(), name: "x".into(), args: json!({}) };
-    let b = ToolCall { id: "b".into(), name: "x".into(), args: json!({}) };
+    let a =
+        ToolCall { extras: Default::default(), id: "a".into(), name: "x".into(), args: json!({}) };
+    let b =
+        ToolCall { extras: Default::default(), id: "b".into(), name: "x".into(), args: json!({}) };
     let expected = deepagents_cli::mcp::trust::hex(&Sha256::digest(b"a\0b"));
     assert_eq!(batch_id(&[&a, &b]), expected);
 }

@@ -71,6 +71,7 @@ fn failing_tool() -> FnTool {
 fn call(name: &str, args: serde_json::Value) -> Result<AiMessage> {
     Ok(AiMessage {
         content: vec![ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
             id: "c1".into(),
             name: name.into(),
             args,

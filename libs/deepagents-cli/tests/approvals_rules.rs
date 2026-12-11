@@ -268,7 +268,12 @@ fn routine_writes_match_python() {
             None => assert_eq!(actual, None, "{:?}", row[0]),
         }
     }
-    let call = |args: Value| ToolCall { id: "1".into(), name: "write_file".into(), args };
+    let call = |args: Value| ToolCall {
+        extras: Default::default(),
+        id: "1".into(),
+        name: "write_file".into(),
+        args,
+    };
     for row in rows(&fixture, "routine") {
         let file_path = format!("{}/{}", tree.vroot(), s(&row[0]));
         let allowed = routine_write_allowed(&tree.root, &call(json!({ "file_path": file_path })));
@@ -308,7 +313,8 @@ fn routine_writes_match_python() {
             Some("mcp_rw") => Some(&mcp_rw),
             _ => None,
         };
-        let call = ToolCall { id: "1".into(), name: s(&row[0]).into(), args };
+        let call =
+            ToolCall { extras: Default::default(), id: "1".into(), name: s(&row[0]).into(), args };
         let allowed = deterministic_allow(
             &tree.root,
             &call,

@@ -9,7 +9,7 @@ use langchain_core::{ContentBlock, Error, Message, Result};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::compat::reasoning_text;
+use crate::compat::{ToolCallArguments, reasoning_text};
 use crate::{Compatibility, DEFER_LOADING, MediaFormat, SERVER_TOOLS};
 
 /// Fields the request sets itself, which extra body fields may not replace.
@@ -116,13 +116,13 @@ impl<'a> WireFunction<'a> {
 }
 
 /// Provider options this crate understands; see the crate documentation.
-struct ProviderOptions<'a> {
-    deferred: Vec<&'a str>,
-    server_tools: &'a [Value],
+pub(crate) struct ProviderOptions<'a> {
+    pub deferred: Vec<&'a str>,
+    pub server_tools: &'a [Value],
 }
 
 impl<'a> ProviderOptions<'a> {
-    fn of(request: &'a ChatRequest, provider: &str) -> Result<Self> {
+    pub(crate) fn of(request: &'a ChatRequest, provider: &str) -> Result<Self> {
         let options = request.provider_options.get(provider);
         let field = |name: &str| options.and_then(|o| o.get(name));
         let invalid = |name: &str| {
@@ -154,10 +154,13 @@ impl<'a> ProviderOptions<'a> {
 
 #[derive(Serialize)]
 struct WireMessage<'a> {
-    role: &'static str,
+    role: Cow<'a, str>,
     content: Option<Content<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tool_calls: Vec<WireToolCall<'a>>,
+    /// `additional_kwargs["tool_calls"]` sent as it is.
+    #[serde(rename = "tool_calls", skip_serializing_if = "Option::is_none")]
+    raw_tool_calls: Option<&'a Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,6 +168,9 @@ struct WireMessage<'a> {
     /// Reasoning sent back, under the server's field name.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     reasoning: Option<Map<String, Value>>,
+    /// The audio of an earlier reply, by id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -193,19 +199,59 @@ impl<'a> From<Part<'a>> for WirePart<'a> {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Part<'a> {
-    Text { text: &'a str },
-    Refusal { refusal: &'a str },
-    ImageUrl { image_url: ImageUrl<'a> },
-    InputAudio { input_audio: InputAudio<'a> },
-    File { file: WireFile<'a> },
-    VideoUrl { video_url: ImageUrl<'a> },
+    Text {
+        text: &'a str,
+    },
+    /// Reasoning sent back as a Mistral `thinking` chunk.
+    Thinking {
+        thinking: [ThinkingText<'a>; 1],
+    },
+    Refusal {
+        refusal: &'a str,
+    },
+    ImageUrl {
+        image_url: ImageUrl<'a>,
+    },
+    InputAudio {
+        input_audio: InputAudio<'a>,
+    },
+    File {
+        file: WireFile<'a>,
+    },
+    VideoUrl {
+        video_url: ImageUrl<'a>,
+    },
 }
 
 #[derive(Serialize)]
+struct ThinkingText<'a> {
+    r#type: &'static str,
+    text: &'a str,
+}
+
 struct ImageUrl<'a> {
     url: Cow<'a, str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<&'a Value>,
+    /// Sent as the URL string alone (`Compatibility::image_url_string`).
+    flat: bool,
+}
+
+impl Serialize for ImageUrl<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        if self.flat {
+            return serializer.serialize_str(&self.url);
+        }
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("url", &self.url)?;
+        if let Some(detail) = self.detail {
+            map.serialize_entry("detail", detail)?;
+        }
+        map.end()
+    }
 }
 
 #[derive(Serialize)]
@@ -226,8 +272,10 @@ struct WireFile<'a> {
 
 #[derive(Serialize)]
 struct WireToolCall<'a> {
-    id: Cow<'a, str>,
-    r#type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    r#type: Option<&'static str>,
     function: WireCall<'a>,
 }
 
@@ -307,10 +355,19 @@ impl<'a> WireRequest<'a> {
                 Some(json!({"type": "json_object"}))
             }
         };
+        // `ChatOpenAI` sends system messages to o-series models as `developer`.
+        let o_series = compat.provider == "openai"
+            && model.starts_with('o')
+            && model.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
         for message in &request.messages {
-            messages.push(wire_message(message, compat)?);
+            let mut wire = wire_message(message, compat)?;
+            if o_series && wire.role == "system" {
+                wire.role = Cow::Borrowed("developer");
+            }
+            messages.push(wire);
         }
-        let mut tool_choice = request.tool_choice.as_ref().and_then(|c| tool_choice(c, compat));
+        let mut tool_choice =
+            request.tool_choice.as_ref().and_then(|c| tool_choice(c, compat, request));
         let tool_choice_option = if compat.tool_choice_option {
             tool_choice.take_if(|choice| choice.is_string())
         } else {
@@ -327,7 +384,7 @@ impl<'a> WireRequest<'a> {
             max_tokens,
             temperature: request.temperature,
             stop: &request.stop,
-            stream: stream.then_some(true),
+            stream: if stream { Some(true) } else { compat.explicit_stream_false.then_some(false) },
             stream_options: (stream && compat.stream_usage_option)
                 .then(|| json!({"include_usage": true})),
             parallel_tool_calls: request.parallel_tool_calls,
@@ -366,12 +423,25 @@ fn body_fields_for<'a>(
     Cow::Owned(fields)
 }
 
-fn tool_choice(choice: &ToolChoice, compat: &Compatibility) -> Option<Value> {
+fn tool_choice(
+    choice: &ToolChoice,
+    compat: &Compatibility,
+    request: &ChatRequest,
+) -> Option<Value> {
     match choice {
         ToolChoice::Auto => Some("auto".into()),
         ToolChoice::None => Some("none".into()),
         ToolChoice::Required => Some(compat.required_choice.into()),
         ToolChoice::Any => Some(compat.any_choice.into()),
+        // `bind_tools`: a hosted tool's name, when no function has it, picks
+        // the hosted tool.
+        ToolChoice::Tool(name)
+            if compat.provider == "openai"
+                && !request.tools.iter().any(|t| &t.name == name)
+                && super::responses::request::WELL_KNOWN_TOOLS.contains(&name.as_str()) =>
+        {
+            Some(json!({"type": name}))
+        }
         ToolChoice::Tool(name) => Some(json!({"type": "function", "function": {"name": name}})),
         _ => None,
     }
@@ -379,12 +449,14 @@ fn tool_choice(choice: &ToolChoice, compat: &Compatibility) -> Option<Value> {
 
 fn plain<'a>(role: &'static str, text: Cow<'a, str>) -> WireMessage<'a> {
     WireMessage {
-        role,
+        role: Cow::Borrowed(role),
         content: Some(Content::Text(text)),
         tool_calls: Vec::new(),
+        raw_tool_calls: None,
         tool_call_id: None,
         name: None,
         reasoning: None,
+        audio: None,
     }
 }
 
@@ -398,7 +470,13 @@ fn wire_message<'a>(message: &'a Message, compat: &Compatibility) -> Result<Wire
 
 fn wire_message_body<'a>(message: &'a Message, compat: &Compatibility) -> Result<WireMessage<'a>> {
     Ok(match message {
-        Message::System { content, .. } => plain("system", content.into()),
+        Message::System { content, additional_kwargs, .. } => {
+            let mut wire = plain("system", content.into());
+            if let Some(role) = additional_kwargs.get("__openai_role__").and_then(Value::as_str) {
+                wire.role = Cow::Borrowed(role);
+            }
+            wire
+        }
         Message::Human { content, .. } => match content.as_slice() {
             [ContentBlock::Text { text, .. }] => plain("user", text.into()),
             blocks => WireMessage {
@@ -407,10 +485,16 @@ fn wire_message_body<'a>(message: &'a Message, compat: &Compatibility) -> Result
             },
         },
         Message::Ai(reply) => {
-            let tool_calls: Vec<_> =
-                reply.content.iter().filter_map(|b| tool_call(b, compat)).collect();
+            let raw_tool_calls =
+                compat.raw_tool_calls.then(|| reply.additional_kwargs.get("tool_calls")).flatten();
+            let tool_calls: Vec<_> = if compat.raw_tool_calls {
+                Vec::new()
+            } else {
+                reply.content.iter().filter_map(|b| tool_call(b, compat)).collect()
+            };
             let text = reply.text();
-            let has_content = !text.is_empty() || tool_calls.is_empty();
+            let has_content =
+                !text.is_empty() || (tool_calls.is_empty() && raw_tool_calls.is_none());
             let refused = compat.refusal_parts
                 && reply
                     .content
@@ -431,32 +515,40 @@ fn wire_message_body<'a>(message: &'a Message, compat: &Compatibility) -> Result
                     })
                     .collect();
                 Some(Content::Parts(parts))
+            } else if compat.empty_content_with_tool_calls && !tool_calls.is_empty() {
+                Some(Content::Text("".into()))
+            } else if let Some(parts) = typed_parts(reply, compat) {
+                Some(Content::Parts(parts))
             } else {
                 has_content.then(|| Content::Text(text.into()))
             };
+            let mut reasoning = echoed_reasoning(reply, compat);
+            for key in compat.assistant_kwargs {
+                if let Some(value) = reply.additional_kwargs.get(*key) {
+                    reasoning.get_or_insert_with(Map::new).insert((*key).into(), value.clone());
+                }
+            }
             WireMessage {
                 content,
                 tool_calls,
-                reasoning: echoed_reasoning(reply, compat),
+                raw_tool_calls,
+                reasoning,
+                audio: reply_audio(reply),
                 ..plain("assistant", "".into())
             }
         }
         Message::Tool(result) => {
-            // This API has no error flag, so the failure goes into the text.
+            // LangChain sends the content as it is: `status="error"` (here
+            // `is_error`) is not sent, and the tool node already wrote the
+            // error into the content.
             let content = if result.is_multimodal() {
                 // List content goes as content parts, as in LangChain.
-                let mut parts = Vec::with_capacity(result.content_blocks.len() + 1);
-                if result.is_error {
-                    parts.push(Part::Text { text: "Error: " }.into());
-                }
-                parts.extend(self::parts(&result.content_blocks, compat)?);
+                let parts = self::parts(&result.content_blocks, compat)?;
                 if compat.tool_content_as_json {
-                    Content::Text(python_json(&parts)?.into())
+                    Content::Text(crate::pyjson::dumps(&parts, crate::pyjson::DEFAULT)?.into())
                 } else {
                     Content::Parts(parts)
                 }
-            } else if result.is_error {
-                Content::Text(format!("Error: {}", result.content).into())
             } else {
                 Content::Text(Cow::from(&result.content))
             };
@@ -475,58 +567,58 @@ fn wire_message_body<'a>(message: &'a Message, compat: &Compatibility) -> Result
     })
 }
 
-/// `value` as Python's `json.dumps` writes it: `", "` and `": "` between
-/// items, and non-ASCII characters escaped.
-fn python_json(value: &impl Serialize) -> Result<String> {
-    let mut out = Vec::new();
-    let mut serializer = serde_json::Serializer::with_formatter(&mut out, PythonFormatter);
-    value.serialize(&mut serializer).map_err(|e| Error::InvalidInput(e.to_string()))?;
-    String::from_utf8(out).map_err(|e| Error::InvalidInput(e.to_string()))
+/// A reply read from a content list ([`Compatibility::typed_content_lists`]),
+/// one with reasoning or cited text, sent back as the list
+/// `_convert_message_to_mistral_chat_message` sends: text chunks (without
+/// their citations, `_clean_block`) and the reasoning as `thinking` chunks.
+fn typed_parts<'a>(
+    reply: &'a langchain_core::AiMessage,
+    compat: &Compatibility,
+) -> Option<Vec<WirePart<'a>>> {
+    let from_provider = reply.response_metadata.get("model_provider").and_then(Value::as_str)
+        == Some(compat.provider);
+    let listed = reply.content.iter().any(|block| match block {
+        ContentBlock::Reasoning(_) => from_provider,
+        ContentBlock::Text { annotations, .. } => !annotations.is_empty(),
+        _ => false,
+    });
+    if !compat.typed_content_lists || !listed {
+        return None;
+    }
+    Some(
+        reply
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text { text, .. } => Some(Part::Text { text }.into()),
+                ContentBlock::Reasoning(r) if from_provider => Some(
+                    Part::Thinking {
+                        thinking: [ThinkingText { r#type: "text", text: &r.reasoning }],
+                    }
+                    .into(),
+                ),
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
-struct PythonFormatter;
-
-impl serde_json::ser::Formatter for PythonFormatter {
-    fn begin_array_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        if first { Ok(()) } else { writer.write_all(b", ") }
+/// The audio of an earlier reply as `_convert_message_to_dict` sends it
+/// back: `{"id": …}` of the last audio block with an id, or else of
+/// `additional_kwargs["audio"]` (which is sent whole without an id).
+fn reply_audio(reply: &langchain_core::AiMessage) -> Option<Value> {
+    let from_blocks = reply.content.iter().rev().find_map(|block| match block {
+        ContentBlock::Audio(data) => data.id.as_ref().filter(|id| !id.is_empty()),
+        _ => None,
+    });
+    if let Some(id) = from_blocks {
+        return Some(json!({"id": id}));
     }
-
-    fn begin_object_key<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        if first { Ok(()) } else { writer.write_all(b", ") }
-    }
-
-    fn begin_object_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-    ) -> std::io::Result<()> {
-        writer.write_all(b": ")
-    }
-
-    fn write_string_fragment<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        fragment: &str,
-    ) -> std::io::Result<()> {
-        for c in fragment.chars() {
-            if c.is_ascii() {
-                writer.write_all(&[c as u8])?;
-            } else {
-                let mut units = [0u16; 2];
-                for unit in c.encode_utf16(&mut units) {
-                    write!(writer, "\\u{unit:04x}")?;
-                }
-            }
-        }
-        Ok(())
-    }
+    let raw = reply.additional_kwargs.get("audio").filter(|a| !a.is_null())?;
+    Some(match raw.get("id") {
+        Some(id) => json!({"id": id}),
+        None => raw.clone(),
+    })
 }
 
 /// The reasoning of an earlier reply, if this server wants it back.
@@ -585,7 +677,7 @@ fn part<'a>(block: &'a ContentBlock, compat: &Compatibility) -> Result<Option<Pa
             } else {
                 return invalid("Video block must have either 'url' or 'base64' data.");
             };
-            Part::VideoUrl { video_url: ImageUrl { url, detail: None } }
+            Part::VideoUrl { video_url: ImageUrl { url, detail: None, flat: false } }
         }
         ContentBlock::File(data) if openrouter => {
             let file_data = if let Some(url) = &data.url {
@@ -661,7 +753,7 @@ fn image_url<'a>(data: &'a DataContent, compat: &Compatibility) -> Result<ImageU
         )));
     };
     let detail = data.extras.get("detail").filter(|d| is_truthy(d));
-    Ok(ImageUrl { url, detail })
+    Ok(ImageUrl { url, detail, flat: compat.image_url_string })
 }
 
 /// Python truthiness of a JSON value.
@@ -678,13 +770,27 @@ fn is_truthy(value: &Value) -> bool {
 
 fn tool_call<'a>(block: &'a ContentBlock, compat: &Compatibility) -> Option<WireToolCall<'a>> {
     let (id, name, arguments) = match block {
-        ContentBlock::ToolCall(call) => (&call.id, &call.name, call.args.to_string().into()),
+        ContentBlock::ToolCall(call) => {
+            let dumps = |style| {
+                // A JSON value always serializes.
+                crate::pyjson::dumps(&call.args, style).unwrap_or_else(|_| call.args.to_string())
+            };
+            let arguments = match compat.tool_call_arguments {
+                ToolCallArguments::DumpsUnicode => dumps(crate::pyjson::UNICODE),
+                ToolCallArguments::Dumps => dumps(crate::pyjson::DEFAULT),
+                ToolCallArguments::Compact => call.args.to_string(),
+                ToolCallArguments::PythonStr => {
+                    langchain_core::utils::python::repr_value(&call.args)
+                }
+            };
+            (&call.id, &call.name, arguments.into())
+        }
         ContentBlock::InvalidToolCall { id, name, args, .. } => (id, name, Cow::from(args)),
         _ => return None,
     };
     Some(WireToolCall {
-        id: compat.tool_call_id(id),
-        r#type: "function",
+        id: (!(compat.omit_empty_tool_call_ids && id.is_empty())).then(|| compat.tool_call_id(id)),
+        r#type: compat.assistant_tool_call_type.then_some("function"),
         function: WireCall { name, arguments },
     })
 }

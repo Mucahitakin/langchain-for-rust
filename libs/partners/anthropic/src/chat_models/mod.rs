@@ -9,9 +9,15 @@ use async_trait::async_trait;
 use langchain_core::language_models::{
     ModelProfile, StructuredOutputMethod, StructuredOutputStyle, StructuredToolChoice,
 };
-use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Result, SecretString};
+use langchain_core::tools::ToolDefinition;
+use langchain_core::{
+    AiMessage, ChatModel, ChatRequest, ChunkStream, Error, Message, Result, SecretString,
+};
 use langchain_http::{HttpClient, HttpConfig, chunk_stream, decode_sse};
+use serde::Deserialize;
+use serde_json::{Map, Value};
 
+use crate::vertex::VertexRetry;
 use crate::{API_KEY_VARIABLE, BASE_URL, PROVIDER, profiles};
 pub use request::{Effort, Thinking, ThinkingDisplay};
 use request::{Options, ProfileTraits, WireRequest};
@@ -19,6 +25,7 @@ use response::WireResponse;
 use stream::Decoder;
 
 const PATH: &str = "/v1/messages";
+const COUNT_TOKENS_PATH: &str = "/v1/messages/count_tokens";
 const API_VERSION: &str = "2026-10-21";
 const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 const THINKING_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
@@ -39,7 +46,22 @@ pub struct ChatAnthropic {
     betas: Vec<String>,
     /// The profile set with `with_profile`.
     profile: Option<ModelProfile>,
+    /// On Vertex AI, as `ChatAnthropicVertex`.
+    vertex: Option<Vertex>,
 }
+
+/// Where and how a model on Vertex AI is reached.
+#[derive(Clone)]
+struct Vertex {
+    /// `/projects/{p}/locations/{l}/publishers/anthropic/models`.
+    models: String,
+    /// `ChatAnthropicVertex`'s retries.
+    retry: VertexRetry,
+}
+
+/// `anthropic_version` of requests to Vertex AI, as the Anthropic SDK's
+/// `AnthropicVertex` client sends it.
+pub const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
 
 impl ChatAnthropic {
     /// Creates a model with default settings.
@@ -64,7 +86,79 @@ impl ChatAnthropic {
         let model = model.into();
         let options =
             Options { max_tokens: profiles::default_max_tokens(&model), ..Options::default() };
-        Ok(Self { http, model, options, betas: Vec::new(), profile: None })
+        Ok(Self { http, model, options, betas: Vec::new(), profile: None, vertex: None })
+    }
+
+    /// A Claude model on Google Cloud Vertex AI that behaves as
+    /// `langchain-google-vertexai`'s `ChatAnthropicVertex` (see
+    /// [`ChatAnthropicVertex`](crate::ChatAnthropicVertex)): `http` reaches
+    /// the regional Vertex AI endpoint with Google credentials (and should
+    /// not retry), and `models` is
+    /// `/projects/{project}/locations/{location}/publishers/anthropic/models`.
+    /// As the Anthropic SDK's `AnthropicVertex` client does, requests go to
+    /// `{models}/{model}:rawPredict` (`:streamRawPredict` when streaming)
+    /// without `model` in the body and with `anthropic_version`
+    /// `vertex-2023-10-16`. Token counting is approximated, as
+    /// `ChatAnthropicVertex` has no token counting API.
+    pub fn vertex(model: impl Into<String>, http: HttpClient, models: impl Into<String>) -> Self {
+        let model = model.into();
+        let options = Options {
+            max_tokens: profiles::default_max_tokens(&model),
+            vertex: true,
+            ..Options::default()
+        };
+        let vertex = Vertex { models: models.into(), retry: VertexRetry::default() };
+        Self { http, model, options, betas: Vec::new(), profile: None, vertex: Some(vertex) }
+    }
+
+    /// Sets the retries of a model on Vertex AI, `ChatAnthropicVertex`'s
+    /// `max_retries` and `wait_exponential_kwargs`. No effect on the
+    /// Anthropic API, whose HTTP client retries.
+    #[must_use]
+    pub fn with_vertex_retry(mut self, retry: VertexRetry) -> Self {
+        if let Some(vertex) = &mut self.vertex {
+            vertex.retry = retry;
+        }
+        self
+    }
+
+    /// The settings a request is built with. On Vertex AI, those of
+    /// `ChatAnthropic` that `ChatAnthropicVertex` has no field for are left
+    /// out.
+    fn request_options(&self) -> std::borrow::Cow<'_, Options> {
+        if self.vertex.is_none() {
+            return std::borrow::Cow::Borrowed(&self.options);
+        }
+        std::borrow::Cow::Owned(Options {
+            effort: None,
+            output_config: None,
+            context_management: None,
+            mcp_servers: None,
+            container: None,
+            reuse_last_container: false,
+            inference_geo: None,
+            user_profile_id: None,
+            refusal_fallback: false,
+            ..self.options.clone()
+        })
+    }
+
+    /// The path and body of a request: Anthropic's, or Vertex AI's.
+    fn target(&self, body: &WireRequest<'_>, stream: bool) -> Result<(String, Value)> {
+        let value = serde_json::to_value(body).map_err(|e| Error::Parse(e.to_string()))?;
+        let Some(Vertex { models, .. }) = &self.vertex else {
+            return Ok((PATH.to_owned(), value));
+        };
+        let Value::Object(mut map) = value else {
+            return Err(Error::Parse("the request is not an object".into()));
+        };
+        map.remove("model");
+        if let Some(cache_control) = map.remove("cache_control") {
+            vertex_cache_control(&mut map, cache_control);
+        }
+        map.insert("anthropic_version".into(), VERTEX_ANTHROPIC_VERSION.into());
+        let method = if stream { "streamRawPredict" } else { "rawPredict" };
+        Ok((format!("{models}/{}:{method}", self.model), Value::Object(map)))
     }
 
     /// Replaces the model's [profile](ChatModel::profile), LangChain's
@@ -90,7 +184,10 @@ impl ChatAnthropic {
     /// for models whose profile lists the `xhigh` effort. Showing thinking as
     /// [updates](ThinkingDisplay::Updates) turns on its beta feature.
     pub fn with_thinking(mut self, thinking: Thinking) -> Result<Self> {
-        if matches!(thinking, Thinking::Adaptive { display: Some(ThinkingDisplay::Updates) }) {
+        // `ChatAnthropicVertex` sends only the betas it is given.
+        if self.vertex.is_none()
+            && matches!(thinking, Thinking::Adaptive { display: Some(ThinkingDisplay::Updates) })
+        {
             self = self.with_beta(THINKING_UPDATES_BETA)?;
         }
         self.options.thinking = Some(thinking);
@@ -140,6 +237,138 @@ impl ChatAnthropic {
         Ok(self)
     }
 
+    /// Sets context management, LangChain's `context_management`, such as
+    /// `{"edits": [{"type": "clear_tool_uses_20250919"}]}`. Also sent when
+    /// counting tokens. The edits applied come back in
+    /// `response_metadata["context_management"]`.
+    #[must_use]
+    pub fn with_context_management(mut self, context_management: Value) -> Self {
+        self.options.context_management = Some(context_management);
+        self
+    }
+
+    /// Sets the MCP servers the API connects to, LangChain's `mcp_servers`,
+    /// such as `[{"type": "url", "url": "https://mcp.example.com/mcp", "name": "example"}]`.
+    /// Requests with servers turn on the `mcp-client-2025-11-20` beta.
+    #[must_use]
+    pub fn with_mcp_servers(mut self, servers: Vec<Value>) -> Self {
+        self.options.mcp_servers = Some(servers);
+        self
+    }
+
+    /// Sets the code execution container, LangChain's `container`: the id of
+    /// one from an earlier reply, or an object of settings such as
+    /// `{"skills": [{"type": "anthropic", "skill_id": "pptx", "version": "latest"}]}`
+    /// (skills need a code execution server tool; a warning says so).
+    #[must_use]
+    pub fn with_container(mut self, container: Value) -> Self {
+        self.options.container = Some(container);
+        self
+    }
+
+    /// Reuses the container of the most recent reply in the conversation when
+    /// no container id is set, LangChain's `reuse_last_container=True`.
+    #[must_use]
+    pub fn with_reuse_last_container(mut self) -> Self {
+        self.options.reuse_last_container = true;
+        self
+    }
+
+    /// Sets where inference runs, LangChain's `inference_geo`.
+    #[must_use]
+    pub fn with_inference_geo(mut self, geo: impl Into<String>) -> Self {
+        self.options.inference_geo = Some(geo.into());
+        self
+    }
+
+    /// Attributes requests to a user profile, LangChain's `user_profile_id`;
+    /// turns on the `user-profiles-2026-03-24` beta.
+    #[must_use]
+    pub fn with_user_profile_id(mut self, id: impl Into<String>) -> Self {
+        self.options.user_profile_id = Some(id.into());
+        self
+    }
+
+    /// Sets `output_config` fields, LangChain's `output_config`, such as
+    /// `{"task_budget": {...}}` (which turns on its beta). The
+    /// [effort](Self::with_effort) and a structured output format win over
+    /// these.
+    #[must_use]
+    pub fn with_output_config(mut self, output_config: Map<String, Value>) -> Self {
+        self.options.output_config = Some(output_config);
+        self
+    }
+
+    /// Counts the input tokens of `messages` with `tools`, LangChain's
+    /// `get_num_tokens_from_messages`, through the token counting API
+    /// (`/v1/messages/count_tokens`) with the model's betas and context
+    /// management.
+    ///
+    /// On Vertex AI, `ChatAnthropicVertex` does not override it, so the
+    /// count is the base model's: the GPT-2 tokens of each message's buffer
+    /// string, tools ignored with LangChain's warning.
+    pub async fn get_num_tokens_from_messages(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+    ) -> Result<u64> {
+        #[derive(Deserialize)]
+        struct Count {
+            input_tokens: u64,
+        }
+        if self.vertex.is_some() {
+            if !tools.is_empty() {
+                tracing::warn!(
+                    "Counting tokens in tool schemas is not yet supported. Ignoring tools."
+                );
+            }
+            let count = langchain_core::language_models::gpt2_num_tokens_from_messages(messages)?;
+            return Ok(u64::try_from(count).unwrap_or(u64::MAX));
+        }
+        let mut request = ChatRequest::new(messages.to_vec());
+        request.tools = tools.to_vec();
+        let options = request::Options {
+            context_management: self.options.context_management.clone(),
+            max_tokens: self.options.max_tokens,
+            ..request::Options::default()
+        };
+        let body = WireRequest::new(&self.model, &request, &options, self.traits(), false)?;
+        let Value::Object(mut full) =
+            serde_json::to_value(&body).map_err(|e| Error::Parse(e.to_string()))?
+        else {
+            return Err(Error::Parse("the request is not an object".into()));
+        };
+        let mut count = Map::new();
+        for key in ["model", "messages", "system", "tools", "context_management"] {
+            if let Some(value) = full.remove(key) {
+                count.insert(key.into(), value);
+            }
+        }
+        let reply: Count = self.http.post_json(COUNT_TOKENS_PATH, &count).await?;
+        Ok(reply.input_tokens)
+    }
+
+    /// The client for a request, with the beta features it needs added to
+    /// the model's.
+    fn client_for(&self, body: &WireRequest<'_>) -> Result<std::borrow::Cow<'_, HttpClient>> {
+        // `ChatAnthropicVertex` sends only the betas it was given.
+        if self.vertex.is_some() {
+            return Ok(std::borrow::Cow::Borrowed(&self.http));
+        }
+        let missing: Vec<&str> = body
+            .required_betas(&self.betas)
+            .into_iter()
+            .filter(|beta| !self.betas.iter().any(|b| b == beta))
+            .collect();
+        if missing.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(&self.http));
+        }
+        let all: Vec<&str> = self.betas.iter().map(String::as_str).chain(missing).collect();
+        Ok(std::borrow::Cow::Owned(
+            self.http.clone().with_header("anthropic-beta", &all.join(","))?,
+        ))
+    }
+
     /// Turns on a beta feature, LangChain's `betas`: the names go,
     /// comma-separated, in the `anthropic-beta` header. For example
     /// `files-api-2025-04-14` for image and file blocks given by file id.
@@ -167,7 +396,7 @@ impl ChatModel for ChatAnthropic {
     }
 
     fn supports_native_structured_output(&self) -> bool {
-        true
+        self.vertex.is_none()
     }
 
     /// `ChatAnthropic.with_structured_output`: function calling by default,
@@ -175,6 +404,17 @@ impl ChatModel for ChatAnthropic {
     /// forced tool choice (then the reply must call it), and JSON mode as an
     /// alias of JSON schema. `strict` is not passed on.
     fn structured_output_style(&self, _request: &ChatRequest) -> StructuredOutputStyle {
+        // `ChatAnthropicVertex.with_structured_output` always calls the
+        // schema's tool, forced by name.
+        if self.vertex.is_some() {
+            return StructuredOutputStyle {
+                tool_choice: StructuredToolChoice::Named,
+                json_mode: Some(StructuredOutputMethod::FunctionCalling),
+                json_schema: Some(StructuredOutputMethod::FunctionCalling),
+                strict_tools: false,
+                ..StructuredOutputStyle::LANGCHAIN_CORE
+            };
+        }
         let unforced = self.options.thinking_on() || !supports_forced_tool_choice(&self.model);
         StructuredOutputStyle {
             tool_choice: if unforced {
@@ -204,16 +444,56 @@ impl ChatModel for ChatAnthropic {
     }
 
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
-        let body = WireRequest::new(&self.model, request, &self.options, self.traits(), false)?;
-        let response: WireResponse = self.http.post_json(PATH, &body).await?;
+        let options = self.request_options();
+        let body = WireRequest::new(&self.model, request, &options, self.traits(), false)?;
+        let (path, json) = self.target(&body, false)?;
+        let client = self.client_for(&body)?;
+        let response: WireResponse = match &self.vertex {
+            Some(vertex) => vertex.retry.run(|| client.post_json(&path, &json)).await?,
+            None => client.post_json(&path, &json).await?,
+        };
         Ok(response.into_message())
     }
 
     async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
-        let body = WireRequest::new(&self.model, request, &self.options, self.traits(), true)?;
-        let bytes = self.http.post_stream(PATH, &body).await?;
+        let options = self.request_options();
+        let body = WireRequest::new(&self.model, request, &options, self.traits(), true)?;
+        let (path, json) = self.target(&body, true)?;
+        let client = self.client_for(&body)?;
+        // `ChatAnthropicVertex` retries opening the stream.
+        let bytes = match &self.vertex {
+            Some(vertex) => vertex.retry.run(|| client.post_stream(&path, &json)).await?,
+            None => client.post_stream(&path, &json).await?,
+        };
         let max = self.http.max_response_bytes();
         Ok(chunk_stream(decode_sse(bytes, max), Decoder::new(max)))
+    }
+}
+
+/// `ChatAnthropicVertex._format_params`'s `cache_control`: on the last
+/// block of the last message with a block to carry it, a text message
+/// becoming a text block.
+fn vertex_cache_control(request: &mut Map<String, Value>, cache_control: Value) {
+    let Some(Value::Array(messages)) = request.get_mut("messages") else { return };
+    for message in messages.iter_mut().rev() {
+        match message.get_mut("content") {
+            Some(Value::Array(blocks)) => {
+                if let Some(Value::Object(last)) =
+                    blocks.iter_mut().rev().find(|block| block.is_object())
+                {
+                    last.insert("cache_control".into(), cache_control);
+                    return;
+                }
+            }
+            Some(content @ Value::String(_)) => {
+                let text = content.take();
+                *content = serde_json::json!([
+                    {"type": "text", "text": text, "cache_control": cache_control}
+                ]);
+                return;
+            }
+            _ => {}
+        }
     }
 }
 

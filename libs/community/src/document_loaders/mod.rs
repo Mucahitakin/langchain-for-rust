@@ -53,18 +53,30 @@ pub mod gcs;
 pub mod gitbook;
 #[cfg(feature = "github")]
 pub mod github;
+#[cfg(feature = "google-drive")]
+pub mod google_drive;
 #[cfg(feature = "jira")]
 pub mod jira;
 #[cfg(feature = "notion-api")]
 pub mod notion_api;
 #[cfg(feature = "openai-whisper")]
 pub mod openai_whisper;
+#[cfg(feature = "outlook-message")]
+pub mod outlook_message;
 #[cfg(feature = "recursive-url")]
 pub mod recursive_url;
 #[cfg(feature = "s3")]
 pub mod s3;
 #[cfg(feature = "sitemap")]
 pub mod sitemap;
+#[cfg(feature = "unstructured")]
+pub mod unstructured;
+#[cfg(any(feature = "unstructured-excel", feature = "unstructured-email"))]
+pub mod unstructured_elements;
+#[cfg(feature = "unstructured-email")]
+pub mod unstructured_email;
+#[cfg(feature = "unstructured-excel")]
+pub mod unstructured_excel;
 #[cfg(feature = "web")]
 pub mod web_base;
 #[cfg(feature = "youtube")]
@@ -105,12 +117,16 @@ pub use langchain_document_loaders::Limits;
 pub use notion_api::{NotionApiLoader, NotionTarget};
 #[cfg(feature = "openai-whisper")]
 pub use openai_whisper::OpenAIWhisperAudio;
+#[cfg(feature = "outlook-message")]
+pub use outlook_message::OutlookMessageLoader;
 #[cfg(feature = "recursive-url")]
 pub use recursive_url::RecursiveUrlLoader;
 #[cfg(feature = "s3")]
 pub use s3::{S3Addressing, S3Bucket, S3DirectoryLoader, S3Loader};
 #[cfg(feature = "sitemap")]
 pub use sitemap::SitemapLoader;
+#[cfg(feature = "unstructured")]
+pub use unstructured::UnstructuredLoader;
 #[cfg(feature = "web")]
 pub use web_base::WebBaseLoader;
 #[cfg(feature = "youtube")]

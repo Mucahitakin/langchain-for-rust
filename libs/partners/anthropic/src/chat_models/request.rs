@@ -14,7 +14,10 @@ use serde_json::{Map, Value, json};
 
 use super::response::citation_from_v1;
 use super::transform::transform_schema;
-use crate::{CACHE_CONTROL, DEFER_LOADING, PROVIDER, SERVER_TOOLS};
+use crate::{
+    CACHE_CONTROL, CONTAINER, CONTEXT_MANAGEMENT, DEFER_LOADING, MCP_SERVERS, OUTPUT_CONFIG,
+    PROVIDER, SERVER_TOOLS, USER_PROFILE_ID,
+};
 
 /// How much the model thinks and writes. Not every model has every level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -119,8 +122,27 @@ pub(super) struct Options {
     pub top_p: Option<f32>,
     pub prompt_caching: bool,
     pub refusal_fallback: bool,
+    /// LangChain's `context_management`.
+    pub context_management: Option<Value>,
+    /// LangChain's `mcp_servers`.
+    pub mcp_servers: Option<Vec<Value>>,
+    /// LangChain's `container`: an id, or an object of container settings.
+    pub container: Option<Value>,
+    /// LangChain's `reuse_last_container`.
+    pub reuse_last_container: bool,
+    /// LangChain's `inference_geo`.
+    pub inference_geo: Option<String>,
+    /// LangChain's `user_profile_id`.
+    pub user_profile_id: Option<String>,
+    /// LangChain's `output_config`, under the effort and format.
+    pub output_config: Option<Map<String, Value>>,
     /// `max_tokens` when the request sets none.
     pub max_tokens: u32,
+    /// Builds the request as `langchain-google-vertexai`'s
+    /// `ChatAnthropicVertex._format_params`: no model checks, sampling as
+    /// set, a forced tool choice kept with thinking, and `cache_control`
+    /// left for the last message (see `ChatAnthropic::vertex`).
+    pub vertex: bool,
 }
 
 impl Options {
@@ -151,7 +173,7 @@ pub(super) struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    output_config: Option<OutputConfig>,
+    output_config: Option<Map<String, Value>>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     stop_sequences: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -159,15 +181,21 @@ pub(super) struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     fallbacks: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    context_management: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp_servers: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    container: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_profile_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inference_geo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
-}
-
-#[derive(Serialize)]
-struct OutputConfig {
+    /// On Vertex AI, `parallel_tool_calls` as `ChatAnthropicVertex` passes
+    /// it on: a raw field of the request.
     #[serde(skip_serializing_if = "Option::is_none")]
-    effort: Option<Effort>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    format: Option<Format>,
+    parallel_tool_calls: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -235,6 +263,11 @@ struct ProviderOptions<'a> {
     cache_control: Option<&'a Value>,
     deferred: Vec<&'a str>,
     server_tools: &'a [Value],
+    context_management: Option<&'a Value>,
+    mcp_servers: Option<&'a [Value]>,
+    container: Option<&'a Value>,
+    user_profile_id: Option<&'a str>,
+    output_config: Option<&'a Map<String, Value>>,
 }
 
 impl<'a> ProviderOptions<'a> {
@@ -269,7 +302,43 @@ impl<'a> ProviderOptions<'a> {
                 "`{DEFER_LOADING}` names a tool that is not in the request: {unknown}"
             )));
         }
-        Ok(Self { cache_control, deferred, server_tools })
+        let context_management = match field(CONTEXT_MANAGEMENT) {
+            None | Some(Value::Null) => None,
+            Some(value @ Value::Object(_)) => Some(value),
+            Some(_) => return Err(invalid(CONTEXT_MANAGEMENT)),
+        };
+        let mcp_servers = match field(MCP_SERVERS) {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(servers)) if servers.iter().all(Value::is_object) => {
+                Some(servers.as_slice())
+            }
+            Some(_) => return Err(invalid(MCP_SERVERS)),
+        };
+        let container = match field(CONTAINER) {
+            None | Some(Value::Null) => None,
+            Some(value @ (Value::Object(_) | Value::String(_))) => Some(value),
+            Some(_) => return Err(invalid(CONTAINER)),
+        };
+        let user_profile_id = match field(USER_PROFILE_ID) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) => Some(id.as_str()),
+            Some(_) => return Err(invalid(USER_PROFILE_ID)),
+        };
+        let output_config = match field(OUTPUT_CONFIG) {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(config)) => Some(config),
+            Some(_) => return Err(invalid(OUTPUT_CONFIG)),
+        };
+        Ok(Self {
+            cache_control,
+            deferred,
+            server_tools,
+            context_management,
+            mcp_servers,
+            container,
+            user_profile_id,
+            output_config,
+        })
     }
 }
 
@@ -347,17 +416,24 @@ impl<'a> WireRequest<'a> {
         traits: ProfileTraits,
         stream: bool,
     ) -> Result<Self> {
-        check_thinking(model, options)?;
+        let extra = ProviderOptions::of(request)?;
         // The request's temperature wins over the model's, as call-time
         // keyword arguments do over fields in LangChain.
         let temperature = request.temperature.or(options.temperature);
-        let sampling = sampling(model, temperature, options.top_k, options.top_p)?;
-        let extra = ProviderOptions::of(request)?;
+        let sampling = if options.vertex {
+            (temperature, options.top_k, options.top_p)
+        } else {
+            check_thinking(model, options, extra.output_config)?;
+            sampling(model, temperature, options.top_k, options.top_p)?
+        };
+        // `ChatAnthropicVertex` puts `cache_control` on the last message
+        // only, not on the system prompt or the tools.
+        let breakpoint = extra.cache_control.filter(|_| !options.vertex);
         let (system, messages) =
-            format_messages(&request.messages, traits.mid_conversation_system_messages)?;
+            format_messages(&request.messages, traits.mid_conversation_system_messages, model)?;
         // Empty text cannot carry a breakpoint (the API rejects empty text
         // blocks), so it stays as it is.
-        let system = match (system, extra.cache_control) {
+        let system = match (system, breakpoint) {
             (Some(System::Text(text)), Some(cache_control)) if !text.is_empty() => {
                 Some(System::Blocks(vec![
                     json!({"type": "text", "text": text, "cache_control": cache_control}),
@@ -416,8 +492,7 @@ impl<'a> WireRequest<'a> {
                         .contains(&tool.name.as_str())
                         .then_some(true)
                         .filter(|_| unset("defer_loading")),
-                    cache_control: extra
-                        .cache_control
+                    cache_control: breakpoint
                         .filter(|_| Some(i) == last_tool && unset("cache_control")),
                     extras,
                 })
@@ -435,7 +510,39 @@ impl<'a> WireRequest<'a> {
             .map(|s| transform_schema(&s.schema))
             .transpose()?
             .map(|schema| Format { r#type: "json_schema", schema });
-        let has_output_config = options.effort.is_some() || format.is_some();
+        // LangChain's precedence: the call's `output_config` over the effort
+        // over the model's `output_config`; the format last.
+        let mut output_config = options.output_config.clone().unwrap_or_default();
+        if let Some(effort) = options.effort {
+            output_config.insert(
+                "effort".into(),
+                serde_json::to_value(effort).map_err(|e| Error::Parse(e.to_string()))?,
+            );
+        }
+        if let Some(call) = extra.output_config {
+            output_config.extend(call.clone());
+        }
+        if let Some(format) = format {
+            output_config.insert(
+                "format".into(),
+                serde_json::to_value(format).map_err(|e| Error::Parse(e.to_string()))?,
+            );
+        }
+        let container = container(request, options, &extra);
+        if container.as_ref().and_then(|c| c.get("skills")).is_some_and(truthy)
+            && !tools.iter().any(|tool| match tool {
+                AnyTool::Server(definition) => definition
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.starts_with("code_execution")),
+                AnyTool::Client(_) => false,
+            })
+        {
+            tracing::warn!(
+                "Skills require a code execution tool to be bound, e.g. \
+                 `bind_tools([{{\"type\": \"code_execution_20260521\", \"name\": \"code_execution\"}}])`."
+            );
+        }
         Ok(Self {
             model,
             max_tokens: request.max_tokens.unwrap_or(options.max_tokens),
@@ -447,13 +554,168 @@ impl<'a> WireRequest<'a> {
             tools,
             tool_choice: wire_tool_choice(request, options),
             thinking: thinking(options, traits),
-            output_config: has_output_config
-                .then_some(OutputConfig { effort: options.effort, format }),
+            output_config: (!output_config.is_empty()).then_some(output_config),
             stop_sequences: &request.stop,
             cache_control,
             fallbacks: (options.refusal_fallback && !stream).then_some("default"),
+            context_management: extra
+                .context_management
+                .cloned()
+                .or_else(|| options.context_management.clone()),
+            mcp_servers: extra
+                .mcp_servers
+                .map(<[Value]>::to_vec)
+                .or_else(|| options.mcp_servers.clone()),
+            container,
+            user_profile_id: extra
+                .user_profile_id
+                .map(str::to_owned)
+                .or_else(|| options.user_profile_id.clone()),
+            inference_geo: options.inference_geo.clone(),
             stream: stream.then_some(true),
+            parallel_tool_calls: request.parallel_tool_calls.filter(|_| options.vertex),
         })
+    }
+}
+
+/// Beta features tools of these types need, LangChain's `_TOOL_TYPE_TO_BETA`.
+const TOOL_TYPE_TO_BETA: [(&str, &str); 9] = [
+    ("web_fetch_20250910", "web-fetch-2025-09-10"),
+    ("code_execution_20250522", "code-execution-2025-05-22"),
+    ("mcp_toolset", "mcp-client-2025-11-20"),
+    ("memory_20250818", "context-management-2025-06-27"),
+    ("computer_20250124", "computer-use-2025-01-24"),
+    ("computer_20251124", "computer-use-2025-11-24"),
+    ("tool_search_tool_regex_20251119", "advanced-tool-use-2025-11-20"),
+    ("tool_search_tool_bm25_20251119", "advanced-tool-use-2025-11-20"),
+    ("advisor_20260301", "advisor-tool-2026-03-01"),
+];
+const ADVANCED_TOOL_USE_BETA: &str = "advanced-tool-use-2025-11-20";
+const MCP_CLIENT_BETA: &str = "mcp-client-2025-11-20";
+const TASK_BUDGETS_BETA: &str = "task-budgets-2026-03-13";
+const USER_PROFILES_BETA: &str = "user-profiles-2026-03-24";
+/// Beta to send `tool_addition` / `tool_removal` blocks.
+const MID_CONVERSATION_TOOL_CHANGES_BETA: &str = "mid-conversation-tool-changes-2026-07-01";
+/// Beta to define a tool in a `tool_addition` block.
+const INLINE_TOOLS_BETA: &str = "inline-tools-2026-09-15";
+
+impl WireRequest<'_> {
+    /// The beta features this request needs on top of the model's, in
+    /// LangChain's order: those of server tool types, `input_examples`,
+    /// `mcp_servers`, `output_config.task_budget` and `user_profile_id`.
+    pub fn required_betas(&self, model_betas: &[String]) -> Vec<&'static str> {
+        fn push(betas: &mut Vec<&'static str>, beta: &'static str) {
+            if !betas.contains(&beta) {
+                betas.push(beta);
+            }
+        }
+        let mut betas: Vec<&'static str> = Vec::new();
+        let mut input_examples = false;
+        for tool in &self.tools {
+            let (kind, examples) = match tool {
+                AnyTool::Server(definition) => (
+                    definition.get("type").and_then(Value::as_str),
+                    definition.get("input_examples").is_some_and(truthy),
+                ),
+                AnyTool::Client(tool) => {
+                    (None, tool.extras.get("input_examples").is_some_and(truthy))
+                }
+            };
+            if let Some((_, beta)) =
+                kind.and_then(|k| TOOL_TYPE_TO_BETA.iter().find(|(t, _)| *t == k))
+            {
+                push(&mut betas, beta);
+            }
+            input_examples |= examples;
+        }
+        if input_examples {
+            push(&mut betas, ADVANCED_TOOL_USE_BETA);
+        }
+        if self.mcp_servers.as_ref().is_some_and(|servers| !servers.is_empty()) {
+            push(&mut betas, MCP_CLIENT_BETA);
+        }
+        if self.output_config.as_ref().and_then(|c| c.get("task_budget")).is_some_and(truthy) {
+            push(&mut betas, TASK_BUDGETS_BETA);
+        }
+        // Tool changes in system turns sent in place, LangChain's
+        // `_has_tool_change_block` / `_has_inline_tool_definition`.
+        let system_blocks = self
+            .messages
+            .iter()
+            .filter(|message| message.role == "system")
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                Block::Owned(value) => Some(value),
+                Block::Raw(value) => Some(*value),
+                Block::Known(_) => None,
+            });
+        let (mut tool_change, mut inline) = (false, false);
+        for block in system_blocks {
+            let kind = block.get("type").and_then(Value::as_str);
+            if kind.is_some_and(|k| TOOL_CHANGE_BLOCK_TYPES.contains(&k)) {
+                tool_change = true;
+            }
+            if kind == Some("tool_addition")
+                && block.get("tool").and_then(|t| t.get("type")).and_then(Value::as_str)
+                    == Some("tool_definition")
+            {
+                inline = true;
+            }
+        }
+        let explicit = |beta: &str, betas: &[&str]| {
+            model_betas.iter().any(|b| b == beta) || betas.contains(&beta)
+        };
+        let tool_change_beta = if inline {
+            Some(INLINE_TOOLS_BETA)
+        } else if tool_change && !explicit(INLINE_TOOLS_BETA, &betas) {
+            Some(MID_CONVERSATION_TOOL_CHANGES_BETA)
+        } else {
+            None
+        };
+        if let Some(beta) = tool_change_beta {
+            push(&mut betas, beta);
+        }
+        if self.user_profile_id.as_ref().is_some_and(|id| !id.is_empty()) {
+            push(&mut betas, USER_PROFILES_BETA);
+        }
+        betas
+    }
+}
+
+/// The container: the call's, else the model's; with
+/// `reuse_last_container` and no id, the id from the most recent reply's
+/// `response_metadata["container"]`, as LangChain does.
+fn container(
+    request: &ChatRequest,
+    options: &Options,
+    extra: &ProviderOptions<'_>,
+) -> Option<Value> {
+    let container = extra.container.cloned().or_else(|| options.container.clone());
+    let has_id = match &container {
+        Some(Value::String(id)) => !id.is_empty(),
+        Some(Value::Object(fields)) => fields.get("id").is_some_and(truthy),
+        _ => false,
+    };
+    if !options.reuse_last_container || has_id {
+        return container;
+    }
+    let last = request.messages.iter().rev().find_map(|message| match message {
+        Message::Ai(reply) => reply
+            .response_metadata
+            .get("container")
+            .filter(|c| c.is_object())
+            .and_then(|c| c.get("id"))
+            .filter(|id| truthy(id))
+            .cloned(),
+        _ => None,
+    });
+    match (container, last) {
+        (Some(Value::Object(mut fields)), Some(id)) => {
+            fields.insert("id".into(), id);
+            Some(Value::Object(fields))
+        }
+        (_, Some(id)) => Some(id),
+        (container, None) => container,
     }
 }
 
@@ -576,7 +838,22 @@ fn thinking(options: &Options, traits: ProfileTraits) -> Option<Value> {
 }
 
 /// The `thinking` checks of LangChain's `_assert_valid_model_configuration`.
-fn check_thinking(model: &str, options: &Options) -> Result<()> {
+/// The effort checked is the resolved `output_config.effort`: the model's
+/// `output_config`, then its effort, then the call's `output_config`.
+fn check_thinking(
+    model: &str,
+    options: &Options,
+    call_output_config: Option<&Map<String, Value>>,
+) -> Result<()> {
+    let mut effort = options.output_config.as_ref().and_then(|c| c.get("effort")).cloned();
+    if let Some(level) = options.effort {
+        effort = serde_json::to_value(level).ok();
+    }
+    if let Some(level) = call_output_config.and_then(|c| c.get("effort")) {
+        effort = Some(level.clone());
+    }
+    let strong_effort =
+        effort.as_ref().and_then(Value::as_str).filter(|e| matches!(*e, "xhigh" | "max"));
     let fable = model.starts_with("claude-fable-5") || model.starts_with("claude-mythos-5-2");
     let sonnet_55 = model.starts_with("claude-sonnet-5-5");
     let opus_5 = model.starts_with("claude-opus-5");
@@ -591,10 +868,8 @@ fn check_thinking(model: &str, options: &Options) -> Result<()> {
                  for {model}; use adaptive thinking and `output_config.effort` instead."
             )))
         }
-        Some(Thinking::Disabled)
-            if opus_5 && matches!(options.effort, Some(Effort::XHigh | Effort::Max)) =>
-        {
-            let effort = if options.effort == Some(Effort::Max) { "max" } else { "xhigh" };
+        Some(Thinking::Disabled) if opus_5 && strong_effort.is_some() => {
+            let effort = strong_effort.unwrap_or_default();
             Err(Error::InvalidInput(format!(
                 "`thinking={{\"type\": \"disabled\"}}` is not supported for {model} with \
                  `output_config.effort='{effort}'`; use adaptive thinking, omit `thinking`, or \
@@ -647,10 +922,12 @@ fn wire_tool_choice(request: &ChatRequest, options: &Options) -> Option<Value> {
         .and_then(|c| c.get("type"))
         .and_then(Value::as_str)
         .is_some_and(|t| t == "any" || t == "tool");
-    if forced && options.thinking_on() {
+    if forced && options.thinking_on() && !options.vertex {
         choice = None;
     }
-    if let Some(parallel) = request.parallel_tool_calls {
+    // `ChatAnthropicVertex.bind_tools` passes `parallel_tool_calls` on as
+    // it is (see `WireRequest::parallel_tool_calls`).
+    if let Some(parallel) = request.parallel_tool_calls.filter(|_| !options.vertex) {
         let mut value = choice.unwrap_or_else(|| json!({"type": "auto"}));
         if let Some(object) = value.as_object_mut() {
             object.insert("disable_parallel_tool_use".into(), Value::Bool(!parallel));
@@ -684,7 +961,7 @@ type SystemRun<'a> = Vec<&'a Message>;
 /// text; otherwise the messages become a block list (plain text as a text
 /// block), narrowed to what Anthropic accepts. Tool-change blocks are kept
 /// only when `preserve_tool_changes`.
-fn system_content<'a>(run: &[&'a Message], preserve_tool_changes: bool) -> System<'a> {
+fn system_content<'a>(run: &[&'a Message], preserve_tool_changes: bool, model: &str) -> System<'a> {
     if let [Message::System { content, content_blocks, .. }] = run
         && content_blocks.is_empty()
     {
@@ -697,7 +974,9 @@ fn system_content<'a>(run: &[&'a Message], preserve_tool_changes: bool) -> Syste
                 blocks.push(json!({"type": "text", "text": content}));
             } else {
                 blocks.extend(
-                    content_blocks.iter().filter_map(|b| system_block(b, preserve_tool_changes)),
+                    content_blocks
+                        .iter()
+                        .filter_map(|b| system_block(b, preserve_tool_changes, model)),
                 );
             }
         }
@@ -709,7 +988,16 @@ fn system_content<'a>(run: &[&'a Message], preserve_tool_changes: bool) -> Syste
 /// `_format_system_content`: text with its `cache_control` and citations, and
 /// `tool_addition` / `tool_removal` blocks when `preserve_tool_changes`.
 /// Anything else is left out, as Anthropic rejects it.
-fn system_block(block: &ContentBlock, preserve_tool_changes: bool) -> Option<Value> {
+fn system_block(block: &ContentBlock, preserve_tool_changes: bool, model: &str) -> Option<Value> {
+    // LangChain's warnings for the blocks it drops.
+    let unrecognized = |kind: &str| {
+        tracing::warn!(
+            "Unrecognized system content block '{kind}' was dropped. Anthropic accepts `text` \
+             in any system message, plus `tool_addition` and `tool_removal` on a \
+             mid-conversation one."
+        );
+        None
+    };
     match block {
         ContentBlock::Text { text, annotations, extras, .. } => {
             let mut out = Map::new();
@@ -737,24 +1025,34 @@ fn system_block(block: &ContentBlock, preserve_tool_changes: bool) -> Option<Val
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 Some(Value::Object(narrowed))
-            } else if preserve_tool_changes && TOOL_CHANGE_BLOCK_TYPES.contains(&kind) {
-                Some(value.clone())
-            } else {
+            } else if TOOL_CHANGE_BLOCK_TYPES.contains(&kind) {
+                if preserve_tool_changes {
+                    return Some(value.clone());
+                }
+                tracing::warn!(
+                    "Tool-change block '{kind}' was dropped: it is only valid on a \
+                     `SystemMessage` sent in place, and this one was hoisted into the top-level \
+                     `system` field. Use a model whose profile sets \
+                     `mid_conversation_system_messages` and place the message after a human or \
+                     tool message, either last or before an AI message (model: '{model}')."
+                );
                 None
+            } else {
+                unrecognized(kind)
             }
         }
-        _ => None,
+        other => unrecognized(other.type_name()),
     }
 }
 
 /// System turns sent where they are, LangChain's
 /// `_format_in_place_system_messages`; one whose content is narrowed away
 /// entirely (or is empty) is left out, as Anthropic rejects it.
-fn in_place_system_turns<'a>(pending: &[SystemRun<'a>]) -> Vec<WireMessage<'a>> {
+fn in_place_system_turns<'a>(pending: &[SystemRun<'a>], model: &str) -> Vec<WireMessage<'a>> {
     pending
         .iter()
         .filter_map(|run| {
-            let content: Vec<Block<'a>> = match system_content(run, true) {
+            let content: Vec<Block<'a>> = match system_content(run, true, model) {
                 System::Text(text) if text.is_empty() => return None,
                 System::Text(Cow::Borrowed(text)) => vec![text_block(text)],
                 System::Text(Cow::Owned(text)) => {
@@ -795,6 +1093,7 @@ fn hoist<'a>(
     system: &mut Option<System<'a>>,
     claimed: &mut bool,
     run: &[&'a Message],
+    model: &str,
 ) -> Result<()> {
     if *claimed {
         return Err(Error::InvalidInput(
@@ -802,7 +1101,14 @@ fn hoist<'a>(
         ));
     }
     *claimed = true;
-    *system = Some(system_content(run, false));
+    *system = Some(system_content(run, false, model));
+    // LangChain's `_warn_system_message_hoisted`.
+    tracing::warn!(
+        "A non-leading `SystemMessage` was moved to the top-level `system` field and now \
+         applies to the entire conversation. To send it in place, use a model whose profile \
+         sets `mid_conversation_system_messages` and place it after a human or tool message, \
+         either last or before an AI message (model: '{model}')."
+    );
     Ok(())
 }
 
@@ -814,10 +1120,11 @@ fn hoist<'a>(
 /// result), or another such system message; it is then sent before the next
 /// assistant turn or at the end. Otherwise it is moved into the `system`
 /// field, which fails if that is already taken.
-fn format_messages(
-    messages: &[Message],
+fn format_messages<'a>(
+    messages: &'a [Message],
     mid_conversation_system_messages: bool,
-) -> Result<(Option<System<'_>>, Vec<WireMessage<'_>>)> {
+    model: &str,
+) -> Result<(Option<System<'a>>, Vec<WireMessage<'a>>)> {
     let mut system: Option<System<'_>> = None;
     let mut claimed = false;
     let mut pending: Vec<SystemRun<'_>> = Vec::new();
@@ -837,14 +1144,14 @@ fn format_messages(
             position += 1;
             previous_was_tool = false;
             if first {
-                system = Some(system_content(&run, true));
+                system = Some(system_content(&run, true, model));
                 claimed = true;
             } else if mid_conversation_system_messages
                 && (!pending.is_empty() || previous_turn_allows_system(out.last()))
             {
                 pending.push(run);
             } else {
-                hoist(&mut system, &mut claimed, &run)?;
+                hoist(&mut system, &mut claimed, &run, model)?;
             }
             continue;
         }
@@ -886,10 +1193,10 @@ fn format_messages(
         let merges = is_tool && previous_was_tool && !out.is_empty();
         if (merges || !content.is_empty()) && !pending.is_empty() {
             if role == "assistant" {
-                out.extend(in_place_system_turns(&pending));
+                out.extend(in_place_system_turns(&pending, model));
             } else {
                 for run in &pending {
-                    hoist(&mut system, &mut claimed, run)?;
+                    hoist(&mut system, &mut claimed, run, model)?;
                 }
             }
             pending.clear();
@@ -902,7 +1209,7 @@ fn format_messages(
         }
         previous_was_tool = is_tool;
     }
-    out.extend(in_place_system_turns(&pending));
+    out.extend(in_place_system_turns(&pending, model));
     // An empty block list carries no instructions, so the field is dropped.
     if matches!(&system, Some(System::Blocks(blocks)) if blocks.is_empty()) {
         system = None;

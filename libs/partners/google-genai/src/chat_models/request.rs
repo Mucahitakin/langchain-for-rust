@@ -4,11 +4,13 @@ use std::borrow::Cow;
 
 use langchain_core::language_models::{ChatRequest, ToolChoice};
 use langchain_core::messages::DataContent;
+use langchain_core::tools::ToolDefinition;
 use langchain_core::{AiMessage, ContentBlock, Error, Message, Result, ToolMessage};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::GENERATED_ID_PREFIX;
+use super::settings::{GeminiSettings, generation_config_wire, is_tts_model};
 
 /// The body of a `generateContent` or `streamGenerateContent` request.
 ///
@@ -21,11 +23,29 @@ pub struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     system_instruction: Option<SystemInstruction<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    tools: Vec<WireTools<'a>>,
+    tools: Vec<WireTool<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_config: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    safety_settings: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "generation_config_json")]
     generation_config: Option<GenerationConfig<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cached_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    labels: Option<Map<String, Value>>,
+    /// The tool choice as LangChain names it, for its error message.
+    #[serde(skip)]
+    tool_choice_repr: Option<String>,
+}
+
+/// A tool: the function declarations, or a built-in tool such as
+/// `{"googleSearch": {}}`.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WireTool<'a> {
+    Functions(WireTools<'a>),
+    Builtin(Value),
 }
 
 #[derive(Serialize)]
@@ -62,6 +82,87 @@ struct GenerationConfig<'a> {
     response_mime_type: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_json_schema: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frequency_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presence_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_modalities: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speech_config: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_resolution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_logprobs: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logprobs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio_timestamp: Option<bool>,
+    /// The call's `generation_config` (camel-case keys), merged over the
+    /// fields above when serialized; a `null` removes a field.
+    #[serde(skip)]
+    overrides: Map<String, Value>,
+}
+
+/// The generation config as `_prepare_params` builds it: the settings, then
+/// the call's `generation_config` over them (`_merge_generation_config`),
+/// then the structured output's MIME type and schema
+/// (`_add_response_parameters`).
+fn generation_config_json<S: serde::Serializer>(
+    config: &Option<GenerationConfig<'_>>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::Error as _;
+    let Some(config) = config else { return serializer.serialize_none() };
+    let mut json = serde_json::to_value(config).map_err(S::Error::custom)?;
+    if let Value::Object(fields) = &mut json {
+        for (key, value) in &config.overrides {
+            if value.is_null() {
+                fields.remove(key);
+            } else {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+        if let Some(mime_type) = config.response_mime_type {
+            fields.insert("responseMimeType".into(), mime_type.into());
+        }
+        if let Some(schema) = config.response_json_schema {
+            fields.insert("responseJsonSchema".into(), schema.clone());
+        }
+    }
+    json.serialize(serializer)
+}
+
+impl GenerationConfig<'_> {
+    fn is_empty(&self) -> bool {
+        self.thinking_config.is_none()
+            && self.max_output_tokens.is_none()
+            && self.temperature.is_none()
+            && self.stop_sequences.is_empty()
+            && self.response_mime_type.is_none()
+            && self.response_json_schema.is_none()
+            && self.candidate_count.is_none()
+            && self.top_k.is_none()
+            && self.top_p.is_none()
+            && self.frequency_penalty.is_none()
+            && self.presence_penalty.is_none()
+            && self.response_modalities.is_none()
+            && self.seed.is_none()
+            && self.speech_config.is_none()
+            && self.media_resolution.is_none()
+            && self.response_logprobs.is_none()
+            && self.logprobs.is_none()
+            && self.audio_timestamp.is_none()
+            && self.overrides.is_empty()
+    }
 }
 
 #[derive(Serialize)]
@@ -98,21 +199,20 @@ enum KnownPart<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<&'a str>,
     },
+    ExecutableCode {
+        language: Cow<'a, str>,
+        code: Cow<'a, str>,
+    },
+    CodeExecutionResult {
+        outcome: Cow<'a, str>,
+        output: Cow<'a, str>,
+    },
     FunctionResponse {
         name: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<&'a str>,
-        response: Outcome<'a>,
+        response: Value,
     },
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Outcome<'a> {
-    Result(&'a str),
-    Error(&'a str),
-    /// The blocks of a multimodal result other than media, as LangChain sends them.
-    Output(Vec<&'a ContentBlock>),
 }
 
 impl<'a> WireRequest<'a> {
@@ -147,27 +247,31 @@ impl<'a> WireRequest<'a> {
             .collect();
         let schema = request.output_schema.as_ref().map(|s| &s.schema);
         let config = GenerationConfig {
-            thinking_config: None,
             max_output_tokens: request.max_tokens,
             temperature: request.temperature,
             stop_sequences: &request.stop,
             response_mime_type: schema.map(|_| "application/json"),
             response_json_schema: schema,
+            ..GenerationConfig::default()
         };
-        let has_config = config.max_output_tokens.is_some()
-            || config.temperature.is_some()
-            || !config.stop_sequences.is_empty()
-            || schema.is_some();
+        let has_config = !config.is_empty();
         Ok(Self {
             contents: contents(&request.messages, provider)?,
             system_instruction: (!system.is_empty()).then_some(SystemInstruction { parts: system }),
             tools: if declarations.is_empty() {
                 Vec::new()
             } else {
-                vec![WireTools { function_declarations: declarations }]
+                vec![WireTool::Functions(WireTools { function_declarations: declarations })]
             },
-            tool_config: request.tool_choice.as_ref().and_then(tool_config),
+            tool_config: request
+                .tool_choice
+                .as_ref()
+                .and_then(|choice| tool_config(choice, &request.tools)),
+            tool_choice_repr: request.tool_choice.as_ref().map(choice_repr),
+            safety_settings: None,
             generation_config: has_config.then_some(config),
+            cached_content: None,
+            labels: None,
         })
     }
 }
@@ -182,20 +286,242 @@ impl WireRequest<'_> {
         self
     }
 
-    /// Leaves out the sampling settings (`temperature`), for models that use
-    /// fixed sampling defaults.
+    /// Adds the [`GeminiSettings`] (already merged with the call's provider
+    /// options), as LangChain's `_prepare_request` does for `model`:
+    /// sampling and output settings in the generation config, safety
+    /// settings, built-in tools before the function declarations, labels,
+    /// and cached content, which leaves out the tools, the tool config and
+    /// the system instruction with a warning. A
+    /// text-to-speech `model` gets audio output when none is set and the Kore voice
+    /// on the Gemini API (not on Vertex AI, as `ChatVertexAI` does not), and
+    /// `logprobs`, `audio_timestamp` and `labels` are for `vertex` only.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidInput`] for an invalid setting or built-in tool.
+    pub fn with_settings(
+        mut self,
+        settings: &GeminiSettings,
+        model: &str,
+        vertex: bool,
+    ) -> Result<Self> {
+        settings.validate()?;
+        if !vertex && (settings.logprobs.is_some() || settings.audio_timestamp.is_some()) {
+            return Err(Error::InvalidInput(
+                "`logprobs` and `audio_timestamp` are Vertex AI settings".into(),
+            ));
+        }
+        let builtin = settings.builtin_tools_wire()?;
+        if !builtin.is_empty() {
+            let functions = std::mem::take(&mut self.tools);
+            self.tools = builtin.into_iter().map(WireTool::Builtin).chain(functions).collect();
+        }
+        self.tool_config = self.merged_tool_config(settings, vertex)?;
+        self.safety_settings = settings.safety_settings_wire();
+        self.labels = settings.labels.clone().filter(|labels| !labels.is_empty());
+        let mut config = self.generation_config.take().unwrap_or_default();
+        // LangChain's `n` defaults to 1 and is always sent (both Gemini
+        // classes; `ChatVertexAI` drops it when streaming, see
+        // `without_candidate_count`).
+        config.candidate_count = Some(settings.candidate_count.unwrap_or(1));
+        config.top_k = settings.top_k;
+        config.top_p = settings.top_p;
+        config.frequency_penalty = settings.frequency_penalty;
+        config.presence_penalty = settings.presence_penalty;
+        config.seed = settings.seed;
+        config.media_resolution = settings.media_resolution.clone();
+        (config.response_logprobs, config.logprobs) = settings.logprobs_wire();
+        config.audio_timestamp = settings.audio_timestamp;
+        config.response_modalities =
+            settings.response_modalities.clone().filter(|modalities| !modalities.is_empty());
+        if !vertex && is_tts_model(model) {
+            config.response_modalities.get_or_insert_with(|| vec!["AUDIO".into()]);
+            // LangChain's `config.pop("voice_name", "Kore")` never finds the
+            // key, so text-to-speech models always use the Kore voice.
+            config.speech_config =
+                Some(json!({"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Kore"}}}));
+        }
+        // `ChatVertexAI` filters the call's keyword arguments to its
+        // `_allowed_params`, which leaves `generation_config` out.
+        if !vertex && let Some(overrides) = &settings.generation_config {
+            config.overrides = generation_config_wire(overrides)?;
+        }
+        self.generation_config = (!config.is_empty()).then_some(config);
+        if let Some(cache) = &settings.cached_content {
+            let dropped: Vec<&str> = [
+                ("tools", !self.tools.is_empty()),
+                ("tool_config", self.tool_config.is_some()),
+                ("system_instruction", self.system_instruction.is_some()),
+            ]
+            .into_iter()
+            .filter_map(|(name, set)| set.then_some(name))
+            .collect();
+            if vertex {
+                // `ChatVertexAI._request_from_cached_content`: one warning
+                // per field.
+                for (name, set) in [
+                    ("system_instructions", self.system_instruction.is_some()),
+                    ("tools", !self.tools.is_empty()),
+                    ("tool_config", self.tool_config.is_some()),
+                ] {
+                    if set {
+                        tracing::warn!(
+                            "Using cached content. Parameter `{name}` will be ignored. "
+                        );
+                    }
+                }
+            } else if !dropped.is_empty() {
+                tracing::warn!(
+                    "`cached_content` is set, so {} will not be sent with the request. Gemini \
+                     requires them to be stored in the cache instead; make sure the cache was \
+                     created with them.",
+                    dropped.join(", ")
+                );
+            }
+            self.tools.clear();
+            self.tool_config = None;
+            self.system_instruction = None;
+            self.cached_content = Some(cache.clone());
+        }
+        Ok(self)
+    }
+
+    /// The tool config from the tool choice and the settings' `tool_config`.
+    ///
+    /// On the Gemini API, as `_process_tool_config`: a tool choice and a
+    /// `function_calling_config` together are an error; a tool choice with
+    /// no function declarations leaves only the `tool_config`; otherwise the
+    /// choice's `functionCallingConfig` with the `tool_config`'s
+    /// `retrievalConfig`. On Vertex AI, as `_prepare_request_gemini`: the
+    /// `tool_config` when given, else the tool choice.
+    fn merged_tool_config(&self, settings: &GeminiSettings, vertex: bool) -> Result<Option<Value>> {
+        let choice = self.tool_config.clone();
+        let config = settings.tool_config_wire();
+        if vertex {
+            return Ok(config.or(choice));
+        }
+        let Some(choice) = choice else { return Ok(config) };
+        // LangChain checks the conflict before the tools.
+        if let Some(calling) = config.as_ref().and_then(|c| c.get("functionCallingConfig")) {
+            return Err(Error::InvalidInput(format!(
+                "Cannot specify both tool_choice and tool_config.function_calling_config. \
+                 Received tool_choice={} and tool_config.function_calling_config={calling}",
+                self.tool_choice_repr.as_deref().unwrap_or("None")
+            )));
+        }
+        if self.tools.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "Received tool_choice={} but no formatted_tools=None. 'tool_choice' can only be \
+                 specified if 'tools' is specified.",
+                self.tool_choice_repr.as_deref().unwrap_or("None")
+            )));
+        }
+        // With built-in tools only, LangChain sends no function calling config.
+        let builtin_only = !self.tools.is_empty() && !self.has_function_declarations();
+        let Some(config) = config else {
+            return Ok((!builtin_only).then_some(choice));
+        };
+        if builtin_only {
+            return Ok(Some(config));
+        }
+        let mut merged = Map::new();
+        if let Some(calling) = choice.get("functionCallingConfig") {
+            merged.insert("functionCallingConfig".into(), calling.clone());
+        }
+        if let Some(retrieval) = config.get("retrievalConfig") {
+            merged.insert("retrievalConfig".into(), retrieval.clone());
+        }
+        Ok(Some(Value::Object(merged)))
+    }
+
+    fn has_function_declarations(&self) -> bool {
+        self.tools.iter().any(|tool| matches!(tool, WireTool::Functions(_)))
+    }
+
+    /// Leaves out the sampling settings (`temperature`, `top_k`, `top_p`),
+    /// for models that use fixed sampling defaults, with LangChain's warning
+    /// naming those that were set.
     #[must_use]
-    pub fn without_sampling(mut self) -> Self {
+    pub fn without_sampling(mut self, model: &str) -> Self {
         if let Some(config) = &mut self.generation_config {
+            // A field the call's `generation_config` names counts as set,
+            // even as `null` (`model_dump(exclude_unset=True)`).
+            let set = |key: &str| config.overrides.contains_key(key);
+            let ignored: Vec<&str> = [
+                ("temperature", config.temperature.is_some() || set("temperature")),
+                ("top_k", config.top_k.is_some() || set("topK")),
+                ("top_p", config.top_p.is_some() || set("topP")),
+            ]
+            .into_iter()
+            .filter_map(|(name, set)| set.then_some(name))
+            .collect();
+            if !ignored.is_empty() {
+                tracing::warn!(
+                    "Model '{model}' uses fixed sampling defaults; the sampling parameter(s) {} \
+                     will be ignored.",
+                    ignored.join(", ")
+                );
+            }
             config.temperature = None;
-            if config.thinking_config.is_none()
-                && config.max_output_tokens.is_none()
-                && config.stop_sequences.is_empty()
-                && config.response_json_schema.is_none()
-            {
+            config.top_k = None;
+            config.top_p = None;
+            for key in ["temperature", "topK", "topP"] {
+                config.overrides.remove(key);
+            }
+            if config.is_empty() {
                 self.generation_config = None;
             }
         }
+        self
+    }
+
+    /// Leaves out `candidateCount`, as `ChatVertexAI._prepare_params` does
+    /// for a streamed request.
+    #[must_use]
+    pub fn without_candidate_count(mut self) -> Self {
+        if let Some(config) = &mut self.generation_config {
+            config.candidate_count = None;
+            if config.is_empty() {
+                self.generation_config = None;
+            }
+        }
+        self
+    }
+
+    /// Puts every tool into one, as `ChatVertexAI`'s `_format_to_gapic_tool`
+    /// does: the function declarations and the built-in tools' fields in a
+    /// single tool object.
+    #[must_use]
+    pub fn with_single_tool(mut self) -> Self {
+        if self.tools.len() < 2 {
+            return self;
+        }
+        let mut merged = Map::new();
+        let mut declarations: Vec<Value> = Vec::new();
+        for tool in std::mem::take(&mut self.tools) {
+            let Ok(Value::Object(fields)) = serde_json::to_value(&tool) else { continue };
+            for (key, value) in fields {
+                match (key.as_str(), value) {
+                    ("functionDeclarations", Value::Array(items)) => declarations.extend(items),
+                    (_, value) => {
+                        merged.insert(key, value);
+                    }
+                }
+            }
+        }
+        if !declarations.is_empty() {
+            merged.insert("functionDeclarations".into(), Value::Array(declarations));
+        }
+        self.tools = vec![WireTool::Builtin(Value::Object(merged))];
+        self
+    }
+
+    /// Wraps the cached content name, for endpoints that need a full
+    /// resource name, such as Vertex AI's
+    /// `projects/{project}/locations/{location}/cachedContents/{name}`.
+    #[must_use]
+    pub fn map_cached_content(mut self, map: impl FnOnce(String) -> String) -> Self {
+        self.cached_content = self.cached_content.map(map);
         self
     }
 
@@ -205,15 +531,31 @@ impl WireRequest<'_> {
     }
 }
 
-fn tool_config(choice: &ToolChoice) -> Option<Value> {
+/// LangChain's `_tool_choice_to_tool_config`: `"any"` and `"required"`
+/// allow every function by name.
+fn tool_config(choice: &ToolChoice, tools: &[ToolDefinition]) -> Option<Value> {
     let config = match choice {
         ToolChoice::Auto => json!({"mode": "AUTO"}),
         ToolChoice::None => json!({"mode": "NONE"}),
-        ToolChoice::Required | ToolChoice::Any => json!({"mode": "ANY"}),
+        ToolChoice::Required | ToolChoice::Any => {
+            let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+            json!({"mode": "ANY", "allowedFunctionNames": names})
+        }
         ToolChoice::Tool(name) => json!({"mode": "ANY", "allowedFunctionNames": [name]}),
         _ => return None,
     };
     Some(json!({"functionCallingConfig": config}))
+}
+
+/// The tool choice as the string LangChain is given.
+fn choice_repr(choice: &ToolChoice) -> String {
+    match choice {
+        ToolChoice::Auto => "'auto'".into(),
+        ToolChoice::None => "'none'".into(),
+        ToolChoice::Required => "'required'".into(),
+        ToolChoice::Tool(name) => format!("'{name}'"),
+        _ => "'any'".into(),
+    }
 }
 
 /// System messages are left out; they go into `systemInstruction`.
@@ -389,6 +731,49 @@ fn model_parts<'a>(reply: &'a AiMessage, provider: &str) -> Vec<Part<'a>> {
                     id: wire_id(id),
                 }))
             }
+            // Code execution, as LangChain's `_parse_chat_history` sends it
+            // back; other server tools have no part to send.
+            ContentBlock::ServerToolCall(call) if call.name == "code_interpreter" => {
+                let field = |name: &str, default: &'static str| {
+                    call.args
+                        .get(name)
+                        .and_then(Value::as_str)
+                        .map_or(Cow::Borrowed(default), Cow::Borrowed)
+                };
+                Some(Part::Known(KnownPart::ExecutableCode {
+                    language: field("language", "python"),
+                    code: field("code", ""),
+                }))
+            }
+            ContentBlock::ServerToolResult(result)
+                if result
+                    .extras
+                    .get("block_type")
+                    .is_none_or(|t| t.is_null() || t == "code_execution_result")
+                    && result
+                        .extras
+                        .get("step_type")
+                        .is_none_or(|t| t.is_null() || t == "code_execution_result") =>
+            {
+                let outcome = match result.extras.get("outcome") {
+                    Some(Value::String(outcome)) => Cow::Borrowed(outcome.as_str()),
+                    Some(Value::Number(n)) => Cow::Borrowed(match n.as_i64() {
+                        Some(1) => "OUTCOME_OK",
+                        Some(2) => "OUTCOME_FAILED",
+                        _ => "OUTCOME_UNSPECIFIED",
+                    }),
+                    _ => Cow::Borrowed(match result.status {
+                        langchain_core::messages::ServerToolStatus::Success => "OUTCOME_OK",
+                        _ => "OUTCOME_FAILED",
+                    }),
+                };
+                let output = match &result.output {
+                    None => Cow::Borrowed(""),
+                    Some(Value::String(text)) => Cow::Borrowed(text.as_str()),
+                    Some(other) => Cow::Owned(other.to_string()),
+                };
+                Some(Part::Known(KnownPart::CodeExecutionResult { outcome, output }))
+            }
             // Gemini has no refusal input part, so LangChain drops it.
             ContentBlock::Refusal(_) => None,
             _ => None,
@@ -396,32 +781,117 @@ fn model_parts<'a>(reply: &'a AiMessage, provider: &str) -> Vec<Part<'a>> {
         .collect()
 }
 
-/// The parts of a tool result. As in LangChain's `ChatGoogleGenerativeAI`,
-/// the media of a multimodal result go into parts of their own before the
-/// function response, which holds the other blocks under `output`. Vertex AI's
-/// LangChain integration sends the text only.
+/// The parts of a tool result.
+///
+/// For `ChatGoogleGenerativeAI` (`_convert_tool_message_to_parts`), the
+/// media of a multimodal result go into parts of their own before the
+/// function response, which holds the other blocks. For `ChatVertexAI`
+/// (`_parse_chat_history_gemini`), the function response holds the result
+/// alone. Neither package reads the result's error status, so neither
+/// does this.
 fn tool_parts<'a>(result: &'a ToolMessage, provider: &str) -> Result<Vec<Part<'a>>> {
-    if !result.is_multimodal() || provider != crate::PROVIDER {
-        return Ok(vec![function_response(result, None)]);
+    if provider != crate::PROVIDER {
+        return Ok(vec![function_response(result, vertex_response(result)?)]);
     }
     let mut parts = Vec::new();
-    let mut other = Vec::new();
-    for block in &result.content_blocks {
-        match block.data() {
-            Some(data) => parts.push(data_part(block.type_name(), data, provider)?),
-            None => other.push(block),
+    let response = if result.is_multimodal() {
+        let mut other = Vec::new();
+        for block in &result.content_blocks {
+            match block.data() {
+                Some(data) => parts.push(data_part(block.type_name(), data, provider)?),
+                None => other.push(block_value(block)?),
+            }
         }
-    }
-    parts.push(function_response(result, Some(Outcome::Output(other))));
+        let other = Value::Array(other);
+        // A `$ref` anywhere: the blocks as `json.dumps` text.
+        if contains_json_ref(&other) {
+            Value::String(langchain_core::messages::python::python_json_dumps(&other))
+        } else {
+            other
+        }
+    } else {
+        // `json.loads(content)`, else the text; text when it has a `$ref`,
+        // which Gemini would resolve against the request's parts.
+        match langchain_core::output_parsers::loads_strict(&result.content) {
+            Ok(parsed) if !contains_json_ref(&parsed) => parsed,
+            _ => Value::String(result.content.clone()),
+        }
+    };
+    let response = match response {
+        object @ Value::Object(_) => object,
+        other => json!({"output": other}),
+    };
+    parts.push(function_response(result, response));
     Ok(parts)
 }
 
-fn function_response<'a>(result: &'a ToolMessage, output: Option<Outcome<'a>>) -> Part<'a> {
-    let response = match output {
-        Some(output) => output,
-        None if result.is_error => Outcome::Error(&result.content),
-        None => Outcome::Result(&result.content),
+/// `_contains_json_ref`: whether a `$ref` key is at any depth.
+fn contains_json_ref(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.contains_key("$ref") || map.values().any(contains_json_ref),
+        Value::Array(items) => items.iter().any(contains_json_ref),
+        _ => false,
+    }
+}
+
+/// A block as the dict LangChain holds in a list `content`.
+fn block_value(block: &ContentBlock) -> Result<Value> {
+    serde_json::to_value(block).map_err(|e| Error::InvalidInput(e.to_string()))
+}
+
+/// `ChatVertexAI`'s response of a tool result: its JSON object, else
+/// `{"content": text}`. Of a list, each item so; several are merged key by
+/// key, their (text) values joined.
+fn vertex_response(result: &ToolMessage) -> Result<Value> {
+    // `_parse_content`.
+    let parse = |value: Value| -> Value {
+        match value {
+            object @ Value::Object(_) => object,
+            Value::String(text) => match langchain_core::output_parsers::loads_strict(&text) {
+                Ok(object @ Value::Object(_)) => object,
+                _ => json!({"content": text}),
+            },
+            other => json!({"content": other}),
+        }
     };
+    if !result.is_multimodal() {
+        return Ok(parse(Value::String(result.content.clone())));
+    }
+    let mut parsed = Vec::new();
+    for block in &result.content_blocks {
+        parsed.push(parse(block_value(block)?));
+    }
+    match parsed.len() {
+        0 => Ok(json!({"content": ""})),
+        1 => Ok(parsed.swap_remove(0)),
+        _ => {
+            let mut merged: Map<String, Value> = Map::new();
+            for piece in parsed {
+                let Value::Object(piece) = piece else { continue };
+                for (key, value) in piece {
+                    let Value::String(text) = value else {
+                        // `"".join(...)` of a value that is not a string.
+                        return Err(Error::InvalidInput(format!(
+                            "sequence item: expected str instance, got {value} for key {key:?}"
+                        )));
+                    };
+                    match merged.get_mut(&key) {
+                        Some(Value::String(joined)) => joined.push_str(&text),
+                        _ => {
+                            merged.insert(key, Value::String(text));
+                        }
+                    }
+                }
+            }
+            tracing::warn!(
+                "Expected content to be a str, got a list with > 1 element.Merging values together"
+            );
+            Ok(Value::Object(merged))
+        }
+    }
+}
+
+fn function_response<'a>(result: &'a ToolMessage, response: Value) -> Part<'a> {
     Part::Known(KnownPart::FunctionResponse {
         name: &result.name,
         id: wire_id(&result.tool_call_id),
@@ -519,4 +989,34 @@ fn decode_prefix(base64: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn vertex_tool_responses_are_langchain_payloads() {
+        let text = |content: &str| ToolMessage::new("c", "t", content);
+        assert_eq!(vertex_response(&text(r#"{"a": 1}"#)).unwrap(), json!({"a": 1}));
+        assert_eq!(vertex_response(&text("2")).unwrap(), json!({"content": "2"}));
+        // `json.loads` takes `NaN` too (sent as `null`).
+        assert_eq!(vertex_response(&text(r#"{"a": NaN}"#)).unwrap(), json!({"a": null}));
+        assert_eq!(vertex_response(&text("hi")).unwrap(), json!({"content": "hi"}));
+        // One block: its dict; several: merged key by key, values joined.
+        let blocks = |texts: &[&str]| {
+            text("").with_blocks(texts.iter().map(|t| ContentBlock::text(*t)).collect())
+        };
+        assert_eq!(vertex_response(&blocks(&["a"])).unwrap(), json!({"type": "text", "text": "a"}));
+        assert_eq!(
+            vertex_response(&blocks(&["a", "b"])).unwrap(),
+            json!({"type": "texttext", "text": "ab"})
+        );
+        // Neither package reads the error status.
+        let mut failed = text("boom");
+        failed.is_error = true;
+        assert_eq!(vertex_response(&failed).unwrap(), json!({"content": "boom"}));
+    }
 }

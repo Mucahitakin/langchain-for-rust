@@ -32,7 +32,12 @@ async fn sent(server: &MockServer) -> Value {
 }
 
 fn call() -> Message {
-    let call = ToolCall { id: "c1".into(), name: "shot".into(), args: json!({}) };
+    let call = ToolCall {
+        extras: Default::default(),
+        id: "c1".into(),
+        name: "shot".into(),
+        args: json!({}),
+    };
     Message::Ai(AiMessage { content: vec![ContentBlock::ToolCall(call)], ..AiMessage::default() })
 }
 

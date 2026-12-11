@@ -31,7 +31,11 @@ const ENDPOINT_VARIABLE: &str = "AZURE_OPENAI_ENDPOINT";
 const INSTANCE_VARIABLE: &str = "AZURE_OPENAI_API_INSTANCE_NAME";
 const API_VERSION_VARIABLE: &str = "AZURE_OPENAI_API_VERSION";
 
-const COMPAT: Compatibility = Compatibility { provider: AZURE_PROVIDER, ..Compatibility::openai() };
+const COMPAT: Compatibility = Compatibility {
+    provider: AZURE_PROVIDER,
+    stream_chunk_timeout: true,
+    ..Compatibility::openai()
+};
 
 /// How requests authenticate.
 #[derive(Debug, Clone)]
@@ -104,8 +108,22 @@ fn azure_client(
     deployment: &str,
     api: &AzureApi,
     credential: &AzureCredential,
+    config: HttpConfig,
+    resource_path: &str,
+) -> Result<(HttpClient, String)> {
+    azure_client_at(deployment, api, credential, config, resource_path, true)
+}
+
+/// As [`azure_client`]; with `per_deployment` false, the dated API is used
+/// at `{endpoint}/openai` instead of the deployment's path, as the OpenAI
+/// SDK's `AzureOpenAI` client sends the Responses API.
+fn azure_client_at(
+    deployment: &str,
+    api: &AzureApi,
+    credential: &AzureCredential,
     mut config: HttpConfig,
     resource_path: &str,
+    per_deployment: bool,
 ) -> Result<(HttpClient, String)> {
     if !is_name(deployment, true) {
         return Err(Error::Config(
@@ -128,7 +146,11 @@ fn azure_client(
             if !is_name(version, true) {
                 return Err(Error::Config("the api-version has invalid characters".into()));
             }
-            config.base_url = format!("{endpoint}/openai/deployments/{deployment}");
+            config.base_url = if per_deployment {
+                format!("{endpoint}/openai/deployments/{deployment}")
+            } else {
+                format!("{endpoint}/openai")
+            };
             format!("{resource_path}?api-version={version}")
         }
     };
@@ -155,7 +177,7 @@ impl AzureChatOpenAi {
         api: AzureApi,
         credential: &AzureCredential,
     ) -> Result<Self> {
-        Self::with_config(deployment, api, credential, HttpConfig::new(endpoint))
+        Self::with_config(deployment, api, credential, crate::sdk_http_config(endpoint))
     }
 
     /// Creates a model from `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`
@@ -175,9 +197,23 @@ impl AzureChatOpenAi {
         config: HttpConfig,
     ) -> Result<Self> {
         let deployment = deployment.into();
+        let responses = match api {
+            AzureApi::Versioned(_) => Some(azure_client_at(
+                &deployment,
+                &api,
+                credential,
+                config.clone(),
+                "/responses",
+                false,
+            )?),
+            AzureApi::V1 => None,
+        };
         let (http, path) = azure_client(&deployment, &api, credential, config, chat_models::PATH)?;
-        let model = ChatOpenAi::from_parts(http, deployment, COMPAT, path)
+        let mut model = ChatOpenAi::from_parts(http, deployment, COMPAT, path)
             .with_profile_lookup(profiles::azure_profile);
+        if let Some((http, path)) = responses {
+            model = model.with_responses_client(http, path);
+        }
         Ok(Self(model))
     }
 
@@ -197,6 +233,25 @@ impl AzureChatOpenAi {
     /// See [`ChatOpenAi::with_body_field`].
     pub fn with_body_field(self, name: impl Into<String>, value: Value) -> Result<Self> {
         self.0.with_body_field(name, value).map(Self)
+    }
+
+    /// See [`ChatOpenAi::with_responses_api`]. The dated API sends Responses
+    /// requests to `{endpoint}/openai/responses?api-version=…`.
+    #[must_use]
+    pub fn with_responses_api(self, use_responses_api: bool) -> Self {
+        Self(self.0.with_responses_api(use_responses_api))
+    }
+
+    /// See [`ChatOpenAi::with_previous_response_id`].
+    #[must_use]
+    pub fn with_previous_response_id(self, use_previous_response_id: bool) -> Self {
+        Self(self.0.with_previous_response_id(use_previous_response_id))
+    }
+
+    /// See [`ChatOpenAi::with_output_version`].
+    #[must_use]
+    pub fn with_output_version(self, version: impl Into<String>) -> Self {
+        Self(self.0.with_output_version(version))
     }
 }
 
@@ -251,7 +306,7 @@ impl AzureOpenAiEmbeddings {
         api: AzureApi,
         credential: &AzureCredential,
     ) -> Result<Self> {
-        Self::with_config(deployment, api, credential, HttpConfig::new(endpoint))
+        Self::with_config(deployment, api, credential, crate::sdk_http_config(endpoint))
     }
 
     /// Creates embeddings from the same variables as

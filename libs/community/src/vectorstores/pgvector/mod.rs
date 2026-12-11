@@ -1,419 +1,289 @@
 //! PostgreSQL with the `pgvector` extension.
 //!
-//! [`PgVectorStore`] keeps documents in one table: a text id, the content,
-//! the metadata as `JSONB` and the embedding as `vector(n)`. Connections come
-//! from a [`Pool`], opened with [`connect_pool`] (TLS through rustls,
-//! certificates always verified, passwords kept out of errors), the same
-//! way as `langgraph-checkpoint-postgres` does.
+//! Two stores live here, as in `langchain-postgres`:
+//!
+//! - [`PGVector`], the package's original store
+//!   (`langchain_postgres.vectorstores.PGVector`): every collection shares
+//!   the `langchain_pg_collection` and `langchain_pg_embedding` tables,
+//!   metadata is `JSONB` and filters are the package's dictionary filters.
+//! - [`v2::PGVectorStore`], `langchain_postgres.v2`: one table per store
+//!   with typed metadata columns, indexes and hybrid search.
 //!
 //! ```no_run
 //! # async fn demo() -> langchain_core::Result<()> {
 //! use std::sync::Arc;
 //! use langchain_community::vectorstores::pgvector::{
-//!     ConnectOptions, PgDistance, PgFilter, PgIndex, PgVectorConfig, PgVectorStore, connect_pool,
+//!     ConnectOptions, PGVector, PGVectorOptions, connect_pool,
 //! };
 //! use langchain_core::{Document, VectorStore};
 //! use langchain_core::testing::HashEmbeddings;
+//! use serde_json::json;
 //!
 //! let url = std::env::var("DATABASE_URL").unwrap_or_default();
 //! let pool = connect_pool(&url, &ConnectOptions::default()).await?;
-//! let config = PgVectorConfig::new("documents", 8)
-//!     .with_distance(PgDistance::Cosine)
-//!     .with_index(PgIndex::hnsw());
-//! let store = PgVectorStore::new(pool, Arc::new(HashEmbeddings::new(8)), config)?
-//!     .with_filter(PgFilter::new().eq("lang", "en"));
-//! store.setup().await?;
+//! let store = PGVector::new(pool, Arc::new(HashEmbeddings::new(8)), PGVectorOptions::default())?;
 //! store.add_documents(vec![Document::new("hello").with_metadata("lang", "en")]).await?;
-//! let hits = store.similarity_search("hello", 4, None).await?;
+//! let hits = store
+//!     .similarity_search_with_score("hello", 4, Some(&json!({"lang": "en"})))
+//!     .await?;
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! Every value travels as a query parameter. Table, schema and column names
-//! cannot be parameters, so they are checked to be lowercase identifiers
-//! and quoted.
 
 mod filter;
 mod translator;
+pub mod v2;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub use crate::postgres::{ConnectOptions, Pool, connect_pool};
 use async_trait::async_trait;
 pub use filter::PgFilter;
-use langchain_core::vectorstores::{Filter, ScoredDocument, ScoredVector, VectorCandidates};
+
+use langchain_core::vectorstores::{Filter, ScoredDocument, maximal_marginal_relevance};
 use langchain_core::{Document, Embeddings, Error, Result, VectorStore};
 use serde_json::{Map, Value};
+use tokio::sync::OnceCell;
 use tokio_postgres::types::ToSql;
 pub use translator::PGVectorTranslator;
 
-use super::common::{OVERFETCH, check_vector, check_vectors, fresh_id, shorten};
+use super::common::fresh_id;
 use crate::postgres::{database, pool_error};
 use filter::Param;
 
-/// Rows written per statement.
-const BATCH: usize = 500;
-/// Largest `LIMIT` of a search.
-const MAX_LIMIT: usize = 10_000;
-/// pgvector indexes vectors of at most this many dimensions.
-const MAX_INDEXED_DIMENSIONS: usize = 2000;
-/// Longest table name, leaving room for index name suffixes within 63 bytes.
-const MAX_TABLE: usize = 50;
-/// Serializes `setup` across processes; an arbitrary constant.
-const SETUP_LOCK: i64 = 0x6c63_5f70_6776_6563;
+/// `_LANGCHAIN_DEFAULT_COLLECTION_NAME`.
+pub const DEFAULT_COLLECTION_NAME: &str = "langchain";
+/// The advisory lock taken while creating the extension.
+const EXTENSION_LOCK: i64 = 1_573_678_846_307_946_496;
 
-/// How vectors are compared.
+/// `DistanceStrategy` of `PGVector`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PgDistance {
-    /// Cosine distance, `<=>` (the default). Scores are `1 - distance`, the
-    /// cosine similarity.
+pub enum DistanceStrategy {
+    /// `EUCLIDEAN` (`"l2"`): `embedding <-> query`.
+    Euclidean,
+    /// `COSINE` (`"cosine"`, the default): `embedding <=> query`.
     #[default]
     Cosine,
-    /// Euclidean distance, `<->`. Scores are `1 / (1 + distance)`.
-    L2,
-    /// Negative inner product, `<#>`. Scores are the inner product.
-    InnerProduct,
+    /// `MAX_INNER_PRODUCT` (`"inner"`): `embedding <#> query`, the negative
+    /// inner product.
+    MaxInnerProduct,
 }
 
-impl PgDistance {
+impl DistanceStrategy {
+    /// The enum value, `l2`, `cosine` or `inner`.
+    pub fn value(self) -> &'static str {
+        match self {
+            Self::Euclidean => "l2",
+            Self::Cosine => "cosine",
+            Self::MaxInnerProduct => "inner",
+        }
+    }
+
     fn operator(self) -> &'static str {
         match self {
+            Self::Euclidean => "<->",
             Self::Cosine => "<=>",
-            Self::L2 => "<->",
-            Self::InnerProduct => "<#>",
+            Self::MaxInnerProduct => "<#>",
         }
     }
-
-    fn operator_class(self) -> &'static str {
-        match self {
-            Self::Cosine => "vector_cosine_ops",
-            Self::L2 => "vector_l2_ops",
-            Self::InnerProduct => "vector_ip_ops",
-        }
-    }
-
-    fn score(self, distance: f64) -> f32 {
-        #[allow(clippy::cast_possible_truncation)]
-        let score = match self {
-            Self::Cosine => 1.0 - distance,
-            Self::L2 => 1.0 / (1.0 + distance.max(0.0)),
-            Self::InnerProduct => -distance,
-        };
-        score as f32
-    }
 }
 
-/// The approximate index `setup` creates on the embedding column. Without
-/// one, searches are exact sequential scans.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PgIndex {
-    /// No vector index: exact results, linear time.
-    #[default]
-    None,
-    /// HNSW graph: fast and accurate, slower to build.
-    Hnsw {
-        /// Connections per node (pgvector default 16).
-        m: u32,
-        /// Candidate list size while building (pgvector default 64).
-        ef_construction: u32,
-    },
-    /// IVFFlat lists: quick to build; create it once the table has data.
-    IvfFlat {
-        /// Number of lists, about rows / 1000 up to a million rows.
-        lists: u32,
-    },
+/// A relevance function replacing the distance strategy's,
+/// `relevance_score_fn`.
+pub type RelevanceScoreFn = Arc<dyn Fn(f32) -> f32 + Send + Sync>;
+
+/// The keyword arguments of `PGVector(...)`.
+#[derive(Clone)]
+pub struct PGVectorOptions {
+    /// `embedding_length`: the dimension of the `vector` column; `None`
+    /// creates an unsized `VECTOR` column (which cannot be indexed).
+    pub embedding_length: Option<usize>,
+    /// `collection_name` (`langchain`).
+    pub collection_name: String,
+    /// `collection_metadata`, stored when the collection is created.
+    pub collection_metadata: Option<Value>,
+    /// `distance_strategy` (cosine).
+    pub distance_strategy: DistanceStrategy,
+    /// `pre_delete_collection`: delete the collection (and its rows) when
+    /// the store initializes.
+    pub pre_delete_collection: bool,
+    /// `relevance_score_fn`.
+    pub relevance_score_fn: Option<RelevanceScoreFn>,
+    /// `use_jsonb` (true); false fails, as in Python.
+    pub use_jsonb: bool,
+    /// `create_extension` (true): create the `vector` extension.
+    pub create_extension: bool,
 }
 
-impl PgIndex {
-    /// HNSW with pgvector's defaults, `m = 16` and `ef_construction = 64`.
-    pub fn hnsw() -> Self {
-        Self::Hnsw { m: 16, ef_construction: 64 }
-    }
-
-    /// IVFFlat with `lists` lists.
-    pub fn ivfflat(lists: u32) -> Self {
-        Self::IvfFlat { lists }
-    }
-}
-
-/// Column names of the table.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PgColumns {
-    /// `TEXT PRIMARY KEY` holding the document id. Default `id`.
-    pub id: String,
-    /// `TEXT` holding the document text. Default `content`.
-    pub content: String,
-    /// `JSONB` holding the metadata. Default `metadata`.
-    pub metadata: String,
-    /// `vector(n)` holding the embedding. Default `embedding`.
-    pub embedding: String,
-}
-
-impl Default for PgColumns {
+impl Default for PGVectorOptions {
     fn default() -> Self {
         Self {
-            id: "id".into(),
-            content: "content".into(),
-            metadata: "metadata".into(),
-            embedding: "embedding".into(),
+            embedding_length: None,
+            collection_name: DEFAULT_COLLECTION_NAME.into(),
+            collection_metadata: None,
+            distance_strategy: DistanceStrategy::default(),
+            pre_delete_collection: false,
+            relevance_score_fn: None,
+            use_jsonb: true,
+            create_extension: true,
         }
     }
 }
 
-/// Table layout and search settings of a [`PgVectorStore`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PgVectorConfig {
-    /// Table name.
-    pub table: String,
-    /// Schema; `None` uses the first schema of the search path.
-    pub schema: Option<String>,
-    /// Dimension of the `vector` column.
-    pub dimension: usize,
-    /// How vectors are compared.
-    pub distance: PgDistance,
-    /// The vector index `setup` creates.
-    pub index: PgIndex,
-    /// Column names.
-    pub columns: PgColumns,
-}
-
-impl PgVectorConfig {
-    /// A table of `dimension`-dimensional vectors compared by cosine
-    /// distance, without a vector index.
-    pub fn new(table: impl Into<String>, dimension: usize) -> Self {
-        Self {
-            table: table.into(),
-            schema: None,
-            dimension,
-            distance: PgDistance::default(),
-            index: PgIndex::default(),
-            columns: PgColumns::default(),
-        }
-    }
-
-    /// Puts the table in this schema.
-    #[must_use]
-    pub fn with_schema(mut self, schema: impl Into<String>) -> Self {
-        self.schema = Some(schema.into());
-        self
-    }
-
-    /// Sets how vectors are compared.
-    #[must_use]
-    pub fn with_distance(mut self, distance: PgDistance) -> Self {
-        self.distance = distance;
-        self
-    }
-
-    /// Sets the vector index `setup` creates.
-    #[must_use]
-    pub fn with_index(mut self, index: PgIndex) -> Self {
-        self.index = index;
-        self
-    }
-
-    /// Sets the column names.
-    #[must_use]
-    pub fn with_columns(mut self, columns: PgColumns) -> Self {
-        self.columns = columns;
-        self
-    }
-
-    fn validate(&self) -> Result<()> {
-        validate_identifier(&self.table, MAX_TABLE)?;
-        if let Some(schema) = &self.schema {
-            validate_identifier(schema, 63)?;
-        }
-        let c = &self.columns;
-        let names = [&c.id, &c.content, &c.metadata, &c.embedding];
-        for name in names {
-            validate_identifier(name, 63)?;
-        }
-        if names.iter().enumerate().any(|(i, a)| names[i + 1..].contains(a)) {
-            return Err(Error::InvalidInput("column names must differ".into()));
-        }
-        if !(1..=16_000).contains(&self.dimension) {
-            return Err(Error::InvalidInput("the dimension must be between 1 and 16000".into()));
-        }
-        if self.index != PgIndex::None && self.dimension > MAX_INDEXED_DIMENSIONS {
-            return Err(Error::InvalidInput(format!(
-                "pgvector indexes at most {MAX_INDEXED_DIMENSIONS} dimensions"
-            )));
-        }
-        match self.index {
-            PgIndex::Hnsw { m, ef_construction }
-                if !(2..=100).contains(&m) || ef_construction < 2 * m || ef_construction > 1000 =>
-            {
-                Err(Error::InvalidInput(
-                    "HNSW needs 2 <= m <= 100 and 2 * m <= ef_construction <= 1000".into(),
-                ))
-            }
-            PgIndex::IvfFlat { lists } if !(1..=32_768).contains(&lists) => {
-                Err(Error::InvalidInput("IVFFlat needs 1 to 32768 lists".into()))
-            }
-            _ => Ok(()),
-        }
+impl std::fmt::Debug for PGVectorOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PGVectorOptions")
+            .field("embedding_length", &self.embedding_length)
+            .field("collection_name", &self.collection_name)
+            .field("distance_strategy", &self.distance_strategy)
+            .field("pre_delete_collection", &self.pre_delete_collection)
+            .finish_non_exhaustive()
     }
 }
 
-/// Lowercase identifiers only, so quoting never changes their meaning and
-/// they match the unquoted names people write in SQL.
-fn validate_identifier(name: &str, max: usize) -> Result<()> {
-    let mut bytes = name.bytes();
-    let valid = name.len() <= max
-        && bytes.next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
-        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    if !valid {
-        return Err(Error::InvalidInput(format!(
-            "PostgreSQL names must be 1 to {max} lowercase letters, digits or `_`, \
-             not starting with a digit; got {:?}",
-            shorten(name)
-        )));
+/// `CREATE TABLE` statements of SQLAlchemy's `create_all` for the
+/// `CollectionStore` and `EmbeddingStore` models.
+fn create_tables_sql(embedding_length: Option<usize>) -> String {
+    let vector = match embedding_length {
+        Some(n) => format!("VECTOR({n})"),
+        None => "VECTOR".into(),
+    };
+    format!(
+        "CREATE TABLE IF NOT EXISTS langchain_pg_collection (\n\tuuid UUID NOT NULL, \n\t\
+         name VARCHAR NOT NULL, \n\tcmetadata JSON, \n\tPRIMARY KEY (uuid), \n\tUNIQUE (name)\n);\n\
+         CREATE TABLE IF NOT EXISTS langchain_pg_embedding (\n\tid VARCHAR NOT NULL, \n\t\
+         collection_id UUID, \n\tembedding {vector}, \n\tdocument VARCHAR, \n\tcmetadata JSONB, \n\t\
+         PRIMARY KEY (id), \n\tFOREIGN KEY(collection_id) REFERENCES langchain_pg_collection \
+         (uuid) ON DELETE CASCADE\n);\n\
+         CREATE INDEX IF NOT EXISTS ix_cmetadata_gin ON langchain_pg_embedding USING gin \
+         (cmetadata jsonb_path_ops);"
+    )
+}
+
+/// The search of `__query_collection`, with the query vector as `$1`, the
+/// collection as `$2` and the limit as `$3`; filter clauses go between
+/// [`SEARCH_HEAD`] and [`search_tail`].
+const SEARCH_HEAD: &str = "SELECT langchain_pg_embedding.id, langchain_pg_embedding.document, \
+     langchain_pg_embedding.cmetadata, langchain_pg_embedding.embedding::text";
+
+fn search_sql(
+    strategy: DistanceStrategy,
+    filter: Option<&PgFilter>,
+) -> Result<(String, Vec<Param>)> {
+    let mut sql = format!(
+        "{SEARCH_HEAD}, (langchain_pg_embedding.embedding {} $1::text::vector)::float8 AS distance \
+         \nFROM langchain_pg_embedding JOIN langchain_pg_collection ON \
+         langchain_pg_embedding.collection_id = langchain_pg_collection.uuid \
+         \nWHERE langchain_pg_embedding.collection_id = $2::text::uuid",
+        strategy.operator()
+    );
+    let mut params: Vec<Param> =
+        vec![Box::new(String::new()), Box::new(String::new()), Box::new(0i64)];
+    if let Some(filter) = filter {
+        filter.compile("langchain_pg_embedding.cmetadata", &mut sql, &mut params)?;
     }
-    Ok(())
+    sql.push_str(" ORDER BY distance ASC \n LIMIT $3");
+    Ok((sql, params))
 }
 
-/// The SQL text of the store, built once from validated names.
-#[derive(Debug, Clone)]
-struct Statements {
-    setup: String,
-    upsert: String,
-    delete: String,
-    /// `SELECT ... FROM ... WHERE TRUE`; filters and ordering are appended.
-    select: String,
-    select_with_vectors: String,
-    /// ` ORDER BY ... LIMIT ...` with the query vector as `$1` and the
-    /// limit as `$2`.
-    order: String,
-    drop: String,
-    quoted_metadata: String,
-}
-
-impl Statements {
-    fn new(config: &PgVectorConfig) -> Self {
-        let q = |name: &str| format!("\"{name}\"");
-        let table = match &config.schema {
-            Some(schema) => format!("{}.{}", q(schema), q(&config.table)),
-            None => q(&config.table),
-        };
-        let c = &config.columns;
-        let (id, content, metadata, embedding) =
-            (q(&c.id), q(&c.content), q(&c.metadata), q(&c.embedding));
-        let index = |suffix: &str| q(&format!("{}_{suffix}", config.table));
-        let mut setup = format!(
-            "CREATE EXTENSION IF NOT EXISTS vector;
-             CREATE TABLE IF NOT EXISTS {table} (
-                 {id} TEXT PRIMARY KEY,
-                 {content} TEXT NOT NULL,
-                 {metadata} JSONB NOT NULL DEFAULT '{{}}',
-                 {embedding} vector({dimension}) NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS {meta_index} ON {table} USING gin ({metadata} jsonb_path_ops);",
-            dimension = config.dimension,
-            meta_index = index("meta_idx"),
-        );
-        let class = config.distance.operator_class();
-        match config.index {
-            PgIndex::None => {}
-            PgIndex::Hnsw { m, ef_construction } => setup.push_str(&format!(
-                "\nCREATE INDEX IF NOT EXISTS {} ON {table} USING hnsw ({embedding} {class}) \
-                 WITH (m = {m}, ef_construction = {ef_construction});",
-                index("vec_idx")
-            )),
-            PgIndex::IvfFlat { lists } => setup.push_str(&format!(
-                "\nCREATE INDEX IF NOT EXISTS {} ON {table} USING ivfflat ({embedding} {class}) \
-                 WITH (lists = {lists});",
-                index("vec_idx")
-            )),
-        }
-        let operator = config.distance.operator();
-        let columns =
-            format!("{id}, {content}, {metadata}, {embedding} {operator} $1::text::vector");
-        Self {
-            setup,
-            upsert: format!(
-                "INSERT INTO {table} ({id}, {content}, {metadata}, {embedding})
-                 SELECT i, c, m, e::vector
-                 FROM unnest($1::text[], $2::text[], $3::jsonb[], $4::text[]) AS u(i, c, m, e)
-                 ON CONFLICT ({id}) DO UPDATE SET
-                     {content} = EXCLUDED.{content},
-                     {metadata} = EXCLUDED.{metadata},
-                     {embedding} = EXCLUDED.{embedding}"
-            ),
-            delete: format!("DELETE FROM {table} WHERE {id} = ANY($1::text[])"),
-            select: format!("SELECT {columns} FROM {table} WHERE TRUE"),
-            select_with_vectors: format!(
-                "SELECT {columns}, {embedding}::text FROM {table} WHERE TRUE"
-            ),
-            order: format!(" ORDER BY {embedding} {operator} $1::text::vector LIMIT $2"),
-            drop: format!("DROP TABLE IF EXISTS {table}"),
-            quoted_metadata: metadata,
-        }
-    }
-}
-
-/// A [`VectorStore`] in a PostgreSQL table, searched with pgvector.
+/// `langchain_postgres.vectorstores.PGVector`, on the async engine: the
+/// first operation creates the `vector` extension, the tables and the
+/// collection, as `__apost_init__` does.
 ///
-/// Call [`setup`](Self::setup) once to create the extension, table and
-/// indexes. Writes are upserts: a document whose id exists replaces it;
-/// documents without an id get a random UUID.
+/// Scores are the distance PostgreSQL computes (lower is closer):
+/// cosine distance, Euclidean distance or the negative inner product.
+/// [`VectorStore::relevance_score`] is `_select_relevance_score_fn`.
 ///
-/// # Filtering
-///
-/// [`with_filter`](Self::with_filter) adds a [`PgFilter`] on the metadata
-/// to every search, run by PostgreSQL before ranking. The closure passed to
-/// [`VectorStore::similarity_search`] runs here: the store fetches `k * 4`
-/// rows, applies it and keeps the best `k`, so a selective closure can
-/// return fewer than `k`. With an approximate index, PostgreSQL may also
-/// return fewer rows than asked when a filter is selective (see pgvector's
-/// `hnsw.iterative_scan`).
-///
-/// # Scores
-///
-/// Higher is closer: cosine similarity, inner product, or
-/// `1 / (1 + distance)` for L2.
+/// Searches through [`VectorStore`] apply the filter set with
+/// [`with_filter`](Self::with_filter) (Python's `filter=` keyword) in SQL,
+/// then the closure filter of the trait on the returned rows.
 #[derive(Clone)]
-pub struct PgVectorStore {
+pub struct PGVector {
     pool: Pool,
     embeddings: Arc<dyn Embeddings>,
-    config: PgVectorConfig,
-    statements: Arc<Statements>,
+    options: PGVectorOptions,
     filter: Option<PgFilter>,
+    init: Arc<OnceCell<()>>,
 }
 
-impl PgVectorStore {
-    /// Creates a store on `pool`. Names in `config` are validated here.
+impl std::fmt::Debug for PGVector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PGVector").field("options", &self.options).finish_non_exhaustive()
+    }
+}
+
+impl PGVector {
+    /// `PGVector(embeddings, connection=engine, ...)` on a pool.
+    /// `use_jsonb=False` fails as in Python.
     pub fn new(
         pool: Pool,
         embeddings: Arc<dyn Embeddings>,
-        config: PgVectorConfig,
+        options: PGVectorOptions,
     ) -> Result<Self> {
-        config.validate()?;
-        let statements = Arc::new(Statements::new(&config));
-        Ok(Self { pool, embeddings, config, statements, filter: None })
+        if !options.use_jsonb {
+            return Err(Error::Config("use_jsonb=False is no longer supported.".into()));
+        }
+        Ok(Self { pool, embeddings, options, filter: None, init: Arc::new(OnceCell::new()) })
     }
 
-    /// Opens a pool with [`connect_pool`] and creates a store on it.
+    /// `PGVector(embeddings, connection="postgresql+psycopg://...")`: opens
+    /// a pool with [`connect_pool`]. SQLAlchemy's `+psycopg` driver suffix
+    /// is accepted and dropped.
     pub async fn connect(
-        url: &str,
-        options: &ConnectOptions,
+        connection: &str,
+        connect_options: &ConnectOptions,
         embeddings: Arc<dyn Embeddings>,
-        config: PgVectorConfig,
+        options: PGVectorOptions,
     ) -> Result<Self> {
-        config.validate()?;
-        Self::new(connect_pool(url, options).await?, embeddings, config)
+        let url = match connection.strip_prefix("postgresql+psycopg") {
+            Some(rest) => format!("postgresql{rest}"),
+            None => connection.to_owned(),
+        };
+        Self::new(connect_pool(&url, connect_options).await?, embeddings, options)
     }
 
-    /// Adds this filter to every search.
+    /// `get_connection_string`: the `PGVECTOR_CONNECTION_STRING`
+    /// environment variable when `connection` is `None`.
+    pub fn get_connection_string(connection: Option<&str>) -> Result<String> {
+        connection
+            .map(str::to_owned)
+            .or_else(|| std::env::var("PGVECTOR_CONNECTION_STRING").ok())
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| {
+                Error::Config(
+                    "Postgres connection string is requiredEither pass it as a parameteror set \
+                     the PGVECTOR_CONNECTION_STRING environment variable."
+                        .into(),
+                )
+            })
+    }
+
+    /// `connection_string_from_db_params`; only the `psycopg` driver.
+    pub fn connection_string_from_db_params(
+        driver: &str,
+        host: &str,
+        port: u16,
+        database: &str,
+        user: &str,
+        password: &str,
+    ) -> Result<String> {
+        if driver != "psycopg" {
+            return Err(Error::Config("Only psycopg3 driver is supported".into()));
+        }
+        Ok(format!("postgresql+{driver}://{user}:{password}@{host}:{port}/{database}"))
+    }
+
+    /// Adds this filter dict to every search through [`VectorStore`].
     #[must_use]
     pub fn with_filter(mut self, filter: PgFilter) -> Self {
         self.filter = (!filter.is_empty()).then_some(filter);
         self
     }
 
-    /// The table layout.
-    pub fn config(&self) -> &PgVectorConfig {
-        &self.config
+    /// The options.
+    pub fn options(&self) -> &PGVectorOptions {
+        &self.options
     }
 
     /// The connection pool.
@@ -421,214 +291,422 @@ impl PgVectorStore {
         &self.pool
     }
 
-    /// Creates the `vector` extension (which needs the privilege to do so,
-    /// unless it exists), the table, a GIN index on the metadata and the
-    /// configured vector index, where missing. Idempotent, and safe to run
-    /// from several processes at once.
-    pub async fn setup(&self) -> Result<()> {
+    /// `__apost_init__`, once: the extension (with `create_extension`),
+    /// the tables and the collection.
+    async fn post_init(&self) -> Result<()> {
+        self.init
+            .get_or_try_init(|| async {
+                if self.options.create_extension {
+                    self.create_vector_extension().await?;
+                }
+                self.create_tables_if_not_exists().await?;
+                self.create_collection().await
+            })
+            .await
+            .map(|_| ())
+    }
+
+    /// `acreate_vector_extension`, under an advisory lock.
+    pub async fn create_vector_extension(&self) -> Result<()> {
         let mut client = self.pool.get().await.map_err(pool_error)?;
         let transaction = client.transaction().await.map_err(database)?;
         transaction
-            .execute("SELECT pg_advisory_xact_lock($1)", &[&SETUP_LOCK])
+            .batch_execute(&format!(
+                "SELECT pg_advisory_xact_lock({EXTENSION_LOCK});CREATE EXTENSION IF NOT EXISTS vector;"
+            ))
             .await
-            .map_err(database)?;
-        transaction.batch_execute(&self.statements.setup).await.map_err(database)?;
+            .map_err(|e| {
+                Error::Config(format!("Failed to create vector extension: {}", database(e)))
+            })?;
         transaction.commit().await.map_err(database)
     }
 
-    /// Drops the table and everything in it.
-    pub async fn drop_table(&self) -> Result<()> {
+    /// `acreate_tables_if_not_exists`.
+    pub async fn create_tables_if_not_exists(&self) -> Result<()> {
         let client = self.pool.get().await.map_err(pool_error)?;
-        client.batch_execute(&self.statements.drop).await.map_err(database)
+        client
+            .batch_execute(&create_tables_sql(self.options.embedding_length))
+            .await
+            .map_err(database)
     }
 
-    /// Stores documents with vectors computed elsewhere, returning their ids.
-    pub async fn add_vectors(
-        &self,
-        documents: Vec<Document>,
-        vectors: Vec<Vec<f32>>,
-    ) -> Result<Vec<String>> {
-        let ids = prepare(&documents)?;
-        self.upsert(ids, documents, vectors).await
+    /// `adrop_tables`: both tables, for every collection.
+    pub async fn drop_tables(&self) -> Result<()> {
+        self.post_init().await?;
+        let client = self.pool.get().await.map_err(pool_error)?;
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS langchain_pg_embedding;\n\
+                 DROP TABLE IF EXISTS langchain_pg_collection;",
+            )
+            .await
+            .map_err(database)
     }
 
-    async fn upsert(
-        &self,
-        ids: Vec<String>,
-        documents: Vec<Document>,
-        vectors: Vec<Vec<f32>>,
-    ) -> Result<Vec<String>> {
-        let Some(dimension) = check_vectors(&vectors, documents.len())? else {
-            return Ok(Vec::new());
-        };
-        if dimension != self.config.dimension {
-            return Err(Error::InvalidInput(format!(
-                "expected vectors of {} dimensions, got {dimension}",
-                self.config.dimension
-            )));
+    /// `acreate_collection`: deletes it first with `pre_delete_collection`,
+    /// then gets or creates it.
+    pub async fn create_collection(&self) -> Result<()> {
+        if self.options.pre_delete_collection {
+            self.delete_collection_now().await?;
         }
-        // One statement cannot update a row twice: the last copy of an id wins.
-        let mut last = std::collections::HashMap::with_capacity(ids.len());
-        for (index, id) in ids.iter().enumerate() {
-            last.insert(id.as_str(), index);
+        if self.collection_uuid().await?.is_some() {
+            return Ok(());
         }
-        let rows: Vec<(String, String, Value, String)> = documents
-            .into_iter()
-            .zip(vectors)
-            .enumerate()
-            .filter(|(index, _)| last.get(ids[*index].as_str()) == Some(index))
-            .map(|(index, (document, vector))| {
-                (
-                    ids[index].clone(),
-                    document.page_content,
-                    Value::Object(document.metadata),
-                    vector_literal(&vector),
+        let metadata = self
+            .options
+            .collection_metadata
+            .as_ref()
+            .map(langchain_core::messages::python_json_dumps);
+        let client = self.pool.get().await.map_err(pool_error)?;
+        client
+            .execute(
+                "INSERT INTO langchain_pg_collection (uuid, name, cmetadata) \
+                 VALUES ($1::text::uuid, $2, $3::text::json)",
+                &[&fresh_id(), &self.options.collection_name, &metadata],
+            )
+            .await
+            .map_err(database)?;
+        Ok(())
+    }
+
+    /// The collection's uuid, `aget_collection`.
+    async fn collection_uuid(&self) -> Result<Option<String>> {
+        let client = self.pool.get().await.map_err(pool_error)?;
+        let row = client
+            .query_opt(
+                "SELECT uuid::text FROM langchain_pg_collection WHERE name = $1 LIMIT 1",
+                &[&self.options.collection_name],
+            )
+            .await
+            .map_err(database)?;
+        row.map(|r| r.try_get(0).map_err(database)).transpose()
+    }
+
+    async fn delete_collection_now(&self) -> Result<()> {
+        let client = self.pool.get().await.map_err(pool_error)?;
+        let deleted = client
+            .execute(
+                "DELETE FROM langchain_pg_collection WHERE name = $1",
+                &[&self.options.collection_name],
+            )
+            .await
+            .map_err(database)?;
+        if deleted == 0 {
+            tracing::warn!("Collection not found");
+        }
+        Ok(())
+    }
+
+    /// `adelete_collection`: the collection and, through the foreign key's
+    /// `ON DELETE CASCADE`, its rows.
+    pub async fn delete_collection(&self) -> Result<()> {
+        self.post_init().await?;
+        self.delete_collection_now().await
+    }
+
+    /// `adelete(ids, collection_only)`: rows with these ids, in any
+    /// collection unless `collection_only`. `None` deletes nothing.
+    pub async fn delete_ids(&self, ids: Option<&[String]>, collection_only: bool) -> Result<()> {
+        self.post_init().await?;
+        let Some(ids) = ids else { return Ok(()) };
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let client = self.pool.get().await.map_err(pool_error)?;
+        if collection_only {
+            let Some(uuid) = self.collection_uuid().await? else {
+                tracing::warn!("Collection not found");
+                return Ok(());
+            };
+            client
+                .execute(
+                    "DELETE FROM langchain_pg_embedding WHERE \
+                     langchain_pg_embedding.collection_id = $1::text::uuid AND \
+                     langchain_pg_embedding.id = ANY($2::text[])",
+                    &[&uuid, &ids],
                 )
-            })
-            .collect();
-        let mut client = self.pool.get().await.map_err(pool_error)?;
-        let transaction = client.transaction().await.map_err(database)?;
-        let statement = transaction.prepare(&self.statements.upsert).await.map_err(database)?;
-        for chunk in rows.chunks(BATCH) {
-            let ids: Vec<&str> = chunk.iter().map(|r| r.0.as_str()).collect();
-            let texts: Vec<&str> = chunk.iter().map(|r| r.1.as_str()).collect();
-            let metadata: Vec<&Value> = chunk.iter().map(|r| &r.2).collect();
-            let vectors: Vec<&str> = chunk.iter().map(|r| r.3.as_str()).collect();
-            transaction
-                .execute(&statement, &[&ids, &texts, &metadata, &vectors])
+                .await
+                .map_err(database)?;
+        } else {
+            client
+                .execute("DELETE FROM langchain_pg_embedding WHERE id = ANY($1::text[])", &[&ids])
                 .await
                 .map_err(database)?;
         }
-        transaction.commit().await.map_err(database)?;
+        Ok(())
+    }
+
+    async fn required_collection(&self) -> Result<String> {
+        self.collection_uuid()
+            .await?
+            .ok_or_else(|| Error::InvalidInput("Collection not found".into()))
+    }
+
+    /// `aadd_embeddings`: one upsert of every row (`ON CONFLICT (id)`
+    /// updates the embedding, document and metadata; an id stored in
+    /// another collection stays there). Missing ids get a random UUID;
+    /// rows stop at the shortest list, as Python's `zip`.
+    pub async fn add_embeddings(
+        &self,
+        texts: Vec<String>,
+        embeddings: Vec<Vec<f32>>,
+        metadatas: Option<Vec<Map<String, Value>>>,
+        ids: Option<Vec<Option<String>>>,
+    ) -> Result<Vec<String>> {
+        self.post_init().await?;
+        let ids: Vec<String> = match ids {
+            None => texts.iter().map(|_| fresh_id()).collect(),
+            Some(ids) => ids.into_iter().map(|id| id.unwrap_or_else(fresh_id)).collect(),
+        };
+        let metadatas = metadatas
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| texts.iter().map(|_| Map::new()).collect());
+        let uuid = self.required_collection().await?;
+        let n = texts.len().min(metadatas.len()).min(embeddings.len()).min(ids.len());
+        if n == 0 {
+            return Ok(ids);
+        }
+        for metadata in &metadatas[..n] {
+            metadata.values().try_for_each(check_json)?;
+        }
+        let row_ids: Vec<&str> = ids[..n].iter().map(String::as_str).collect();
+        let vectors: Vec<String> = embeddings[..n].iter().map(|v| vector_literal(v)).collect();
+        let metadata: Vec<Value> =
+            metadatas[..n].iter().map(|m| Value::Object(m.clone())).collect();
+        let client = self.pool.get().await.map_err(pool_error)?;
+        client
+            .execute(
+                "INSERT INTO langchain_pg_embedding (id, collection_id, embedding, document, cmetadata) \
+                 SELECT i, $1::text::uuid, e::vector, d, m \
+                 FROM unnest($2::text[], $3::text[], $4::text[], $5::jsonb[]) AS u(i, e, d, m) \
+                 ON CONFLICT (id) DO UPDATE SET embedding = excluded.embedding, \
+                 document = excluded.document, cmetadata = excluded.cmetadata",
+                &[&uuid, &row_ids, &vectors, &&texts[..n], &metadata],
+            )
+            .await
+            .map_err(database)?;
         Ok(ids)
     }
 
-    /// Searches with a vector computed elsewhere.
-    pub async fn search_by_vector(
+    /// `aadd_texts`.
+    pub async fn add_texts_with_ids(
         &self,
-        vector: &[f32],
-        k: usize,
-        filter: Option<&Filter>,
-    ) -> Result<Vec<ScoredDocument>> {
-        let hits = self.search(vector, k, filter, false).await?;
-        Ok(hits
-            .into_iter()
-            .map(|hit| ScoredDocument { document: hit.document, score: hit.score })
-            .collect())
+        texts: Vec<String>,
+        metadatas: Option<Vec<Map<String, Value>>>,
+        ids: Option<Vec<Option<String>>>,
+    ) -> Result<Vec<String>> {
+        let embeddings = self.embeddings.embed_documents(&texts).await?;
+        self.add_embeddings(texts, embeddings, metadatas, ids.filter(|i| !i.is_empty())).await
     }
 
-    /// Searches with a vector computed elsewhere and also returns the stored
-    /// vectors.
-    pub async fn search_by_vector_with_vectors(
+    /// `__aquery_collection` with the rows' stored vectors.
+    async fn query_collection(
         &self,
-        vector: &[f32],
+        embedding: &[f32],
         k: usize,
-        filter: Option<&Filter>,
-    ) -> Result<Vec<ScoredVector>> {
-        self.search(vector, k, filter, true).await
-    }
-
-    /// The SQL and parameters of a search; the vector and limit are `$1`
-    /// and `$2`.
-    fn search_sql(
-        &self,
-        vector: &[f32],
-        limit: usize,
-        with_vectors: bool,
-    ) -> Result<(String, Vec<Param>)> {
-        let s = &self.statements;
-        let mut sql = if with_vectors { s.select_with_vectors.clone() } else { s.select.clone() };
-        let limit = i64::try_from(limit.min(MAX_LIMIT)).unwrap_or(i64::MAX);
-        let mut params: Vec<Param> = vec![Box::new(vector_literal(vector)), Box::new(limit)];
-        if let Some(filter) = &self.filter {
-            filter.compile(&s.quoted_metadata, &mut sql, &mut params)?;
-        }
-        sql.push_str(&s.order);
-        Ok((sql, params))
-    }
-
-    async fn search(
-        &self,
-        vector: &[f32],
-        k: usize,
-        filter: Option<&Filter>,
-        with_vectors: bool,
-    ) -> Result<Vec<ScoredVector>> {
-        if k == 0 {
-            return Ok(Vec::new());
-        }
-        check_vector(vector)?;
-        if vector.len() != self.config.dimension {
-            return Err(Error::InvalidInput(format!(
-                "expected a query vector of {} dimensions, got {}",
-                self.config.dimension,
-                vector.len()
-            )));
-        }
-        let limit = if filter.is_some() { k.saturating_mul(OVERFETCH) } else { k };
-        let (sql, params) = self.search_sql(vector, limit, with_vectors)?;
+        filter: Option<&PgFilter>,
+    ) -> Result<Vec<(Document, f64, String)>> {
+        self.post_init().await?;
+        let uuid = self.required_collection().await?;
+        let (sql, mut params) = search_sql(self.options.distance_strategy, filter)?;
+        params[0] = Box::new(vector_literal(embedding));
+        params[1] = Box::new(uuid);
+        params[2] = Box::new(i64::try_from(k).unwrap_or(i64::MAX));
         let refs: Vec<&(dyn ToSql + Sync)> =
             params.iter().map(|p| p.as_ref() as &(dyn ToSql + Sync)).collect();
         let client = self.pool.get().await.map_err(pool_error)?;
-        let statement = client.prepare_cached(&sql).await.map_err(database)?;
-        let rows = client.query(&statement, &refs).await.map_err(database)?;
-        let mut hits = Vec::with_capacity(k);
-        for row in rows {
-            let id: String = row.try_get(0).map_err(database)?;
-            let page_content: String = row.try_get(1).map_err(database)?;
-            let metadata: Value = row.try_get(2).map_err(database)?;
-            let distance: f64 = row.try_get(3).map_err(database)?;
-            let metadata = match metadata {
-                Value::Object(map) => map,
-                _ => Map::new(),
-            };
-            let document = Document { id: Some(id), page_content, metadata };
-            if filter.is_some_and(|keep| !keep(&document)) {
-                continue;
-            }
-            let vector = if with_vectors {
-                let text: String = row.try_get(4).map_err(database)?;
-                parse_vector(&text)?
-            } else {
-                Vec::new()
-            };
-            hits.push(ScoredVector {
-                document,
-                score: self.config.distance.score(distance),
-                vector,
-            });
-            if hits.len() == k {
-                break;
-            }
-        }
-        Ok(hits)
+        let rows = client.query(&sql, &refs).await.map_err(database)?;
+        rows.iter()
+            .map(|row| {
+                let (document, vector) = row_document(row)?;
+                let distance: f64 = row.try_get(4).map_err(database)?;
+                Ok((document, distance, vector))
+            })
+            .collect()
+    }
+
+    fn dict_filter(filter: Option<&Value>) -> Option<PgFilter> {
+        // Python's `if filter:` skips an empty dict.
+        filter
+            .filter(|f| !matches!(f, Value::Null) && !matches!(f, Value::Object(m) if m.is_empty()))
+            .map(|f| PgFilter::new().dict(f.clone()))
+    }
+
+    /// `asimilarity_search_with_score_by_vector`: documents and their
+    /// distance, closest first.
+    pub async fn similarity_search_with_score_by_vector(
+        &self,
+        embedding: &[f32],
+        k: usize,
+        filter: Option<&Value>,
+    ) -> Result<Vec<(Document, f64)>> {
+        let filter = Self::dict_filter(filter);
+        Ok(self
+            .query_collection(embedding, k, filter.as_ref())
+            .await?
+            .into_iter()
+            .map(|(d, s, _)| (d, s))
+            .collect())
+    }
+
+    /// `asimilarity_search_with_score`.
+    pub async fn similarity_search_with_score(
+        &self,
+        query: &str,
+        k: usize,
+        filter: Option<&Value>,
+    ) -> Result<Vec<(Document, f64)>> {
+        let embedding = self.embeddings.embed_query(query).await?;
+        self.similarity_search_with_score_by_vector(&embedding, k, filter).await
+    }
+
+    /// `amax_marginal_relevance_search_with_score_by_vector`: fetches
+    /// `fetch_k` rows and keeps the MMR picks in their rank order.
+    pub async fn max_marginal_relevance_search_with_score_by_vector(
+        &self,
+        embedding: &[f32],
+        k: usize,
+        fetch_k: usize,
+        lambda_mult: f32,
+        filter: Option<&Value>,
+    ) -> Result<Vec<(Document, f64)>> {
+        let filter = Self::dict_filter(filter);
+        self.mmr(embedding, k, fetch_k, lambda_mult, filter.as_ref()).await
+    }
+
+    async fn mmr(
+        &self,
+        embedding: &[f32],
+        k: usize,
+        fetch_k: usize,
+        lambda_mult: f32,
+        filter: Option<&PgFilter>,
+    ) -> Result<Vec<(Document, f64)>> {
+        let results = self.query_collection(embedding, fetch_k, filter).await?;
+        let vectors = results.iter().map(|r| parse_vector(&r.2)).collect::<Result<Vec<_>>>()?;
+        let selected: HashSet<usize> =
+            maximal_marginal_relevance(embedding, &vectors, k, lambda_mult).into_iter().collect();
+        Ok(results
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| selected.contains(i))
+            .map(|(_, (d, s, _))| (d, s))
+            .collect())
+    }
+
+    /// `amax_marginal_relevance_search_with_score`.
+    pub async fn max_marginal_relevance_search_with_score(
+        &self,
+        query: &str,
+        k: usize,
+        fetch_k: usize,
+        lambda_mult: f32,
+        filter: Option<&Value>,
+    ) -> Result<Vec<(Document, f64)>> {
+        let embedding = self.embeddings.embed_query(query).await?;
+        self.max_marginal_relevance_search_with_score_by_vector(
+            &embedding,
+            k,
+            fetch_k,
+            lambda_mult,
+            filter,
+        )
+        .await
+    }
+
+    /// `afrom_texts`: a store whose collection gets these texts.
+    pub async fn from_texts(
+        texts: Vec<String>,
+        embedding: Arc<dyn Embeddings>,
+        pool: Pool,
+        metadatas: Option<Vec<Map<String, Value>>>,
+        ids: Option<Vec<Option<String>>>,
+        options: PGVectorOptions,
+    ) -> Result<Self> {
+        let embeddings = embedding.embed_documents(&texts).await?;
+        Self::from_embeddings(
+            texts.into_iter().zip(embeddings).collect(),
+            embedding,
+            pool,
+            metadatas,
+            ids,
+            options,
+        )
+        .await
+    }
+
+    /// `afrom_embeddings`: texts with vectors computed elsewhere.
+    pub async fn from_embeddings(
+        text_embeddings: Vec<(String, Vec<f32>)>,
+        embedding: Arc<dyn Embeddings>,
+        pool: Pool,
+        metadatas: Option<Vec<Map<String, Value>>>,
+        ids: Option<Vec<Option<String>>>,
+        options: PGVectorOptions,
+    ) -> Result<Self> {
+        let store = Self::new(pool, embedding, options)?;
+        let (texts, embeddings) = text_embeddings.into_iter().unzip();
+        store.add_embeddings(texts, embeddings, metadatas, ids).await?;
+        Ok(store)
     }
 }
 
+/// The document and stored vector of a search row.
+fn row_document(row: &tokio_postgres::Row) -> Result<(Document, String)> {
+    let id: String = row.try_get(0).map_err(database)?;
+    let page_content: Option<String> = row.try_get(1).map_err(database)?;
+    let metadata: Option<Value> = row.try_get(2).map_err(database)?;
+    let vector: Option<String> = row.try_get(3).map_err(database)?;
+    let metadata = match metadata {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    Ok((
+        Document { id: Some(id), page_content: page_content.unwrap_or_default(), metadata },
+        vector.unwrap_or_default(),
+    ))
+}
+
+/// The documents of a search with the trait's closure filter applied.
+fn scored(rows: Vec<(Document, f64)>, filter: Option<&Filter>) -> Vec<ScoredDocument> {
+    #[allow(clippy::cast_possible_truncation)]
+    rows.into_iter()
+        .filter(|(d, _)| filter.is_none_or(|keep| keep(d)))
+        .map(|(document, score)| ScoredDocument { document, score: score as f32 })
+        .collect()
+}
+
 #[async_trait]
-impl VectorStore for PgVectorStore {
+impl VectorStore for PGVector {
     async fn add_documents(&self, documents: Vec<Document>) -> Result<Vec<String>> {
-        if documents.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids = prepare(&documents)?;
-        let texts: Vec<String> = documents.iter().map(|d| d.page_content.clone()).collect();
-        let vectors = self.embeddings.embed_documents(&texts).await?;
-        self.upsert(ids, documents, vectors).await
+        // `VectorStore.aadd_documents`: ids from the documents, none when
+        // no document has one.
+        let ids: Vec<Option<String>> = documents.iter().map(|d| d.id.clone()).collect();
+        let ids = ids.iter().any(Option::is_some).then_some(ids);
+        let (texts, metadatas) =
+            documents.into_iter().map(|d| (d.page_content, d.metadata)).unzip();
+        self.add_texts_with_ids(texts, Some(metadatas), ids).await
     }
 
     async fn delete(&self, ids: &[String]) -> Result<()> {
-        // An id PostgreSQL could not store cannot exist.
-        let ids: Vec<&str> =
-            ids.iter().map(String::as_str).filter(|id| !id.contains('\0')).collect();
-        if ids.is_empty() {
-            return Ok(());
-        }
+        self.delete_ids(Some(ids), false).await
+    }
+
+    /// `aget_by_ids`: rows of this collection with these ids.
+    async fn get_by_ids(&self, ids: &[String]) -> Result<Vec<Document>> {
+        self.post_init().await?;
+        let uuid = self.required_collection().await?;
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
         let client = self.pool.get().await.map_err(pool_error)?;
-        for chunk in ids.chunks(BATCH * 10) {
-            client.execute(&self.statements.delete, &[&chunk]).await.map_err(database)?;
-        }
-        Ok(())
+        let rows = client
+            .query(
+                "SELECT langchain_pg_embedding.id, langchain_pg_embedding.document, \
+                 langchain_pg_embedding.cmetadata, NULL::text FROM langchain_pg_embedding \
+                 WHERE langchain_pg_embedding.id = ANY($1::text[]) AND \
+                 langchain_pg_embedding.collection_id = $2::text::uuid",
+                &[&ids, &uuid],
+            )
+            .await
+            .map_err(database)?;
+        rows.iter().map(|row| row_document(row).map(|(d, _)| d)).collect()
     }
 
     async fn similarity_search(
@@ -637,44 +715,63 @@ impl VectorStore for PgVectorStore {
         k: usize,
         filter: Option<&Filter>,
     ) -> Result<Vec<ScoredDocument>> {
-        if k == 0 {
-            return Ok(Vec::new());
-        }
-        let vector = self.embeddings.embed_query(query).await?;
-        self.search_by_vector(&vector, k, filter).await
+        let embedding = self.embeddings.embed_query(query).await?;
+        self.similarity_search_by_vector(&embedding, k, filter).await
     }
 
-    async fn similarity_search_with_vectors(
+    async fn similarity_search_by_vector(
+        &self,
+        embedding: &[f32],
+        k: usize,
+        filter: Option<&Filter>,
+    ) -> Result<Vec<ScoredDocument>> {
+        let rows = self.query_collection(embedding, k, self.filter.as_ref()).await?;
+        Ok(scored(rows.into_iter().map(|(d, s, _)| (d, s)).collect(), filter))
+    }
+
+    /// `filter` is langchain-postgres's filter dict, used instead of the
+    /// store's own.
+    async fn similarity_search_with_native_filter(
         &self,
         query: &str,
         k: usize,
-        filter: Option<&Filter>,
-    ) -> Result<VectorCandidates> {
-        let query_vector = self.embeddings.embed_query(query).await?;
-        let hits = self.search_by_vector_with_vectors(&query_vector, k, filter).await?;
-        Ok(VectorCandidates { query_vector, hits })
+        filter: &Value,
+    ) -> Result<Vec<ScoredDocument>> {
+        Ok(scored(self.similarity_search_with_score(query, k, Some(filter)).await?, None))
     }
-}
 
-/// Assigns ids and refuses text PostgreSQL cannot store.
-fn prepare(documents: &[Document]) -> Result<Vec<String>> {
-    documents
-        .iter()
-        .map(|document| {
-            let id = document.id.clone().unwrap_or_else(fresh_id);
-            if id.is_empty() || id.contains('\0') || document.page_content.contains('\0') {
-                return Err(Error::InvalidInput(format!(
-                    "document {:?}: ids must be non-empty, and ids and text must not contain NUL",
-                    shorten(&id)
-                )));
+    async fn max_marginal_relevance_search(
+        &self,
+        query: &str,
+        k: usize,
+        fetch_k: usize,
+        lambda: f32,
+        filter: Option<&Filter>,
+    ) -> Result<Vec<ScoredDocument>> {
+        let embedding = self.embeddings.embed_query(query).await?;
+        let rows = self.mmr(&embedding, k, fetch_k, lambda, self.filter.as_ref()).await?;
+        Ok(scored(rows, filter))
+    }
+
+    /// `_select_relevance_score_fn`: `relevance_score_fn` when given, else
+    /// `1 - d` (cosine), `1 - d / sqrt(2)` (Euclidean) or LangChain's
+    /// `_max_inner_product_relevance_score_fn`.
+    fn relevance_score(&self, score: f32) -> f32 {
+        if let Some(f) = &self.options.relevance_score_fn {
+            return f(score);
+        }
+        match self.options.distance_strategy {
+            DistanceStrategy::Cosine => 1.0 - score,
+            DistanceStrategy::Euclidean => 1.0 - score / std::f32::consts::SQRT_2,
+            DistanceStrategy::MaxInnerProduct => {
+                if score > 0.0 {
+                    1.0 - score
+                } else {
+                    -score
+                }
             }
-            document.metadata.values().try_for_each(check_json)?;
-            if document.metadata.keys().any(|k| k.contains('\0')) {
-                return Err(Error::InvalidInput("metadata keys must not contain NUL".into()));
-            }
-            Ok(id)
-        })
-        .collect()
+        }
+    }
 }
 
 /// pgvector's text form, `[1,2.5,-3]`. Rust prints the shortest text that
@@ -693,22 +790,7 @@ fn vector_literal(vector: &[f32]) -> String {
 }
 
 fn parse_vector(text: &str) -> Result<Vec<f32>> {
-    let inner = text
-        .trim()
-        .strip_prefix('[')
-        .and_then(|t| t.strip_suffix(']'))
-        .ok_or_else(|| Error::Parse("unexpected vector text from PostgreSQL".into()))?;
-    if inner.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    inner
-        .split(',')
-        .map(|x| {
-            x.trim()
-                .parse::<f32>()
-                .map_err(|_| Error::Parse("unexpected vector text from PostgreSQL".into()))
-        })
-        .collect()
+    v2::parse_vector(text)
 }
 
 /// Whether a JSON value holds NUL in a string or key; `JSONB` refuses those.
@@ -734,98 +816,45 @@ fn check_json(value: &Value) -> Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use serde_json::json;
-
     use super::*;
 
     #[test]
-    fn validates_identifiers() {
-        for good in ["docs", "_x", "a1_b2"] {
-            assert!(validate_identifier(good, 63).is_ok(), "{good}");
-        }
-        for bad in ["", "1a", "Docs", "a-b", "a b", "a\"b", "a;drop", "é", &"x".repeat(64)] {
-            assert!(validate_identifier(bad, 63).is_err(), "{bad}");
-        }
-        assert!(PgVectorConfig::new("x".repeat(51), 3).validate().is_err());
-        assert!(PgVectorConfig::new("docs", 0).validate().is_err());
-        assert!(PgVectorConfig::new("docs", 3000).with_index(PgIndex::hnsw()).validate().is_err());
-        assert!(PgVectorConfig::new("docs", 3000).validate().is_ok());
-        assert!(PgVectorConfig::new("docs", 3).with_schema("Bad").validate().is_err());
-        let same = PgColumns { content: "id".into(), ..PgColumns::default() };
-        assert!(PgVectorConfig::new("docs", 3).with_columns(same).validate().is_err());
-        let bad_hnsw = PgIndex::Hnsw { m: 16, ef_construction: 8 };
-        assert!(PgVectorConfig::new("docs", 3).with_index(bad_hnsw).validate().is_err());
-        assert!(PgVectorConfig::new("docs", 3).with_index(PgIndex::ivfflat(0)).validate().is_err());
+    fn creates_the_sqlalchemy_tables() {
+        let sql = create_tables_sql(Some(3));
+        assert!(sql.contains("embedding VECTOR(3), \n\tdocument VARCHAR, \n\tcmetadata JSONB"));
+        assert!(sql.contains("REFERENCES langchain_pg_collection (uuid) ON DELETE CASCADE"));
+        assert!(sql.contains("USING gin (cmetadata jsonb_path_ops)"));
+        assert!(create_tables_sql(None).contains("embedding VECTOR, "));
     }
 
     #[test]
-    fn builds_statements_from_quoted_names() {
-        let config = PgVectorConfig::new("docs", 3)
-            .with_schema("rag")
-            .with_distance(PgDistance::InnerProduct)
-            .with_index(PgIndex::hnsw());
-        let s = Statements::new(&config);
-        assert!(s.setup.contains("CREATE TABLE IF NOT EXISTS \"rag\".\"docs\""));
-        assert!(s.setup.contains("\"embedding\" vector(3) NOT NULL"));
-        assert!(s.setup.contains(
-            "CREATE INDEX IF NOT EXISTS \"docs_vec_idx\" ON \"rag\".\"docs\" USING hnsw (\"embedding\" vector_ip_ops) WITH (m = 16, ef_construction = 64);"
+    fn searches_order_by_the_distance_strategy() {
+        let (sql, params) = search_sql(DistanceStrategy::MaxInnerProduct, None).unwrap();
+        assert!(sql.contains(
+            "(langchain_pg_embedding.embedding <#> $1::text::vector)::float8 AS distance"
         ));
-        assert!(s.setup.contains("USING gin (\"metadata\" jsonb_path_ops)"));
-        assert!(s.upsert.contains("ON CONFLICT (\"id\") DO UPDATE"));
-        assert_eq!(s.delete, "DELETE FROM \"rag\".\"docs\" WHERE \"id\" = ANY($1::text[])");
-        assert_eq!(s.order, " ORDER BY \"embedding\" <#> $1::text::vector LIMIT $2");
-
-        let ivf = Statements::new(&PgVectorConfig::new("t", 2).with_index(PgIndex::ivfflat(100)));
-        assert!(
-            ivf.setup
-                .contains("USING ivfflat (\"embedding\" vector_cosine_ops) WITH (lists = 100)")
-        );
-        assert!(!Statements::new(&PgVectorConfig::new("t", 2)).setup.contains("vec_idx"));
-    }
-
-    #[test]
-    fn search_sql_keeps_values_out_of_the_text() {
-        let config = PgVectorConfig::new("docs", 2).with_distance(PgDistance::L2);
-        let s = Arc::new(Statements::new(&config));
-        let mut sql = s.select.clone();
-        let mut params: Vec<Param> = vec![Box::new(String::new()), Box::new(1i64)];
-        PgFilter::new()
-            .eq("lang", "x' OR 1=1 --")
-            .compile(&s.quoted_metadata, &mut sql, &mut params)
-            .unwrap();
-        sql.push_str(&s.order);
-        assert_eq!(
-            sql,
-            "SELECT \"id\", \"content\", \"metadata\", \"embedding\" <-> $1::text::vector FROM \"docs\" \
-             WHERE TRUE AND \"metadata\" @> $3::jsonb ORDER BY \"embedding\" <-> $1::text::vector LIMIT $2"
-        );
+        assert!(sql.ends_with("ORDER BY distance ASC \n LIMIT $3"));
         assert_eq!(params.len(), 3);
+        let filter = PgFilter::new().dict(serde_json::json!({"lang": "en"}));
+        let (sql, params) = search_sql(DistanceStrategy::Cosine, Some(&filter)).unwrap();
+        assert!(sql.contains(
+            "= $2::text::uuid AND jsonb_path_match(langchain_pg_embedding.cmetadata, \
+             $4::text::jsonpath, $5::jsonb)"
+        ));
+        assert_eq!(params.len(), 5);
     }
 
     #[test]
-    fn vector_text_round_trips() {
-        let vector = vec![1.0, -0.5, 0.1, 3.4028235e38, 1e-7];
-        let text = vector_literal(&vector);
-        assert_eq!(&text[..10], "[1,-0.5,0.");
-        assert_eq!(parse_vector(&text).unwrap(), vector);
-        assert_eq!(parse_vector("[]").unwrap(), Vec::<f32>::new());
-        assert!(parse_vector("1,2").is_err());
-        assert!(parse_vector("[1,x]").is_err());
-    }
-
-    #[test]
-    fn scores_are_higher_for_closer() {
-        assert_eq!(PgDistance::Cosine.score(0.25), 0.75);
-        assert_eq!(PgDistance::InnerProduct.score(-3.0), 3.0);
-        assert!(PgDistance::L2.score(0.1) > PgDistance::L2.score(2.0));
-    }
-
-    #[test]
-    fn refuses_nul() {
-        assert!(prepare(&[Document::new("a\0")]).is_err());
-        assert!(prepare(&[Document::new("a").with_id("")]).is_err());
-        assert!(prepare(&[Document::new("a").with_metadata("k", json!({"x": "\u{0}"}))]).is_err());
-        assert!(prepare(&[Document::new("a").with_metadata("k\0", 1)]).is_err());
-        assert_eq!(prepare(&[Document::new("a").with_id("x")]).unwrap(), ["x"]);
+    fn options_follow_python() {
+        assert_eq!(DistanceStrategy::default().value(), "cosine");
+        assert_eq!(
+            PGVector::connection_string_from_db_params("psycopg", "h", 5432, "d", "u", "p")
+                .unwrap(),
+            "postgresql+psycopg://u:p@h:5432/d"
+        );
+        assert!(
+            PGVector::connection_string_from_db_params("asyncpg", "h", 1, "d", "u", "p").is_err()
+        );
+        assert_eq!(vector_literal(&[1.0, 2.5, -3.0]), "[1,2.5,-3]");
     }
 }

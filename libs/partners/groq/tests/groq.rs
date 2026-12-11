@@ -71,7 +71,12 @@ async fn calls_tools_without_message_names() {
                             "function": {"name": "add", "arguments": "{\"a\":1}"}}]}}]
     })))
     .await;
-    let earlier = ToolCall { id: "c0".into(), name: "add".into(), args: json!({}) };
+    let earlier = ToolCall {
+        extras: Default::default(),
+        id: "c0".into(),
+        name: "add".into(),
+        args: json!({}),
+    };
     let request = ChatRequest::new(vec![
         Message::human("h").with_name("ada"),
         Message::Ai(AiMessage {
@@ -155,7 +160,8 @@ async fn send_media(blocks: Vec<ContentBlock>) -> (Value, Value) {
                      "message": {"role": "assistant", "content": "ok"}}]
     })))
     .await;
-    let call = ToolCall { id: "c1".into(), name: "t".into(), args: json!({}) };
+    let call =
+        ToolCall { extras: Default::default(), id: "c1".into(), name: "t".into(), args: json!({}) };
     let ai = Message::Ai(AiMessage {
         content: vec![ContentBlock::ToolCall(call)],
         ..AiMessage::default()

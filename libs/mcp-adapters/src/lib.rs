@@ -47,12 +47,15 @@
 //! With the `server` feature, core tools can be offered by an MCP server
 //! (`to_fastmcp` and `McpToolServer`), like Python's `to_fastmcp`.
 
+mod cache;
 mod callbacks;
 mod client;
 mod config;
 mod convert;
+mod fastmcp;
 mod http;
 mod interceptor;
+pub mod oauth;
 mod resource;
 #[cfg(feature = "server")]
 mod server;
@@ -64,16 +67,18 @@ mod transport;
 #[cfg(feature = "websocket")]
 mod websocket;
 
+pub use cache::{MAX_TTL_MS, ResponseCacheConfig};
 pub use callbacks::{
     CallbackContext, Callbacks, ElicitationCallback, ListRootsCallback, LoggingMessageCallback,
     LoggingMessageNotificationParams, ProgressCallback, SamplingCallback,
 };
 pub use client::MultiServerMcpClient;
 pub use config::{
-    Connection, HttpClientFactory, HttpConnection, McpAuth, McpLimits, SessionOptions,
-    SseConnection, StdioConnection, WebsocketConnection,
+    AuthChallenge, ConnectMode, Connection, HttpClientFactory, HttpConnection, McpAuth, McpLimits,
+    SessionOptions, SseConnection, StdioConnection, WebsocketConnection,
 };
-pub use convert::convert_call_tool_result;
+pub use convert::{convert_call_tool_result, convert_content_block};
+pub use fastmcp::{AUTO_PAGINATION_MAX_PAGES, ClientGroup, McpClient, ToolRoute};
 pub use interceptor::{
     McpToolCallHandler, McpToolCallRequest, McpToolCallResult, ToolCallInterceptor,
 };
@@ -81,7 +86,7 @@ pub use resource::{McpBlob, McpBlobData};
 pub use rmcp;
 #[cfg(feature = "server")]
 pub use server::{McpToolServer, to_fastmcp};
-pub use session::{McpSession, PROTOCOL_VERSION};
+pub use session::{CacheMode, McpSession, PROTOCOL_VERSION};
 pub use tool::{
     McpTool, McpToolOptions, PREFIX_SEPARATOR, load_mcp_tools, load_mcp_tools_from_connection,
     load_mcp_tools_with,

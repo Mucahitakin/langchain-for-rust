@@ -66,7 +66,12 @@ fn result(id: &str, content: &str, is_error: bool) -> Message {
 }
 
 fn call(id: &str) -> ContentBlock {
-    ContentBlock::ToolCall(ToolCall { id: id.into(), name: "t".into(), args: json!({"y": 2}) })
+    ContentBlock::ToolCall(ToolCall {
+        extras: Default::default(),
+        id: id.into(),
+        name: "t".into(),
+        args: json!({"y": 2}),
+    })
 }
 
 #[tokio::test]
@@ -133,22 +138,24 @@ async fn sends_a_tool_conversation_and_replays_signatures() {
                     {"functionCall": {"name": "t", "args": {"y": 2}}, "thoughtSignature": "s1"}
                 ]},
                 {"role": "user", "parts": [
-                    {"functionResponse": {"name": "t", "response": {"result": "fine"}}}
+                    {"functionResponse": {"name": "t", "response": {"output": "fine"}}}
                 ]},
                 {"role": "model", "parts": [
                     {"functionCall": {"name": "t", "args": {"y": 2}, "id": "call-1"}}
                 ]},
                 {"role": "user", "parts": [
                     {"functionResponse":
-                        {"name": "t", "id": "call-1", "response": {"error": "boom"}}},
-                    {"functionResponse": {"name": "t", "response": {"result": "also"}}},
+                        {"name": "t", "id": "call-1", "response": {"output": "boom"}}},
+                    {"functionResponse": {"name": "t", "response": {"output": "also"}}},
                     {"text": "next"}
                 ]}
             ],
             "systemInstruction": {"parts": [{"text": "s1"}, {"text": "s2"}]},
             "tools": [{"functionDeclarations": [
                 {"name": "t", "description": "d", "parametersJsonSchema": {"type": "object"}}
-            ]}]
+            ]}],
+            // LangChain's `n=1`, always sent.
+            "generationConfig": {"candidateCount": 1}
         })
     );
 
@@ -213,17 +220,27 @@ async fn maps_tool_choice_and_structured_output() {
     assert_eq!(config["responseMimeType"], "application/json");
     assert_eq!(config["responseJsonSchema"]["properties"]["value"]["type"], "integer");
 
-    for (choice, mode) in [
-        (ToolChoice::Auto, "AUTO"),
-        (ToolChoice::None, "NONE"),
-        (ToolChoice::Required, "ANY"),
-        (ToolChoice::Any, "ANY"),
+    for (choice, config) in [
+        (ToolChoice::Auto, json!({"mode": "AUTO"})),
+        (ToolChoice::None, json!({"mode": "NONE"})),
+        // LangChain's `_tool_choice_to_tool_config` names every function.
+        (ToolChoice::Required, json!({"mode": "ANY", "allowedFunctionNames": ["t"]})),
+        (ToolChoice::Any, json!({"mode": "ANY", "allowedFunctionNames": ["t"]})),
     ] {
-        let request = ChatRequest::new(vec![Message::human("h")]).with_tool_choice(choice);
+        let request = ChatRequest::new(vec![Message::human("h")])
+            .with_tools(vec![tool()])
+            .with_tool_choice(choice.clone());
         model.generate(&request).await.unwrap();
         let body = sent(&server).await;
-        assert_eq!(body["toolConfig"], json!({"functionCallingConfig": {"mode": mode}}));
-        assert!(body.get("generationConfig").is_none());
+        assert_eq!(body["toolConfig"], json!({"functionCallingConfig": config}));
+        assert_eq!(body["generationConfig"], json!({"candidateCount": 1}));
+        // As in LangChain, a tool choice needs tools.
+        let request = ChatRequest::new(vec![Message::human("h")]).with_tool_choice(choice);
+        let error = model.generate(&request).await.unwrap_err().to_string();
+        assert!(
+            error.contains("but no formatted_tools=None. 'tool_choice' can only be specified"),
+            "{error}"
+        );
     }
 }
 
@@ -427,7 +444,8 @@ async fn a_multimodal_result_sends_its_media_before_the_function_response() {
     let pdf = ContentBlock::from_base64("application/pdf", "UERG");
     let result =
         ToolMessage::new("c1", "t", "").with_blocks(vec![ContentBlock::text("see"), image, pdf]);
-    let call = ToolCall { id: "c1".into(), name: "t".into(), args: json!({}) };
+    let call =
+        ToolCall { extras: Default::default(), id: "c1".into(), name: "t".into(), args: json!({}) };
     let request = ChatRequest::new(vec![
         Message::human("h"),
         Message::Ai(AiMessage {
@@ -472,7 +490,8 @@ fn media_blocks() -> Vec<ContentBlock> {
 #[tokio::test]
 async fn data_blocks_go_as_inline_and_file_data_in_user_messages_and_tool_results() {
     let (server, model) = serve(GENERATE, reply(json!([{"text": "ok"}]), "STOP")).await;
-    let call = ToolCall { id: "c1".into(), name: "t".into(), args: json!({}) };
+    let call =
+        ToolCall { extras: Default::default(), id: "c1".into(), name: "t".into(), args: json!({}) };
     let result = ToolMessage::new("c1", "t", "").with_blocks(media_blocks());
     let request = ChatRequest::new(vec![
         Message::human_blocks(media_blocks()),
@@ -579,7 +598,8 @@ async fn xhigh_falls_back_to_high_unless_the_profile_lists_it() {
     assert_eq!(config(sent(&server).await), json!({"thinkingBudget": 0}));
 
     model.generate(&request).await.unwrap();
-    assert!(sent(&server).await.get("generationConfig").is_none());
+    // Only LangChain's `n=1` default is left.
+    assert_eq!(sent(&server).await["generationConfig"], json!({"candidateCount": 1}));
 }
 
 #[tokio::test]
@@ -595,7 +615,8 @@ async fn gemini_2_5_flash_drops_a_zero_budget() {
         .unwrap()
         .with_thinking_budget(0);
     model.generate(&ChatRequest::new(vec![Message::human("h")])).await.unwrap();
-    assert!(sent(&server).await.get("generationConfig").is_none());
+    // Only LangChain's `n=1` default is left.
+    assert_eq!(sent(&server).await["generationConfig"], json!({"candidateCount": 1}));
 }
 
 #[test]
@@ -635,7 +656,8 @@ async fn a_zero_budget_is_dropped_for_the_normalized_gemini_2_5_flash() {
         .generate(&ChatRequest::new(vec![Message::human("h")]))
         .await
         .unwrap();
-    assert!(sent(&server).await.get("generationConfig").is_none());
+    // Only LangChain's `n=1` default is left.
+    assert_eq!(sent(&server).await["generationConfig"], json!({"candidateCount": 1}));
 }
 
 #[tokio::test]
@@ -644,10 +666,13 @@ async fn fixed_sampling_models_drop_sampling_and_refuse_prefills() {
         let (server, model) = serve_model(name, reply(json!([{"text": "ok"}]), "STOP")).await;
         let request = ChatRequest::new(vec![Message::human("h")]).with_temperature(0.3);
         model.generate(&request).await.unwrap();
-        assert!(sent(&server).await.get("generationConfig").is_none(), "{name}");
+        assert_eq!(sent(&server).await["generationConfig"], json!({"candidateCount": 1}), "{name}");
         let request = request.with_max_tokens(9);
         model.generate(&request).await.unwrap();
-        assert_eq!(sent(&server).await["generationConfig"], json!({"maxOutputTokens": 9}));
+        assert_eq!(
+            sent(&server).await["generationConfig"],
+            json!({"maxOutputTokens": 9, "candidateCount": 1})
+        );
 
         let prefill = ChatRequest::new(vec![Message::human("h"), Message::ai("Sure, ")]);
         let error = model.generate(&prefill).await.unwrap_err();
@@ -739,4 +764,86 @@ async fn stream_usage_is_sent_as_increments_of_the_cumulative_counts() {
     let reply = collect_stream(model.stream(&request).await.unwrap()).await.unwrap();
     let usage = reply.usage.unwrap();
     assert_eq!((usage.output_tokens, usage.total_tokens), (5, 13));
+}
+
+#[tokio::test]
+async fn streamed_audio_follows_the_other_blocks_of_its_chunk_and_precedes_its_calls() {
+    let pcm = |bytes: &[u8]| {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    };
+    let events = [fragment(
+        json!([
+            {"functionCall": {"name": "t", "args": {}, "id": "c1"}},
+            {"inlineData": {"mimeType": "audio/L16", "data": pcm(&[1, 2])}},
+            {"text": "x"},
+            {"inlineData": {"mimeType": "audio/L16", "data": pcm(&[3, 4])}},
+        ]),
+        Some("STOP"),
+    )];
+    let (_server, model) = serve(STREAM, sse(&events)).await;
+    let request = ChatRequest::new(vec![Message::human("h")]);
+    let streamed = collect_stream(model.stream(&request).await.unwrap()).await.unwrap();
+    let kinds: Vec<&str> = streamed.content.iter().map(ContentBlock::type_name).collect();
+    assert_eq!(kinds, ["text", "audio", "tool_call", "provider"]);
+    // The last audio part of the chunk wins, as `additional_kwargs["audio"]`.
+    let ContentBlock::Audio(audio) = &streamed.content[1] else { panic!() };
+    let wav = audio.base64.as_deref().unwrap();
+    use base64::Engine as _;
+    let wav = base64::engine::general_purpose::STANDARD.decode(wav).unwrap();
+    assert_eq!(&wav[wav.len() - 2..], &[3, 4]);
+}
+
+#[tokio::test]
+async fn function_responses_are_langchain_payloads() {
+    let (server, model) = serve(GENERATE, reply(json!([{"text": "ok"}]), "STOP")).await;
+    let call = ToolCall::new("c1", "t", json!({}));
+    let ask = |content: &str| {
+        ChatRequest::new(vec![
+            Message::human("h"),
+            Message::Ai(AiMessage {
+                content: vec![ContentBlock::ToolCall(call.clone())],
+                ..AiMessage::default()
+            }),
+            ToolMessage::new("c1", "t", content).into(),
+        ])
+    };
+    // `json.loads` of the content: an object as it is, anything else under
+    // `output`; text with a `$ref` stays text.
+    for (content, expected) in [
+        (r#"{"a": 1}"#, json!({"a": 1})),
+        ("2", json!({"output": 2})),
+        ("NaN", json!({"output": null})),
+        (r#"{"x": -Infinity}"#, json!({"x": null})),
+        ("[1, 2]", json!({"output": [1, 2]})),
+        ("not json", json!({"output": "not json"})),
+        (r##"{"$ref": "#/a"}"##, json!({"output": r##"{"$ref": "#/a"}"##})),
+    ] {
+        model.generate(&ask(content)).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests.last().unwrap().body_json().unwrap();
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["response"], expected,
+            "{content}"
+        );
+    }
+    // A `$ref` in a multimodal result's blocks: the blocks as `json.dumps` text.
+    let mut extras = serde_json::Map::new();
+    extras.insert("$ref".into(), json!("#/x"));
+    let result = ToolMessage::new("c1", "t", "").with_blocks(vec![ContentBlock::Text {
+        text: "s".into(),
+        annotations: Vec::new(),
+        id: None,
+        index: None,
+        extras,
+    }]);
+    let mut request = ask("");
+    request.messages[2] = result.into();
+    model.generate(&request).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = requests.last().unwrap().body_json().unwrap();
+    assert_eq!(
+        body["contents"][2]["parts"][0]["functionResponse"]["response"],
+        json!({"output": r##"[{"type": "text", "text": "s", "extras": {"$ref": "#/x"}}]"##})
+    );
 }

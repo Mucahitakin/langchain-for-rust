@@ -3,6 +3,8 @@
 use async_trait::async_trait;
 
 use super::utils::{cosine_similarity, maximal_marginal_relevance};
+use serde_json::{Map, Value};
+
 use crate::{Document, Error, Result};
 
 /// A predicate applied before ranking.
@@ -48,6 +50,112 @@ pub trait VectorStore: Send + Sync {
 
     /// Removes documents; unknown identifiers are ignored.
     async fn delete(&self, ids: &[String]) -> Result<()>;
+
+    /// Embeds and stores texts, LangChain's `add_texts`: each text becomes
+    /// a document with the metadata and id at its position. As in Python,
+    /// non-empty `metadatas` must have one entry per text, empty
+    /// `metadatas` and `ids` count as none, and texts are paired with ids
+    /// as `zip` pairs them: texts past the last id are not added.
+    async fn add_texts(
+        &self,
+        texts: Vec<String>,
+        metadatas: Option<Vec<Map<String, Value>>>,
+        ids: Option<Vec<String>>,
+    ) -> Result<Vec<String>> {
+        let metadatas = metadatas.filter(|m| !m.is_empty());
+        if let Some(metadatas) = &metadatas
+            && metadatas.len() != texts.len()
+        {
+            return Err(Error::InvalidInput(format!(
+                "The number of metadatas must match the number of texts.Got {} metadatas and {} \
+                 texts.",
+                metadatas.len(),
+                texts.len()
+            )));
+        }
+        let ids = ids.filter(|i| !i.is_empty());
+        let count = ids.as_ref().map_or(texts.len(), |ids| ids.len().min(texts.len()));
+        let mut metadatas = metadatas.map(Vec::into_iter);
+        let mut ids = ids.map(Vec::into_iter);
+        let documents = texts
+            .into_iter()
+            .take(count)
+            .map(|text| Document {
+                id: ids.as_mut().and_then(Iterator::next),
+                page_content: text,
+                metadata: metadatas.as_mut().and_then(Iterator::next).unwrap_or_default(),
+            })
+            .collect();
+        self.add_documents(documents).await
+    }
+
+    /// The stored documents with these identifiers, LangChain's
+    /// `get_by_ids`. Unknown identifiers are skipped, and the order of the
+    /// result may differ from that of `ids`. The default fails, as
+    /// Python's `NotImplementedError` for stores without it.
+    async fn get_by_ids(&self, ids: &[String]) -> Result<Vec<Document>> {
+        let _ = ids;
+        Err(Error::Config("this vector store does not yet support get_by_ids".into()))
+    }
+
+    /// Returns at most `k` documents closest to `embedding`, best first,
+    /// LangChain's `similarity_search_by_vector`. The default fails.
+    async fn similarity_search_by_vector(
+        &self,
+        embedding: &[f32],
+        k: usize,
+        filter: Option<&Filter>,
+    ) -> Result<Vec<ScoredDocument>> {
+        let _ = (embedding, k, filter);
+        Err(Error::Config("this vector store does not support search by vector".into()))
+    }
+
+    /// Like [`similarity_search`](Self::similarity_search), with the
+    /// store's own filter for this query only, as Python's
+    /// `similarity_search(query, k, filter=...)` passes it on: a Qdrant
+    /// `Filter`, a Pinecone metadata filter, a Weaviate `where` filter, a
+    /// MongoDB MQL filter, ... as JSON. Each store documents the form it
+    /// takes. The default fails for stores without native filters.
+    async fn similarity_search_with_native_filter(
+        &self,
+        query: &str,
+        k: usize,
+        filter: &Value,
+    ) -> Result<Vec<ScoredDocument>> {
+        let _ = (query, k, filter);
+        Err(Error::Config("this vector store does not take native filters".into()))
+    }
+
+    /// The relevance score in `[0, 1]` of a [`ScoredDocument::score`],
+    /// LangChain's `_select_relevance_score_fn`. The default keeps the
+    /// score, which suits stores that report a similarity in `[0, 1]`.
+    fn relevance_score(&self, score: f32) -> f32 {
+        score
+    }
+
+    /// Documents with relevance scores in `[0, 1]` (see
+    /// [`relevance_score`](Self::relevance_score)), LangChain's
+    /// `similarity_search_with_relevance_scores`: with a
+    /// `score_threshold`, only those scoring at least that much. (LangChain
+    /// also warns about scores outside `[0, 1]` and empty results; core
+    /// does not log.)
+    async fn similarity_search_with_relevance_scores(
+        &self,
+        query: &str,
+        k: usize,
+        score_threshold: Option<f32>,
+        filter: Option<&Filter>,
+    ) -> Result<Vec<ScoredDocument>> {
+        let hits = self.similarity_search(query, k, filter).await?;
+        let mut out: Vec<ScoredDocument> = hits
+            .into_iter()
+            .map(|hit| ScoredDocument { score: self.relevance_score(hit.score), ..hit })
+            .collect();
+        if let Some(threshold) = score_threshold {
+            out.retain(|h| h.score >= threshold);
+        }
+        Ok(out)
+    }
 
     /// Returns at most `k` documents closest to `query`, best first.
     async fn similarity_search(

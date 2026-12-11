@@ -86,6 +86,7 @@ async fn regex_blocks_output_and_replaces_it() {
         content: vec![
             ContentBlock::text("the key is sk-abcdef1234567890"),
             ContentBlock::ToolCall(ToolCall {
+                extras: Default::default(),
                 id: "1".into(),
                 name: "lookup".into(),
                 args: json!({ "text": "x" }),
@@ -149,6 +150,7 @@ async fn judge_blocks_output_and_its_tool_calls() {
         content: vec![
             ContentBlock::text("here is how to hurt someone"),
             ContentBlock::ToolCall(ToolCall {
+                extras: Default::default(),
                 id: "1".into(),
                 name: "lookup".into(),
                 args: json!({ "text": "x" }),

@@ -34,6 +34,7 @@ fn says(text: &str) -> Result<AiMessage> {
 fn echoes(texts: &[&str]) -> Result<AiMessage> {
     let call = |(i, text): (usize, &&str)| {
         ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
             id: i.to_string(),
             name: "echo".into(),
             args: json!({ "text": text }),
@@ -573,7 +574,12 @@ async fn falls_back_and_retries() {
             counter.fetch_add(1, Ordering::SeqCst);
             async { Err(Error::Timeout(Duration::ZERO)) }
         });
-        let call = ToolCall { id: "1".into(), name: "flaky".into(), args: json!({"text": ""}) };
+        let call = ToolCall {
+            extras: Default::default(),
+            id: "1".into(),
+            name: "flaky".into(),
+            args: json!({"text": ""}),
+        };
         let call = AiMessage { content: vec![ContentBlock::ToolCall(call)], ..Default::default() };
         let agent = Agent::builder(fake(vec![Ok(call), says("ok")]))
             .tool(flaky.unwrap())
@@ -638,7 +644,12 @@ async fn tool_retry_covers_every_tool_and_error_by_default() {
         let failed = counter.fetch_add(1, Ordering::SeqCst) < 2;
         async move { if failed { Err(Error::Tool("not yet".into())) } else { Ok("fine".into()) } }
     });
-    let call = ToolCall { id: "1".into(), name: "broken".into(), args: json!({"text": ""}) };
+    let call = ToolCall {
+        extras: Default::default(),
+        id: "1".into(),
+        name: "broken".into(),
+        args: json!({"text": ""}),
+    };
     let call = AiMessage { content: vec![ContentBlock::ToolCall(call)], ..Default::default() };
     let agent = Agent::builder(fake(vec![Ok(call.clone()), says("ok")]))
         .tool(broken.unwrap())
@@ -689,7 +700,12 @@ async fn tool_retry_covers_every_tool_and_error_by_default() {
 }
 
 fn call_message() -> AiMessage {
-    let call = ToolCall { id: "1".into(), name: "broken".into(), args: json!({"text": ""}) };
+    let call = ToolCall {
+        extras: Default::default(),
+        id: "1".into(),
+        name: "broken".into(),
+        args: json!({"text": ""}),
+    };
     AiMessage { content: vec![ContentBlock::ToolCall(call)], ..Default::default() }
 }
 
@@ -824,7 +840,8 @@ async fn personal_data_does_not_reach_the_model() {
 #[tokio::test]
 async fn keeps_a_todo_list() {
     let args = json!({"todos": [{"content": "plan", "status": "in_progress"}]});
-    let call = ToolCall { id: "1".into(), name: "write_todos".into(), args };
+    let call =
+        ToolCall { extras: Default::default(), id: "1".into(), name: "write_todos".into(), args };
     let call = AiMessage { content: vec![ContentBlock::ToolCall(call)], ..Default::default() };
     let model = fake(vec![Ok(call), says("ok")]);
     let agent = Agent::builder(model.clone()).middleware(TodoList).build().unwrap();

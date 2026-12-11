@@ -43,6 +43,11 @@ macro_rules! openai_chat_model {
 /// `supports_media` with `f(media_type)`.
 #[cfg(any(
     feature = "baseten",
+    feature = "cerebras",
+    feature = "litellm",
+    feature = "databricks",
+    feature = "azure-ai",
+    feature = "nvidia",
     feature = "deepinfra",
     feature = "huggingface",
     feature = "ibm",
@@ -57,6 +62,54 @@ macro_rules! delegate_chat_model {
         $crate::compat::delegate_chat_model!(@impl $name, |inner: &langchain_openai::ChatOpenAi, media_type: &str| {
             langchain_core::ChatModel::supports_media(inner, media_type)
         });
+    };
+    // `self.hooked_generate(request)` answers, and `self.prepare(request)`
+    // adjusts streamed requests, for integrations that post-process.
+    ($name:ident, hooks) => {
+        #[async_trait::async_trait]
+        impl langchain_core::ChatModel for $name {
+            fn provider(&self) -> &str {
+                langchain_core::ChatModel::provider(&self.0)
+            }
+
+            fn model_name(&self) -> &str {
+                langchain_core::ChatModel::model_name(&self.0)
+            }
+
+            fn profile(&self) -> Option<langchain_core::language_models::ModelProfile> {
+                langchain_core::ChatModel::profile(&self.0)
+            }
+
+            fn supports_native_structured_output(&self) -> bool {
+                langchain_core::ChatModel::supports_native_structured_output(&self.0)
+            }
+
+            fn structured_output_style(
+                &self,
+                request: &langchain_core::ChatRequest,
+            ) -> langchain_core::language_models::StructuredOutputStyle {
+                langchain_core::ChatModel::structured_output_style(&self.0, request)
+            }
+
+            fn supports_media(&self, media_type: &str) -> bool {
+                langchain_core::ChatModel::supports_media(&self.0, media_type)
+            }
+
+            async fn generate(
+                &self,
+                request: &langchain_core::ChatRequest,
+            ) -> langchain_core::Result<langchain_core::AiMessage> {
+                self.hooked_generate(request).await
+            }
+
+            async fn stream(
+                &self,
+                request: &langchain_core::ChatRequest,
+            ) -> langchain_core::Result<langchain_core::ChunkStream> {
+                let request = self.prepare(request)?;
+                langchain_core::ChatModel::stream(&self.0, &request).await
+            }
+        }
     };
     ($name:ident, media = $media:path) => {
         $crate::compat::delegate_chat_model!(@impl $name, |_inner: &langchain_openai::ChatOpenAi, media_type: &str| {
@@ -152,6 +205,11 @@ pub(crate) fn no_profile(_model: &str) -> Option<langchain_core::language_models
 
 #[cfg(any(
     feature = "baseten",
+    feature = "cerebras",
+    feature = "litellm",
+    feature = "databricks",
+    feature = "azure-ai",
+    feature = "nvidia",
     feature = "deepinfra",
     feature = "huggingface",
     feature = "ibm",

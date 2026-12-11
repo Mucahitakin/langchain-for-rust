@@ -81,7 +81,9 @@ async fn queries(server: &MockServer) -> Vec<String> {
 }
 
 fn object(id: &str, distance: f32, text: &str, lang: &str, vector: Option<Value>) -> Value {
-    let mut additional = json!({"id": id, "distance": distance});
+    // Hybrid scores arrive as strings.
+    let score = format!("{}", 1.0 - distance);
+    let mut additional = json!({"id": id, "distance": distance, "score": score});
     if let Some(vector) = vector {
         additional["vector"] = vector;
     }
@@ -128,7 +130,7 @@ async fn creates_the_class_and_batches_objects() {
     // Properties written here are asked for in searches.
     store.similarity_search("q", 1, None).await.unwrap();
     let query = &queries(&server).await[0];
-    assert!(query.contains("{text lang tags _additional{id distance}}"), "{query}");
+    assert!(query.contains("{text lang tags _additional{id score}}"), "{query}");
     assert!(query.contains(r#"tenant:"acme""#), "{query}");
 }
 
@@ -202,7 +204,9 @@ async fn searches_with_where_filters_and_closures() {
 
     let sent = queries(&server).await;
     let query = &sent[0];
-    assert!(query.starts_with("{Get{Docs(nearVector:{vector:["), "{query}");
+    // langchain-weaviate searches with hybrid queries.
+    assert!(query.starts_with(r#"{Get{Docs(hybrid:{query:"hello",vector:["#), "{query}");
+    assert!(query.contains(",alpha:0.7},limit:1,"), "{query}");
     assert!(query.contains("},limit:1,where:{operator:And,operands:["), "{query}");
     assert!(
         query.contains(r#"{path:["lang"],operator:ContainsAny,valueTextArray:["en","de"]}"#),
@@ -210,7 +214,7 @@ async fn searches_with_where_filters_and_closures() {
     );
     assert!(query.contains(r#"{path:["year"],operator:GreaterThanEqual,valueInt:2020}"#));
     // Object and reference properties need sub-selections, so they are left out.
-    assert!(query.ends_with("{text lang year _additional{id distance}}}}"), "{query}");
+    assert!(query.ends_with("{text lang year _additional{id score}}}}"), "{query}");
     assert!(sent[1].contains("limit:4"), "closure filters over-fetch");
 }
 
@@ -255,7 +259,43 @@ async fn returns_vectors_for_mmr_and_honours_attributes() {
     let ids: Vec<_> = picked.iter().map(|d| d.document.id.clone().unwrap()).collect();
     assert_eq!(ids, [ID_A, "00000000-0000-4000-8000-000000000003"]);
     let query = &queries(&server).await[0];
-    assert!(query.ends_with("{text lang _additional{id distance vector}}}}"), "{query}");
+    assert!(query.ends_with("{text lang _additional{id score vector}}}}"), "{query}");
+    assert!(query.starts_with("{Get{Docs(hybrid:{vector:["), "MMR sends no text: {query}");
+}
+
+#[tokio::test]
+async fn native_filters_near_vector_and_relevance() {
+    let server = server(true, json!([object(ID_A, 0.25, "a", "en", None)])).await;
+    let store = store(&server).with_alpha(0.5).unwrap();
+    let native = json!({"operator": "And", "operands": [
+        {"path": ["lang"], "operator": "Equal", "valueText": "en\"}"},
+        {"path": ["year"], "operator": "GreaterThan", "valueInt": 2020}
+    ]});
+    let hits = store.similarity_search_with_native_filter("q", 1, &native).await.unwrap();
+    assert!((hits[0].score - 0.75).abs() < 1e-6);
+    let query = &queries(&server).await[0];
+    assert!(query.contains(",alpha:0.5},"), "{query}");
+    assert!(
+        query.contains(concat!(
+            r#"where:{operator:And,operands:[{path:["lang"],operator:Equal,valueText:"en\"}"},"#,
+            r#"{path:["year"],operator:GreaterThan,valueInt:2020}]}"#
+        )),
+        "{query}"
+    );
+    let bad = json!({"operator": "Equal){x}"});
+    assert!(store.similarity_search_with_native_filter("q", 1, &bad).await.is_err());
+    assert!(store.clone().with_alpha(1.5).is_err());
+
+    // langchain-weaviate's sigmoid normalizer.
+    let expected = 1.0 - 1.0 / (1.0 + 0.75f32.exp());
+    let scored = store.similarity_search_with_relevance_scores("q", 1, None, None).await.unwrap();
+    assert!((scored[0].score - expected).abs() < 1e-6);
+
+    let near = self::store(&server).with_near_vector_search();
+    let hits = near.similarity_search_by_vector(&[1.0, 0.0, 0.0, 0.0], 1, None).await.unwrap();
+    assert!((hits[0].score - 0.75).abs() < 1e-6, "cosine 1 - distance");
+    let sent = queries(&server).await;
+    assert!(sent.last().unwrap().starts_with("{Get{Docs(nearVector:{vector:["));
 }
 
 #[tokio::test]

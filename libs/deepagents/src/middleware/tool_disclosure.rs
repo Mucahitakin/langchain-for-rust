@@ -251,8 +251,12 @@ mod tests {
 
     #[test]
     fn insertion_point_skips_results_users_and_empty_replies() {
-        let call =
-            ContentBlock::ToolCall(ToolCall { id: "a".into(), name: "x".into(), args: json!({}) });
+        let call = ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
+            id: "a".into(),
+            name: "x".into(),
+            args: json!({}),
+        });
         let messages = vec![
             Message::human("hi"),
             Message::Ai(AiMessage { content: vec![call], ..Default::default() }),

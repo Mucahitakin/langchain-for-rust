@@ -963,7 +963,12 @@ mod tests {
     use super::*;
 
     fn reply_with_call(id: &str) -> Message {
-        let call = ToolCall { id: id.into(), name: "t".into(), args: json!({"a": 1}) };
+        let call = ToolCall {
+            extras: Default::default(),
+            id: id.into(),
+            name: "t".into(),
+            args: json!({"a": 1}),
+        };
         Message::Ai(AiMessage {
             content: vec![ContentBlock::ToolCall(call)],
             ..AiMessage::default()

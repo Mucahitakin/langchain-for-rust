@@ -637,6 +637,7 @@ async fn task_results_read_like_python() {
         content: vec![
             langchain::ContentBlock::text("found it  \n"),
             langchain::ContentBlock::ToolCall(langchain::ToolCall {
+                extras: Default::default(),
                 id: "s1".into(),
                 name: "ls".into(),
                 args: json!({}),

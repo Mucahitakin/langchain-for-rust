@@ -105,6 +105,20 @@ pub struct WeaviateVectorStore {
     attributes: Option<Vec<String>>,
     /// Metadata properties known to exist; `None` until the schema is read.
     properties: Arc<Mutex<Option<BTreeSet<String>>>>,
+    /// `Some(alpha)`: searches are hybrid, as langchain-weaviate's.
+    hybrid: Option<f32>,
+}
+
+/// The alpha the Weaviate Python client sends with a hybrid query unless
+/// told otherwise.
+pub const DEFAULT_HYBRID_ALPHA: f32 = 0.7;
+
+/// The search clause of one query.
+enum Search<'a> {
+    /// `nearVector`.
+    Near(&'a [f32]),
+    /// `hybrid`, with the query text when there is one.
+    Hybrid { query: Option<&'a str>, vector: &'a [f32], alpha: f32 },
 }
 
 #[derive(Deserialize)]
@@ -216,7 +230,27 @@ impl WeaviateVectorStore {
             filter: None,
             attributes: None,
             properties: Arc::default(),
+            hybrid: Some(DEFAULT_HYBRID_ALPHA),
         })
+    }
+
+    /// Weighs vector against keyword (BM25) scores in hybrid searches:
+    /// `alpha` 1 is pure vector search, 0 pure keyword search. langchain-
+    /// weaviate passes it through to `query.hybrid`.
+    pub fn with_alpha(mut self, alpha: f32) -> Result<Self> {
+        if !(0.0..=1.0).contains(&alpha) {
+            return Err(Error::InvalidInput("alpha must be between 0 and 1".into()));
+        }
+        self.hybrid = Some(alpha);
+        Ok(self)
+    }
+
+    /// Searches with `nearVector` instead of langchain-weaviate's hybrid
+    /// queries; scores then come from the distance (see [`WeaviateDistance`]).
+    #[must_use]
+    pub fn with_near_vector_search(mut self) -> Self {
+        self.hybrid = None;
+        self
     }
 
     /// Keeps the text in this property instead of `text`.
@@ -485,9 +519,25 @@ impl WeaviateVectorStore {
 
     /// The GraphQL query of a search for `limit` hits.
     pub fn graphql_query(&self, vector: &[f32], limit: usize, with_vectors: bool) -> String {
-        let mut arguments =
-            format!("nearVector:{{vector:{}}},limit:{limit}", vector_literal(vector));
-        if let Some(filter) = &self.filter {
+        self.build_query(&Search::Near(vector), limit, with_vectors, None)
+    }
+
+    fn build_query(
+        &self,
+        search: &Search<'_>,
+        limit: usize,
+        with_vectors: bool,
+        native: Option<&str>,
+    ) -> String {
+        let mut arguments = match search {
+            Search::Near(vector) => format!("nearVector:{{vector:{}}}", vector_literal(vector)),
+            Search::Hybrid { query, vector, alpha } => {
+                let query = query.map(|q| format!("query:{},", string(q))).unwrap_or_default();
+                format!("hybrid:{{{query}vector:{},alpha:{alpha}}}", vector_literal(vector))
+            }
+        };
+        arguments.push_str(&format!(",limit:{limit}"));
+        if let Some(filter) = native.or(self.filter.as_deref()) {
             arguments.push_str(&format!(",where:{filter}"));
         }
         if let Some(tenant) = &self.tenant {
@@ -495,7 +545,12 @@ impl WeaviateVectorStore {
         }
         let mut fields = vec![self.text_key.clone()];
         fields.extend(self.attributes().into_iter().filter(|a| *a != self.text_key));
-        let additional = if with_vectors { "id distance vector" } else { "id distance" };
+        let score = match search {
+            Search::Near(_) => "distance",
+            Search::Hybrid { .. } => "score",
+        };
+        let additional =
+            if with_vectors { format!("id {score} vector") } else { format!("id {score}") };
         format!(
             "{{Get{{{}({arguments}){{{} _additional{{{additional}}}}}}}}}",
             self.class,
@@ -510,13 +565,36 @@ impl WeaviateVectorStore {
         filter: Option<&Filter>,
         with_vectors: bool,
     ) -> Result<Vec<ScoredVector>> {
+        self.run(&Search::Near(vector), k, filter, None, with_vectors).await
+    }
+
+    /// The search langchain-weaviate runs for a text or a vector: hybrid
+    /// unless [`with_near_vector_search`](Self::with_near_vector_search).
+    fn search<'a>(&self, query: Option<&'a str>, vector: &'a [f32]) -> Search<'a> {
+        match self.hybrid {
+            Some(alpha) => Search::Hybrid { query, vector, alpha },
+            None => Search::Near(vector),
+        }
+    }
+
+    async fn run(
+        &self,
+        search: &Search<'_>,
+        k: usize,
+        filter: Option<&Filter>,
+        native: Option<&str>,
+        with_vectors: bool,
+    ) -> Result<Vec<ScoredVector>> {
         if k == 0 {
             return Ok(Vec::new());
         }
-        check_vector(vector)?;
+        match search {
+            Search::Near(vector) | Search::Hybrid { vector, .. } => check_vector(vector)?,
+        }
         self.ensure_collection().await?;
         let limit = if filter.is_some() { k.saturating_mul(OVERFETCH) } else { k };
-        let query = self.graphql_query(vector, limit.min(MAX_RESULTS), with_vectors);
+        let query = self.build_query(search, limit.min(MAX_RESULTS), with_vectors, native);
+        let hybrid = matches!(search, Search::Hybrid { .. });
         let response: GraphqlResponse =
             self.http.post_json("/v1/graphql", &json!({ "query": query })).await?;
         if let Some(first) = response.errors.as_ref().and_then(|e| e.first()) {
@@ -533,7 +611,7 @@ impl WeaviateVectorStore {
         };
         let mut hits = Vec::with_capacity(k);
         for object in objects {
-            let hit = self.convert(object, with_vectors)?;
+            let hit = self.convert(object, with_vectors, hybrid)?;
             if filter.is_some_and(|keep| !keep(&hit.document)) {
                 continue;
             }
@@ -545,16 +623,18 @@ impl WeaviateVectorStore {
         Ok(hits)
     }
 
-    fn convert(&self, object: Value, with_vectors: bool) -> Result<ScoredVector> {
+    fn convert(&self, object: Value, with_vectors: bool, hybrid: bool) -> Result<ScoredVector> {
         let Value::Object(mut fields) = object else {
             return Err(Error::Parse("unexpected Weaviate object".into()));
         };
         let additional = fields.remove("_additional").unwrap_or(Value::Null);
         let id = additional.get("id").and_then(Value::as_str).map(str::to_owned);
-        let distance = additional
-            .get("distance")
-            .and_then(Value::as_f64)
-            .ok_or_else(|| Error::Parse("Weaviate returned a hit without a distance".into()))?;
+        let key = if hybrid { "score" } else { "distance" };
+        // GraphQL returns the hybrid score as a string.
+        let raw = additional
+            .get(key)
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
+            .ok_or_else(|| Error::Parse(format!("Weaviate returned a hit without a {key}")))?;
         let vector = if with_vectors {
             additional
                 .get("vector")
@@ -571,7 +651,7 @@ impl WeaviateVectorStore {
         fields.retain(|_, value| !value.is_null());
         Ok(ScoredVector {
             document: Document { id, page_content, metadata: fields },
-            score: self.distance.score(distance as f32),
+            score: if hybrid { raw as f32 } else { self.distance.score(raw as f32) },
             vector,
         })
     }
@@ -614,9 +694,48 @@ impl VectorStore for WeaviateVectorStore {
             return Ok(Vec::new());
         }
         let vector = self.embeddings.embed_query(query).await?;
-        self.search_by_vector(&vector, k, filter).await
+        let hits = self.run(&self.search(Some(query), &vector), k, filter, None, false).await?;
+        Ok(scored(hits))
     }
 
+    /// As langchain-weaviate's: a hybrid query with no text, the vector only.
+    async fn similarity_search_by_vector(
+        &self,
+        embedding: &[f32],
+        k: usize,
+        filter: Option<&Filter>,
+    ) -> Result<Vec<ScoredDocument>> {
+        Ok(scored(self.run(&self.search(None, embedding), k, filter, None, false).await?))
+    }
+
+    /// `filter` is a Weaviate `where` filter in its JSON form, such as
+    /// `{"path": ["lang"], "operator": "Equal", "valueText": "en"}`, used
+    /// instead of the store's own.
+    async fn similarity_search_with_native_filter(
+        &self,
+        query: &str,
+        k: usize,
+        filter: &Value,
+    ) -> Result<Vec<ScoredDocument>> {
+        let native = graphql_input(filter)?;
+        let vector = self.embeddings.embed_query(query).await?;
+        let search = self.search(Some(query), &vector);
+        Ok(scored(self.run(&search, k, None, Some(&native), false).await?))
+    }
+
+    /// Hybrid scores pass through langchain-weaviate's
+    /// `_default_score_normalizer`, a sigmoid; `nearVector` scores are
+    /// kept.
+    fn relevance_score(&self, score: f32) -> f32 {
+        if self.hybrid.is_none() {
+            return score;
+        }
+        let clipped = f64::from(score).clamp(-709.0, 709.0);
+        (1.0 - 1.0 / (1.0 + clipped.exp())) as f32
+    }
+
+    /// The candidates of langchain-weaviate's maximal marginal relevance:
+    /// a text-less hybrid query for the query vector, with vectors.
     async fn similarity_search_with_vectors(
         &self,
         query: &str,
@@ -624,9 +743,60 @@ impl VectorStore for WeaviateVectorStore {
         filter: Option<&Filter>,
     ) -> Result<VectorCandidates> {
         let query_vector = self.embeddings.embed_query(query).await?;
-        let hits = self.search_by_vector_with_vectors(&query_vector, k, filter).await?;
+        let hits = self.run(&self.search(None, &query_vector), k, filter, None, true).await?;
         Ok(VectorCandidates { query_vector, hits })
     }
+}
+
+fn scored(hits: Vec<ScoredVector>) -> Vec<ScoredDocument> {
+    hits.into_iter().map(|h| ScoredDocument { document: h.document, score: h.score }).collect()
+}
+
+/// Writes a JSON `where` filter as a GraphQL input object: keys must be
+/// GraphQL names, `operator` values are enum names, strings are escaped
+/// and numbers finite, so nothing in the filter can change the query.
+fn graphql_input(value: &Value) -> Result<String> {
+    fn write(value: &Value, enum_value: bool, out: &mut String) -> Result<()> {
+        match value {
+            Value::Null => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(n) => out.push_str(&crate::graphql::number(
+                n.as_f64().ok_or_else(|| Error::InvalidInput("bad number in filter".into()))?,
+            )?),
+            Value::String(text) if enum_value => {
+                check_name("filter operators", text)?;
+                out.push_str(text);
+            }
+            Value::String(text) => out.push_str(&string(text)),
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write(item, enum_value, out)?;
+                }
+                out.push(']');
+            }
+            Value::Object(fields) => {
+                out.push('{');
+                for (i, (key, item)) in fields.iter().enumerate() {
+                    check_name("filter keys", key)?;
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(key);
+                    out.push(':');
+                    write(item, key == "operator", out)?;
+                }
+                out.push('}');
+            }
+        }
+        Ok(())
+    }
+    let mut out = String::new();
+    write(value, false, &mut out)?;
+    Ok(out)
 }
 
 fn check_property(name: &str) -> Result<()> {

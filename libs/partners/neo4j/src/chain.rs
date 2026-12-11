@@ -415,6 +415,7 @@ impl GraphCypherQAChain {
             let answer = if self.use_function_response {
                 let mut call = AiMessage::new("");
                 call.content = vec![ContentBlock::ToolCall(ToolCall {
+                    extras: Default::default(),
                     id: TOOL_ID.into(),
                     name: "GetInformation".into(),
                     args: json!({"question": question}),

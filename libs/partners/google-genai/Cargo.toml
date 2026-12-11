@@ -9,12 +9,14 @@ publish.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64 = "0.22"
 fastrand.workspace = true
 futures.workspace = true
 langchain-core.workspace = true
 langchain-http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 schemars.workspace = true

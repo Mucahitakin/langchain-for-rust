@@ -34,6 +34,7 @@ enum Event {
     MessageDelta {
         delta: End,
         usage: Option<Box<WireUsage>>,
+        context_management: Option<Value>,
     },
     MessageStop,
     Error {
@@ -76,6 +77,7 @@ struct End {
     stop_reason: Option<String>,
     stop_sequence: Option<String>,
     stop_details: Option<Value>,
+    container: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -229,7 +231,7 @@ impl ChunkDecoder for Decoder {
                     ..Default::default()
                 }));
             }
-            Event::MessageDelta { delta, usage } => {
+            Event::MessageDelta { delta, usage, context_management } => {
                 // LangChain reports the usage of each `message_delta` as it
                 // is, and none at `message_start`: chunk usage is summed.
                 let mut metadata = Map::new();
@@ -239,6 +241,12 @@ impl ChunkDecoder for Decoder {
                 let stop_details = delta.stop_details.filter(truthy);
                 if let Some(details) = &stop_details {
                     metadata.insert("stop_details".into(), details.clone());
+                }
+                if let Some(edits) = context_management.filter(truthy) {
+                    metadata.insert("context_management".into(), edits);
+                }
+                if let Some(container) = delta.container.filter(truthy) {
+                    metadata.insert("container".into(), container);
                 }
                 // LangChain's v1 translation of this chunk adds the refusal.
                 let deltas = if delta.stop_reason.as_deref() == Some("refusal") {

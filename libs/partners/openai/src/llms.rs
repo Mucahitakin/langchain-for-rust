@@ -89,7 +89,7 @@ macro_rules! setter {
 impl OpenAi {
     /// Creates a model with Python's default settings.
     pub fn new(model: impl Into<String>, api_key: &SecretString) -> Result<Self> {
-        Self::with_config(model, api_key, HttpConfig::new(BASE_URL))
+        Self::with_config(model, api_key, crate::sdk_http_config(BASE_URL))
     }
 
     /// Creates a model with the key from `OPENAI_API_KEY`.

@@ -9,7 +9,7 @@ use langchain_core::structured_query::{
 use langchain_core::{Result, VectorStore};
 use serde_json::{Value, json};
 
-use super::{PgFilter, PgVectorStore};
+use super::{PGVector, PgFilter};
 
 /// Translates a structured query filter into the dictionary filter of
 /// Python's `langchain_postgres.PGVectorTranslator`: `{"attr": {"$op":
@@ -17,7 +17,7 @@ use super::{PgFilter, PgVectorStore};
 /// operations, values passed as they are.
 ///
 /// Python passes it as the `filter` keyword argument;
-/// [`PgVectorStore::with_structured_filter`] applies it through
+/// [`PGVector::with_structured_filter`] applies it through
 /// [`PgFilter::dict`], which compiles it to SQL as `PGVector` does. As
 /// there, `contain` becomes `$contain`, which the filter refuses.
 #[derive(Debug, Clone, Copy, Default)]
@@ -69,7 +69,7 @@ impl Visitor for PGVectorTranslator {
     }
 }
 
-impl SelfQueryVectorStore for PgVectorStore {
+impl SelfQueryVectorStore for PGVector {
     fn allowed_comparators(&self) -> Option<&[Comparator]> {
         Some(&PGVectorTranslator::ALLOWED_COMPARATORS)
     }
@@ -94,7 +94,7 @@ mod tests {
     use langchain_core::structured_query::StructuredQuery;
     use langchain_core::testing::HashEmbeddings;
 
-    use super::super::{Param, PgVectorConfig};
+    use super::super::{DistanceStrategy, PGVectorOptions, Param, search_sql};
     use super::*;
 
     const QUERY: &str = "What is the capital of France?";
@@ -131,7 +131,7 @@ mod tests {
         );
     }
 
-    fn store() -> PgVectorStore {
+    fn store() -> PGVector {
         let config: tokio_postgres::Config = "host=127.0.0.1 port=1 user=x".parse().unwrap();
         let manager = deadpool_postgres::Manager::from_config(
             config,
@@ -139,8 +139,7 @@ mod tests {
             deadpool_postgres::ManagerConfig::default(),
         );
         let pool = deadpool_postgres::Pool::builder(manager).build().unwrap();
-        PgVectorStore::new(pool, Arc::new(HashEmbeddings::new(2)), PgVectorConfig::new("docs", 2))
-            .unwrap()
+        PGVector::new(pool, Arc::new(HashEmbeddings::new(2)), PGVectorOptions::default()).unwrap()
     }
 
     #[test]
@@ -156,19 +155,23 @@ mod tests {
         .into();
         let filtered = store().with_filter(PgFilter::new().dict(filter.accept(&T).unwrap()));
         let (sql, params): (String, Vec<Param>) =
-            filtered.search_sql(&[1.0, 0.0], 4, false).unwrap();
+            search_sql(DistanceStrategy::Cosine, filtered.filter.as_ref()).unwrap();
+        let m = "langchain_pg_embedding.cmetadata";
         assert!(
-            sql.contains(
-                "WHERE TRUE AND (jsonb_path_match(\"metadata\", $3::text::jsonpath, $4::jsonb) \
-                 OR (\"metadata\" ->> $5::text) IN ($6::text, $7::text) \
-                 OR (\"metadata\" ->> $8::text) LIKE $9::text)"
-            ),
+            sql.contains(&format!(
+                "$2::text::uuid AND (jsonb_path_match({m}, $4::text::jsonpath, $5::jsonb) \
+                 OR ({m} ->> $6::text) IN ($7::text, $8::text) \
+                 OR ({m} ->> $9::text) LIKE $10::text)"
+            )),
             "{sql}"
         );
-        assert_eq!(params.len(), 9);
+        assert_eq!(params.len(), 10);
         let contain: FilterDirective = Comparison::new(Comparator::Contain, "tag", "a").into();
         let refused = store().with_filter(PgFilter::new().dict(contain.accept(&T).unwrap()));
-        let error = refused.search_sql(&[1.0, 0.0], 4, false).err().unwrap().to_string();
+        let error = search_sql(DistanceStrategy::Cosine, refused.filter.as_ref())
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains("Invalid operator: $contain."), "{error}");
     }
 

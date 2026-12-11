@@ -29,7 +29,7 @@ mod profiles;
 pub use auth::{CLOUD_PLATFORM_SCOPE, GoogleCredentials};
 pub use chat::ChatVertexAi;
 pub use embeddings::VertexAiEmbeddings;
-pub use langchain_google_genai::TaskType;
+pub use langchain_google_genai::{GeminiSettings, TaskType};
 pub use langchain_http::HttpConfig;
 
 use std::sync::Arc;

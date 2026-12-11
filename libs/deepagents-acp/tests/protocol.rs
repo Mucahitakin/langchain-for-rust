@@ -93,7 +93,12 @@ impl ChatModel for Scripted {
 
 fn calls(name: &str, args: Value) -> AiMessage {
     AiMessage {
-        content: vec![LcBlock::ToolCall(ToolCall { id: "call_1".into(), name: name.into(), args })],
+        content: vec![LcBlock::ToolCall(ToolCall {
+            extras: Default::default(),
+            id: "call_1".into(),
+            name: name.into(),
+            args,
+        })],
         ..AiMessage::default()
     }
 }

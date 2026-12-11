@@ -62,7 +62,10 @@ async fn sends_deferred_and_hosted_tools() {
         })))
         .mount(&server)
         .await;
-    let model = ChatOpenAi::with_config("m", &"k".into(), HttpConfig::new(server.uri())).unwrap();
+    // Hosted tools send OpenAI requests to the Responses API unless told otherwise.
+    let model = ChatOpenAi::with_config("m", &"k".into(), HttpConfig::new(server.uri()))
+        .unwrap()
+        .with_responses_api(false);
     let tool = |name: &str| ToolDefinition {
         name: name.into(),
         description: "d".into(),

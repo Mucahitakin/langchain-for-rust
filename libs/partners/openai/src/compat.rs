@@ -88,6 +88,12 @@ pub struct Compatibility {
     /// [`reasoning_field`](Self::reasoning_field) of the assistant messages.
     /// Some servers need it to continue a tool-calling turn.
     pub echo_reasoning: bool,
+    /// Fields of the reply message (and of stream deltas) copied, when they
+    /// hold non-empty text, into `additional_kwargs` under the same name, as
+    /// integrations such as `ChatCerebras` (`reasoning`) and `ChatNVIDIA`
+    /// (`reasoning_content`, `reasoning`) keep reasoning. Usually set
+    /// instead of [`reasoning_field`](Self::reasoning_field).
+    pub reasoning_kwargs: &'static [&'static str],
     /// Top-level response fields to keep in the reply; see
     /// [Response fields](#response-fields).
     pub response_fields: &'static [&'static str],
@@ -103,6 +109,9 @@ pub struct Compatibility {
     pub tool_extras: &'static [&'static str],
     /// How image, audio, video and file blocks are sent; see [`MediaFormat`].
     pub media: MediaFormat,
+    /// Sends `image_url` as the URL string instead of `{"url": ...}`, as
+    /// `ChatNVIDIA` does for `nv-vlm` models (`_nv_vlm_adjust_input`).
+    pub image_url_string: bool,
     /// MIME types reported by
     /// [`ChatModel::supports_media`](langchain_core::ChatModel::supports_media);
     /// `image/*` stands for an image given by URL.
@@ -147,6 +156,65 @@ pub struct Compatibility {
     /// (`schema.__doc__`; see
     /// [`StructuredOutputStyle::typed_plain_schema`](langchain_core::language_models::StructuredOutputStyle::typed_plain_schema)).
     pub null_schema_description: bool,
+    /// Sends `"type": "function"` in the tool calls of assistant messages.
+    /// `ChatMistralAI`'s `_format_tool_call_for_mistral` leaves it out.
+    pub assistant_tool_call_type: bool,
+    /// How the arguments of an assistant message's tool calls are written.
+    pub tool_call_arguments: ToolCallArguments,
+    /// An assistant message with tool calls goes with `"content": ""` (its
+    /// text left out) instead of its text or `null`, as `ChatMistralAI`
+    /// sends it ("Assistant message must have either content or tool_calls,
+    /// but not both").
+    pub empty_content_with_tool_calls: bool,
+    /// Sends `"stream": false` when not streaming, as `ChatMistralAI`'s
+    /// `completion_with_retry` does.
+    pub explicit_stream_false: bool,
+    /// Applies `BaseChatOpenAI`'s `stream_chunk_timeout` to streams: the
+    /// opening of a stream (retries included) and the wait for each event
+    /// are limited, by default to
+    /// `LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S` or 120 seconds. For
+    /// `ChatOpenAI` and its subclasses; off in [`openai`](Self::openai),
+    /// which other integrations start from.
+    pub stream_chunk_timeout: bool,
+    /// Keeps the `tool_calls` of a reply (and of each stream delta) as the
+    /// server sent them in `additional_kwargs["tool_calls"]`, and sends an
+    /// assistant message's tool calls from there only, never from its tool
+    /// call blocks, as `langchain_community`'s `convert_message_to_dict`
+    /// and `ChatNVIDIA` do.
+    pub raw_tool_calls: bool,
+    /// Leaves out the `id` of an assistant message's tool call whose id is
+    /// empty, as `_format_tool_call_for_mistral` does (`if _id := ...`).
+    pub omit_empty_tool_call_ids: bool,
+    /// Keys of an assistant message's `additional_kwargs` sent as fields of
+    /// that message, such as `ChatMistralAI`'s `prefix`.
+    pub assistant_kwargs: &'static [&'static str],
+    /// Reads a message `content` that is a list of typed chunks, as
+    /// `ChatMistralAI` does: `text` chunks as text, `thinking` chunks (lists
+    /// of text chunks) as reasoning, `reference` chunks as text with a
+    /// citation of their other fields, and others as non-standard blocks.
+    /// An assistant message with reasoning or citations and no tool calls
+    /// is sent back as such a list, `ChatMistralAI` sending the content it
+    /// read (reasoning as `thinking` chunks, citations left out). When
+    /// `false`, a list is an [`Error::Parse`](langchain_core::Error::Parse).
+    pub typed_content_lists: bool,
+}
+
+/// How the arguments of earlier tool calls are written into an assistant
+/// message, as each LangChain integration writes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ToolCallArguments {
+    /// `json.dumps(args, ensure_ascii=False)`: `", "` and `": "` separators,
+    /// characters as they are. `ChatOpenAI` (and its subclasses), `ChatGroq`,
+    /// `ChatMistralAI`, `ChatOpenRouter` and others.
+    DumpsUnicode,
+    /// `json.dumps(args)`: as [`DumpsUnicode`](Self::DumpsUnicode), with
+    /// non-ASCII characters escaped.
+    Dumps,
+    /// Compact JSON, `separators=(",", ":")`.
+    Compact,
+    /// `str(args)`, the Python `repr` of the dict, as `ChatWriter` sends it.
+    PythonStr,
 }
 
 /// How a server takes image, audio, video and file blocks in Chat Completions
@@ -204,10 +272,12 @@ impl Compatibility {
             json_object_schema: false,
             reasoning_field: None,
             echo_reasoning: false,
+            reasoning_kwargs: &[],
             response_fields: &[],
             tool_choice_option: false,
             tool_extras: OPENAI_TOOL_EXTRAS,
             media: MediaFormat::OpenAi,
+            image_url_string: false,
             media_types: OPENAI_MEDIA_TYPES,
             tool_content_as_json: false,
             prompt_cache_breakpoints: true,
@@ -216,6 +286,15 @@ impl Compatibility {
             refusal_parts: true,
             cumulative_stream_usage: false,
             null_schema_description: false,
+            assistant_tool_call_type: true,
+            tool_call_arguments: ToolCallArguments::DumpsUnicode,
+            empty_content_with_tool_calls: false,
+            explicit_stream_false: false,
+            stream_chunk_timeout: false,
+            raw_tool_calls: false,
+            omit_empty_tool_call_ids: false,
+            assistant_kwargs: &[],
+            typed_content_lists: false,
         }
     }
 

@@ -540,6 +540,22 @@ Shell'in Docker modu. Model sağlayıcıları ve bulut servisleri sahte sunucuyl
   maliyet takibi (genai-prices verisi), `/mcp`, `/plugins`, `/auth`, `/offload`, prompt önbelleği
   uyarıları.
 
+## Python eşitliği turu 7: MCP ve sağlayıcılar
+
+- **MCP:** `langchain-mcp-adapters` (FastMCP istemcisi, oturumlar, OAuth 2.1 ile dinamik istemci
+  kaydı) ve `langchain.mcp.MCPAdapter`; elicitation interrupt olarak çalışır.
+- **OpenAI:** Responses API, `stream_chunk_timeout`, SDK'nın zaman aşımı ve yeniden deneme
+  varsayılanları. OpenAI uyumlu sağlayıcılar araç argümanlarını kendi Python paketleri gibi yazar.
+- **Anthropic, Gemini/Vertex, Ollama, Mistral:** Python sınıflarının varsayılanları, istek alanları,
+  hata metinleri ve yeniden deneme kuralları; `ChatAnthropicVertex`.
+- **`langchain-aws`** (yeni): `ChatBedrockConverse`, `ChatBedrock`, `BedrockLLM`,
+  `BedrockEmbeddings`; `init_chat_model("bedrock_converse:…")`.
+- **Vektör depoları:** hibrit arama, `PGVector` ve v2 `PGVectorStore`, AlloyDB, BigQuery, Vertex
+  Feature Store, Cosmos DB NoSQL, FAISS.
+- **Topluluk:** LiteLLM, Azure AI Foundry, NVIDIA, Databricks, Cerebras; yerel embedding'ler;
+  Unstructured, Google Drive, Excel, e-posta yükleyicileri; semantik önbellekler; SQL ve Requests
+  toolkit'leri. Kalan farklar `docs/python-parity-gaps.md` içinde.
+
 ## Henüz yok
 
 - **langgraph:** Python v3 akışının `run.values` / `run.messages` / alt graf görünümleri; düğüm
@@ -551,4 +567,4 @@ Shell'in Docker modu. Model sağlayıcıları ve bulut servisleri sahte sunucuyl
   yükleyiciler eklenmeyecek.
 - **deepagents:** Arka plan alt agent'ları aynı süreçte çalışır; Agent Server üzerinden uzak
   çalıştırma yoktur.
-- **Bedrock** şimdilik yok. Sunucu, Studio ve LangSmith gibi platform ürünleri kapsam dışıdır.
+- Sunucu, Studio ve LangSmith gibi platform ürünleri kapsam dışıdır.

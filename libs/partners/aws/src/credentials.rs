@@ -25,7 +25,27 @@ use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use tokio::sync::Mutex;
 
-use crate::provider::EnvLookup;
+/// Reads an environment variable (or a stand-in for one, such as a
+/// workspace's `.env`).
+pub type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// The process environment as an [`EnvLookup`].
+pub fn process_env() -> EnvLookup {
+    Arc::new(|name: &str| std::env::var(name).ok())
+}
+
+/// RFC 3986 percent-encoding of everything but unreserved characters.
+fn encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
 
 /// Refresh this long before expiry when possible.
 const ADVISORY_REFRESH: Duration = Duration::from_secs(15 * 60);
@@ -335,7 +355,7 @@ fn xml_text(xml: &str, tag: &str) -> Option<String> {
 fn form(pairs: &[(&str, &str)]) -> Vec<u8> {
     pairs
         .iter()
-        .map(|(k, v)| format!("{}={}", crate::util::encode(k), crate::util::encode(v)))
+        .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
         .collect::<Vec<_>>()
         .join("&")
         .into_bytes()
@@ -420,6 +440,15 @@ impl CredentialChain {
             .or_else(|| self.var("AWS_PROFILE"))
             .or_else(|| self.var("AWS_DEFAULT_PROFILE"))
             .unwrap_or_else(|| "default".into())
+    }
+
+    /// The `region` of the profile in the shared files, as botocore's
+    /// scoped config gives it.
+    pub fn profile_region(&self) -> Option<String> {
+        self.profiles()
+            .full(&self.profile_name())
+            .and_then(|profile| profile.get("region").cloned())
+            .filter(|region| !region.trim().is_empty())
     }
 
     /// Runs the chain; `Ok(None)` when no provider has credentials.
@@ -770,8 +799,8 @@ impl CredentialChain {
         let url = format!(
             "{}/federation/credentials?role_name={}&account_id={}",
             endpoint.trim_end_matches('/'),
-            crate::util::encode(&get("sso_role_name").unwrap_or_default()),
-            crate::util::encode(&get("sso_account_id").unwrap_or_default()),
+            encode(&get("sso_role_name").unwrap_or_default()),
+            encode(&get("sso_account_id").unwrap_or_default()),
         );
         let (body, _) = send(Exchange {
             method: "GET",
@@ -1196,7 +1225,7 @@ fn source_of(method: &str, chain: &CredentialChain) -> Source {
 }
 
 /// The error when no provider has credentials.
-pub(crate) fn not_found() -> Error {
+pub fn not_found() -> Error {
     credential_error(
         "AWS credentials not found. Configure via \
          AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/AWS_SESSION_TOKEN, ~/.aws/credentials, or an \

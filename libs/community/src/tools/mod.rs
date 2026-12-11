@@ -22,7 +22,7 @@
 //! and their default clients do not retry, so a request is not repeated.
 
 #[cfg(feature = "tools")]
-mod common;
+pub(crate) mod common;
 
 #[cfg(feature = "aws-lambda")]
 pub mod aws_lambda;
@@ -54,6 +54,8 @@ pub mod google_scholar;
 pub mod google_search;
 #[cfg(feature = "google-trends")]
 pub mod google_trends;
+#[cfg(feature = "requests")]
+pub mod requests;
 #[cfg(feature = "searchapi")]
 pub mod searchapi;
 #[cfg(feature = "searxng")]
@@ -70,10 +72,14 @@ pub mod serpapi;
 mod serpapi_engine;
 #[cfg(feature = "serper")]
 pub mod serper;
+#[cfg(feature = "sql-database")]
+pub mod sql_database;
 #[cfg(feature = "stackexchange")]
 pub mod stackexchange;
 #[cfg(feature = "tavily")]
 pub mod tavily;
+#[cfg(feature = "tavily")]
+pub mod tavily_crawl;
 #[cfg(feature = "wikipedia")]
 pub mod wikipedia;
 #[cfg(feature = "wolframalpha")]
@@ -117,6 +123,11 @@ pub use google_scholar::{GoogleScholarAPIWrapper, GoogleScholarQueryRun};
 pub use google_search::{GoogleSearchAPIWrapper, GoogleSearchResults, GoogleSearchRun};
 #[cfg(feature = "google-trends")]
 pub use google_trends::{GoogleTrendsAPIWrapper, GoogleTrendsQueryRun};
+#[cfg(feature = "requests")]
+pub use requests::{
+    GenericRequestsWrapper, RequestsDeleteTool, RequestsGetTool, RequestsPatchTool,
+    RequestsPostTool, RequestsPutTool, RequestsToolkit, ResponseContentType,
+};
 #[cfg(feature = "searchapi")]
 pub use searchapi::{SearchApiAPIWrapper, SearchApiResults, SearchApiRun};
 #[cfg(feature = "searxng")]
@@ -125,10 +136,17 @@ pub use searxng::SearxngSearch;
 pub use serpapi::SerpApi;
 #[cfg(feature = "serper")]
 pub use serper::Serper;
+#[cfg(feature = "sql-database")]
+pub use sql_database::{
+    InfoSQLDatabaseTool, ListSQLDatabaseTool, QuerySQLCheckerTool, QuerySQLDatabaseTool,
+    SQLDatabaseToolkit,
+};
 #[cfg(feature = "stackexchange")]
 pub use stackexchange::StackExchangeTool;
 #[cfg(feature = "tavily")]
 pub use tavily::{TavilyExtract, TavilySearch};
+#[cfg(feature = "tavily")]
+pub use tavily_crawl::{TavilyCategory, TavilyCrawl, TavilyMap};
 #[cfg(feature = "wikipedia")]
 pub use wikipedia::WikipediaQueryRun;
 #[cfg(feature = "wolframalpha")]

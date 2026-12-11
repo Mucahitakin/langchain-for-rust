@@ -129,6 +129,7 @@ impl OffloadOperation {
         let call_id = format!("offload-precompact-{}", uuid::Uuid::new_v4());
         let mut reply = AiMessage::default();
         reply.content.push(ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
             id: call_id.clone(),
             name: "compact_conversation".into(),
             args: json!({"force": true}),

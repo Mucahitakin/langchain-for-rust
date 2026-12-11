@@ -14,7 +14,21 @@ pub struct MistralAiEmbeddings(OpenAiEmbeddings);
 impl MistralAiEmbeddings {
     /// Creates embeddings with default settings.
     pub fn new(model: impl Into<String>, api_key: &SecretString) -> Result<Self> {
-        Self::with_config(model, api_key, HttpConfig::new(BASE_URL))
+        Self::with_config(model, api_key, Self::http_config(BASE_URL))
+    }
+
+    /// The client settings of `MistralAIEmbeddings`: `timeout=120` for every
+    /// phase, and its tenacity retry
+    /// ([`RetryPolicy::mistral_embeddings`](langchain_core::utils::RetryPolicy::mistral_embeddings)).
+    pub fn http_config(base_url: impl Into<String>) -> HttpConfig {
+        let timeout = std::time::Duration::from_secs(120);
+        HttpConfig {
+            timeout,
+            connect_timeout: timeout,
+            stream_idle_timeout: timeout,
+            retry: langchain_core::utils::RetryPolicy::mistral_embeddings(),
+            ..HttpConfig::new(base_url)
+        }
     }
 
     /// Creates embeddings with the key from `MISTRAL_API_KEY`.

@@ -87,11 +87,35 @@ pub enum Provider {
     /// `owner/name` or `owner/name:version`. Part of `community`; not a
     /// LangChain `init_chat_model` provider.
     Replicate,
+    /// `google_anthropic_vertex`: Claude on Vertex AI (`ChatAnthropicVertex`),
+    /// with Application Default Credentials (or `credentials`), `project`
+    /// and `location` as for `google_vertexai`. Feature
+    /// `google-anthropic-vertex`.
+    GoogleAnthropicVertex,
+    /// `nvidia`: `ChatNVIDIA`, key from `NVIDIA_API_KEY`. Part of `community`.
+    Nvidia,
+    /// `litellm`: a LiteLLM proxy (`LITELLM_API_BASE`, key from
+    /// `LITELLM_API_KEY`); the in-process `litellm` library of Python's
+    /// `ChatLiteLLM` is not available. Part of `community`.
+    LiteLlm,
+    /// `bedrock_converse`: `ChatBedrockConverse`, with a Bedrock API key
+    /// (`api_key` or `AWS_BEARER_TOKEN_BEDROCK`), explicit access keys, or
+    /// botocore's default credential chain (`credentials_profile_name`).
+    /// Feature `aws`.
+    BedrockConverse,
+    /// `bedrock`: `ChatBedrock` (InvokeModel), with the arguments of
+    /// `bedrock_converse`. Feature `aws`.
+    Bedrock,
 }
 
 /// Every provider, in the order of their keys.
-const PROVIDERS: [Provider; 24] = [
+const PROVIDERS: [Provider; 29] = [
     Provider::Anthropic,
+    Provider::BedrockConverse,
+    Provider::Bedrock,
+    Provider::GoogleAnthropicVertex,
+    Provider::Nvidia,
+    Provider::LiteLlm,
     Provider::AzureOpenAi,
     Provider::Baseten,
     Provider::Cohere,
@@ -119,18 +143,13 @@ const PROVIDERS: [Provider; 24] = [
 
 /// Providers of LangChain's `_BUILTIN_PROVIDERS` without an integration in
 /// this workspace.
-const PYTHON_ONLY_PROVIDERS: [&str; 12] = [
+const PYTHON_ONLY_PROVIDERS: [&str; 7] = [
     "anthropic_bedrock",
     "azure_ai",
-    "bedrock",
-    "bedrock_converse",
     "bedrock_mantle_anthropic",
     "bedrock_mantle_openai",
-    "google_anthropic_vertex",
     "langsmith",
-    "litellm",
     "meta",
-    "nvidia",
     "upstage",
 ];
 
@@ -162,6 +181,11 @@ impl Provider {
             Self::Ibm => "ibm",
             Self::Writer => "writer",
             Self::Replicate => "replicate",
+            Self::GoogleAnthropicVertex => "google_anthropic_vertex",
+            Self::Nvidia => "nvidia",
+            Self::LiteLlm => "litellm",
+            Self::BedrockConverse => "bedrock_converse",
+            Self::Bedrock => "bedrock",
         }
     }
 
@@ -204,7 +228,11 @@ impl Provider {
             | Self::HuggingFace
             | Self::Ibm
             | Self::Writer
-            | Self::Replicate => "community",
+            | Self::Replicate
+            | Self::Nvidia
+            | Self::LiteLlm => "community",
+            Self::GoogleAnthropicVertex => "google-anthropic-vertex",
+            Self::BedrockConverse | Self::Bedrock => "aws",
         }
     }
 }
@@ -1397,6 +1425,66 @@ fn class_spec(provider: Provider) -> ClassSpec {
         },
         // Models that send no extra body fields, whose arguments are only
         // the standard ones and those `connect` takes.
+        Provider::Bedrock => ClassSpec {
+            class: "ChatBedrock",
+            fields: &[&[
+                "region_name",
+                "credentials_profile_name",
+                "aws_access_key_id",
+                "aws_secret_access_key",
+                "aws_session_token",
+                "endpoint_url",
+                "provider",
+                "base_model_id",
+                "stop_sequences",
+                "streaming",
+                "guardrails",
+                "service_tier",
+                "request_metadata",
+            ]],
+            aliases: &[
+                ("region", "region_name"),
+                ("base_model", "base_model_id"),
+                ("stop", "stop_sequences"),
+            ],
+            body: &[],
+            raise_declared: false,
+        },
+        Provider::BedrockConverse => ClassSpec {
+            class: "ChatBedrockConverse",
+            fields: &[&[
+                "region_name",
+                "credentials_profile_name",
+                "aws_access_key_id",
+                "aws_secret_access_key",
+                "aws_session_token",
+                "endpoint_url",
+                "provider",
+                "base_model_id",
+                "stop_sequences",
+                "top_p",
+                "additional_model_request_fields",
+                "guardrail_config",
+                "service_tier",
+                "request_metadata",
+                "performance_config",
+            ]],
+            aliases: &[
+                ("region", "region_name"),
+                ("base_model", "base_model_id"),
+                ("stop", "stop_sequences"),
+                ("guardrails", "guardrail_config"),
+            ],
+            body: &[],
+            raise_declared: false,
+        },
+        Provider::GoogleAnthropicVertex => ClassSpec {
+            class: "ChatAnthropicVertex",
+            fields: &[&["project", "location", "api_endpoint"]],
+            aliases: &[],
+            body: &[],
+            raise_declared: false,
+        },
         Provider::GoogleVertexAi => ClassSpec {
             class: "ChatVertexAI",
             fields: &[&["project", "location", "api_endpoint"]],
@@ -1408,6 +1496,8 @@ fn class_spec(provider: Provider) -> ClassSpec {
         | Provider::Cohere
         | Provider::Ollama
         | Provider::GoogleGenAi
+        | Provider::Nvidia
+        | Provider::LiteLlm
         | Provider::Replicate => ClassSpec {
             class: "this model",
             fields: &[],
@@ -1478,6 +1568,32 @@ pub(crate) fn build_extra(
     Ok(extra)
 }
 
+/// `build_extra` of `ChatBedrock` and `ChatBedrockConverse`: `model_kwargs`
+/// is taken out first, so the fields it holds stay in it and an argument
+/// also in it is no error; the arguments the class does not declare go
+/// before it (`{**values["model_kwargs"], **model_kwargs}`).
+#[cfg(feature = "aws")]
+fn bedrock_build_extra(
+    values: &mut Map<String, Value>,
+    provider: Provider,
+    known: impl Fn(&str) -> bool,
+) -> Result<Map<String, Value>> {
+    let given = match values.remove("model_kwargs") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(fields)) => fields,
+        Some(other) => return Err(invalid("model_kwargs", "a dict", &other)),
+    };
+    if provider == Provider::BedrockConverse && !given.is_empty() {
+        tracing::warn!(
+            "ChatBedrockConverse uses 'additional_model_request_fields' instead of \
+             'model_kwargs'. Your parameters have been automatically converted."
+        );
+    }
+    let mut extra = build_extra(values, known, |_| false, false)?;
+    extra.extend(given);
+    Ok(extra)
+}
+
 /// Arguments of a class that have the effect of leaving them out, accepted
 /// without a setting of their own.
 fn has_no_effect(name: &str, value: &Value) -> bool {
@@ -1529,12 +1645,14 @@ fn settings(params: &Map<String, Value>, api_key: Option<&SecretString>) -> Resu
     // `build_extra`; `model_provider` is `init_chat_model`'s own.
     let mut values = params.clone();
     values.remove("model_provider");
-    let model_kwargs = build_extra(
-        &mut values,
-        |name| STANDARD.contains(&name) || spec.declares(name),
-        |name| spec.declares(name),
-        spec.raise_declared,
-    )?;
+    let known = |name: &str| STANDARD.contains(&name) || spec.declares(name);
+    let model_kwargs = match provider {
+        #[cfg(feature = "aws")]
+        Provider::Bedrock | Provider::BedrockConverse => {
+            bedrock_build_extra(&mut values, provider, known)?
+        }
+        _ => build_extra(&mut values, known, |name| spec.declares(name), spec.raise_declared)?,
+    };
     for (alias, standard) in spec.aliases {
         if let Some(value) = values.remove(*alias) {
             if *standard == "model" {
@@ -1865,6 +1983,140 @@ fn connect(settings: &Settings, extras: &Extras) -> Result<Arc<dyn ChatModel>> {
                 target.http,
             )?));
         }
+        #[cfg(feature = "aws")]
+        Provider::BedrockConverse => {
+            let mut args = bedrock_args(
+                settings,
+                conn,
+                &[
+                    "top_p",
+                    "additional_model_request_fields",
+                    "guardrail_config",
+                    "service_tier",
+                    "request_metadata",
+                    "performance_config",
+                ],
+            )?;
+            let mut chat = langchain_aws::ChatBedrockConverse::with_auth(
+                model,
+                &args.auth,
+                args.region.as_deref(),
+                args.config,
+            )?;
+            if let Some(provider) = args.provider {
+                chat = chat.with_provider(provider);
+            }
+            if let Some(base) = args.base {
+                chat = chat.with_base_model(base);
+            }
+            if let Some(stop) = args.stop {
+                chat = chat.with_stop_sequences(stop);
+            }
+            if let Some(value) = args.extra.remove("top_p") {
+                #[allow(clippy::cast_possible_truncation)]
+                let top_p =
+                    value.as_f64().ok_or_else(|| invalid("top_p", "a number", &value))? as f32;
+                chat = chat.with_top_p(top_p);
+            }
+            // `build_extra`: `model_kwargs` and the arguments the class does
+            // not declare, then `additional_model_request_fields`.
+            let fields = match args.extra.remove("additional_model_request_fields") {
+                Some(value) => object_arg("additional_model_request_fields", value)?,
+                None => Map::new(),
+            };
+            if !args.body.is_empty() || !fields.is_empty() {
+                let mut merged = std::mem::take(&mut args.body);
+                merged.extend(fields);
+                chat = chat.with_additional_model_request_fields(merged)?;
+            }
+            if let Some(value) = args.extra.remove("guardrail_config") {
+                chat = chat.with_guardrails(value);
+            }
+            if let Some(value) = args.extra.remove("service_tier") {
+                chat = chat.with_service_tier(service_tier_arg(&value, true)?);
+            }
+            if let Some(value) = args.extra.remove("request_metadata") {
+                chat = chat.with_request_metadata(object_arg("request_metadata", value)?);
+            }
+            if let Some(value) = args.extra.remove("performance_config") {
+                chat = chat.with_performance_config(value);
+            }
+            return Ok(Arc::new(chat));
+        }
+        #[cfg(feature = "aws")]
+        Provider::Bedrock => {
+            let mut args = bedrock_args(
+                settings,
+                conn,
+                &["streaming", "guardrails", "service_tier", "request_metadata"],
+            )?;
+            let mut chat = langchain_aws::ChatBedrock::with_auth(
+                model,
+                &args.auth,
+                args.region.as_deref(),
+                args.config,
+            )?;
+            if let Some(provider) = args.provider {
+                chat = chat.with_provider(provider);
+            }
+            if let Some(base) = args.base {
+                chat = chat.with_base_model(base);
+            }
+            if let Some(stop) = args.stop {
+                chat = chat.with_stop_sequences(stop);
+            }
+            // `build_extra`: `model_kwargs` with the arguments the class
+            // does not declare.
+            if !args.body.is_empty() {
+                chat = chat.with_model_kwargs(std::mem::take(&mut args.body));
+            }
+            if let Some(value) = args.extra.remove("streaming") {
+                let streaming =
+                    value.as_bool().ok_or_else(|| invalid("streaming", "a boolean", &value))?;
+                chat = chat.with_streaming(streaming);
+            }
+            if let Some(value) = args.extra.remove("guardrails") {
+                // `_guardrails_enabled`: both keys are required, and
+                // guardrails apply when both are truthy.
+                let (Some(id), Some(version)) =
+                    (value.get("guardrailIdentifier"), value.get("guardrailVersion"))
+                else {
+                    return Err(Error::InvalidInput(
+                        "Guardrails must be a dictionary with 'guardrailIdentifier'  \
+                         and 'guardrailVersion' keys."
+                            .into(),
+                    ));
+                };
+                let text = |v: &Value| v.as_str().map(str::to_owned).unwrap_or_default();
+                let trace = value.get("trace").is_some_and(|t| {
+                    !matches!(t, Value::Null | Value::Bool(false))
+                        && t.as_str() != Some("")
+                        && t.as_f64() != Some(0.0)
+                });
+                chat = chat.with_guardrails(&text(id), &text(version), trace)?;
+            }
+            if let Some(value) = args.extra.remove("service_tier") {
+                chat = chat.with_service_tier(service_tier_arg(&value, false)?)?;
+            }
+            if let Some(value) = args.extra.remove("request_metadata") {
+                chat = chat.with_request_metadata(object_arg("request_metadata", value)?)?;
+            }
+            return Ok(Arc::new(chat));
+        }
+        #[cfg(feature = "google-anthropic-vertex")]
+        Provider::GoogleAnthropicVertex => {
+            no_body(settings)?;
+            let mut rest = settings.client.clone();
+            let target = vertex_target(&mut rest, conn, extras.google_credentials.clone())?;
+            no_client(&rest, settings.provider)?;
+            return Ok(Arc::new(langchain_anthropic::ChatAnthropicVertex::with_config(
+                model,
+                &target.project,
+                &target.location,
+                Arc::new(target.credentials),
+                target.http,
+            )?));
+        }
         #[cfg(feature = "mistralai")]
         Provider::MistralAi => {
             use langchain_mistralai::ChatMistralAi;
@@ -1940,6 +2192,29 @@ fn connect(settings: &Settings, extras: &Extras) -> Result<Arc<dyn ChatModel>> {
             let key = conn.key(&["TOGETHER_API_KEY"])?;
             let http = conn.http("https://api.together.xyz/v1");
             let chat = ChatTogetherAi::with_config(model, &key, http)?;
+            return Ok(Arc::new(with_body(chat, settings, |m, k, v| m.with_body_field(k, v))?));
+        }
+        #[cfg(feature = "community")]
+        Provider::Nvidia => {
+            use langchain_community::chat_models::ChatNvidia;
+            let key = conn.key(&["NVIDIA_API_KEY"])?;
+            let base = std::env::var("NVIDIA_BASE_URL")
+                .ok()
+                .filter(|b| !b.trim().is_empty())
+                .unwrap_or_else(|| "https://integrate.api.nvidia.com/v1".to_owned());
+            let chat = ChatNvidia::with_config(model, &key, conn.http(base.trim_end_matches('/')))?;
+            return Ok(Arc::new(with_body(chat, settings, |m, k, v| m.with_body_field(k, v))?));
+        }
+        #[cfg(feature = "community")]
+        Provider::LiteLlm => {
+            use langchain_community::chat_models::ChatLiteLLM;
+            let key = conn.key(&["LITELLM_API_KEY"])?;
+            let base = std::env::var("LITELLM_API_BASE")
+                .ok()
+                .filter(|b| !b.trim().is_empty())
+                .unwrap_or_else(|| "http://localhost:4000".to_owned());
+            let chat =
+                ChatLiteLLM::with_config(model, &key, conn.http(base.trim_end_matches('/')))?;
             return Ok(Arc::new(with_body(chat, settings, |m, k, v| m.with_body_field(k, v))?));
         }
         #[cfg(feature = "community")]
@@ -2060,6 +2335,126 @@ fn connect(settings: &Settings, extras: &Extras) -> Result<Arc<dyn ChatModel>> {
         settings.provider,
         settings.provider.feature()
     )))
+}
+
+/// The arguments `ChatBedrock` and `ChatBedrockConverse` share, as
+/// `create_aws_client` reads them.
+#[cfg(feature = "aws")]
+struct BedrockArgs {
+    auth: langchain_aws::BedrockAuth,
+    region: Option<String>,
+    config: Option<HttpConfig>,
+    provider: Option<String>,
+    base: Option<String>,
+    stop: Option<Vec<String>>,
+    /// The other arguments the class takes, by name.
+    extra: Map<String, Value>,
+    /// `model_kwargs` with the arguments the class does not declare.
+    body: Map<String, Value>,
+}
+
+/// A dict argument.
+#[cfg(feature = "aws")]
+fn object_arg(name: &str, value: Value) -> Result<Map<String, Value>> {
+    match value {
+        Value::Object(map) => Ok(map),
+        other => Err(invalid(name, "a dict", &other)),
+    }
+}
+
+/// `service_tier`: `priority`, `default`, `flex` or `reserved`, and for
+/// `ChatBedrockConverse` also `ultrafast`.
+#[cfg(feature = "aws")]
+fn service_tier_arg(value: &Value, converse: bool) -> Result<langchain_aws::converse::ServiceTier> {
+    use langchain_aws::converse::ServiceTier;
+    Ok(match value.as_str() {
+        Some("priority") => ServiceTier::Priority,
+        Some("default") => ServiceTier::Default,
+        Some("flex") => ServiceTier::Flex,
+        Some("reserved") => ServiceTier::Reserved,
+        Some("ultrafast") if converse => ServiceTier::Ultrafast,
+        _ => {
+            let expected = if converse {
+                "'priority', 'default', 'flex', 'reserved' or 'ultrafast'"
+            } else {
+                "'priority', 'default', 'flex' or 'reserved'"
+            };
+            return Err(invalid("service_tier", expected, value));
+        }
+    })
+}
+
+#[cfg(feature = "aws")]
+fn bedrock_args(settings: &Settings, conn: &Connection, extra: &[&str]) -> Result<BedrockArgs> {
+    use langchain_aws::{AwsCredentials, BedrockAuth};
+    let mut rest = settings.client.clone();
+    let region = take_text(&mut rest, &["region_name", "region"])?;
+    let profile = take_text(&mut rest, &["credentials_profile_name"])?;
+    let key_id = take_text(&mut rest, &["aws_access_key_id"])?;
+    let secret = take_text(&mut rest, &["aws_secret_access_key"])?;
+    let token = take_text(&mut rest, &["aws_session_token"])?;
+    let endpoint = take_text(&mut rest, &["endpoint_url"])?;
+    let provider = take_text(&mut rest, &["provider"])?;
+    let base = take_text(&mut rest, &["base_model_id", "base_model"])?;
+    let stop = match rest.remove("stop_sequences").or_else(|| rest.remove("stop")) {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            serde_json::from_value::<Vec<String>>(value.clone())
+                .map_err(|_| invalid("stop_sequences", "a list of strings", &value))?,
+        ),
+    };
+    let extra = extra
+        .iter()
+        .filter_map(|name| Some(((*name).to_owned(), rest.remove(*name)?)))
+        .filter(|(_, value)| !value.is_null())
+        .collect();
+    no_client(&rest, settings.provider)?;
+    // `create_aws_client`: an API key wins, then explicit keys,
+    // then the default chain.
+    let auth = match (&conn.api_key, key_id, secret) {
+        (Some(key), _, _) => BedrockAuth::ApiKey(key.clone()),
+        (None, Some(id), Some(secret)) => {
+            let mut credentials = AwsCredentials::new(id, SecretString::new(secret));
+            if let Some(token) = token {
+                credentials = credentials.with_session_token(SecretString::new(token));
+            }
+            BedrockAuth::Credentials(credentials)
+        }
+        (None, None, None) if token.is_none() => match BedrockAuth::from_env()? {
+            BedrockAuth::Chain { .. } => BedrockAuth::chain(profile),
+            other => other,
+        },
+        _ => {
+            return Err(Error::InvalidInput(
+                "If any of aws_access_key_id, aws_secret_access_key, or \
+                 aws_session_token are specified then both aws_access_key_id and \
+                 aws_secret_access_key must be specified."
+                    .into(),
+            ));
+        }
+    };
+    // `endpoint_url` (or `base_url`), else the runtime of the region,
+    // with the connection's timeout and retries.
+    let region = region.or_else(|| {
+        ["AWS_REGION", "AWS_DEFAULT_REGION"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
+    });
+    let config = match (endpoint, &region) {
+        (Some(url), _) => Some(conn.http(&url)),
+        (None, Some(region)) => Some(conn.http(&langchain_aws::runtime_endpoint(region))),
+        (None, None) => None,
+    };
+    Ok(BedrockArgs {
+        auth,
+        region,
+        config,
+        provider,
+        base,
+        stop,
+        extra,
+        body: settings.body.clone(),
+    })
 }
 
 /// Where an Azure OpenAI model is, from `AzureChatOpenAI`'s arguments.
@@ -2252,8 +2647,8 @@ mod tests {
         let error = resolve_provider("acme").unwrap_err().to_string();
         assert!(error.contains("Unsupported provider='acme'.\n\nSupported model providers"));
         assert!(error.ends_with("together, upstage, xai"), "{error}");
-        let error = parse_model_name("bedrock:m").unwrap_err();
-        assert!(matches!(&error, Error::Config(m) if m.contains("'bedrock' has no Rust")));
+        let error = parse_model_name("upstage:m").unwrap_err();
+        assert!(matches!(&error, Error::Config(m) if m.contains("'upstage' has no Rust")));
     }
 
     #[test]
@@ -2264,7 +2659,7 @@ mod tests {
         assert_eq!(Provider::parse("google-genai"), Some(Provider::GoogleGenAi));
         assert_eq!(Provider::parse("mistral"), None);
         assert_eq!(Provider::infer("claude-x"), Some(Provider::Anthropic));
-        assert_eq!(Provider::infer("amazon.nova"), None);
+        assert_eq!(Provider::infer("amazon.nova"), Some(Provider::Bedrock));
     }
 
     #[test]

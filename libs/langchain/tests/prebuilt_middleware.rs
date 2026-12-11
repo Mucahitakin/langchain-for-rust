@@ -35,6 +35,7 @@ fn says(text: &str) -> Result<AiMessage> {
 fn calls(names: &[&str], text: &str) -> Result<AiMessage> {
     let call = |(i, name): (usize, &&str)| {
         ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
             id: i.to_string(),
             name: (*name).into(),
             args: json!({ "text": text }),

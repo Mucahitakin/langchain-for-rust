@@ -2,11 +2,15 @@
 
 mod request;
 mod response;
+pub(crate) mod responses;
 mod stream;
+mod typed_content;
+
+use std::borrow::Cow;
 
 use async_trait::async_trait;
 use langchain_core::language_models::{
-    ModelProfile, StructuredOutputMethod, StructuredOutputStyle,
+    LEAVE_STRICT_UNSET, ModelProfile, StructuredOutputMethod, StructuredOutputStyle,
 };
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Error, Result, SecretString};
 use langchain_http::{HttpClient, HttpConfig, chunk_stream, decode_sse};
@@ -14,7 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::profiles::{ProfileLookup, chat_completions_profile};
 use crate::{API_KEY_VARIABLE, BASE_URL, Compatibility, client};
-use request::{RESERVED_FIELDS, WireRequest};
+use request::{ProviderOptions, RESERVED_FIELDS, WireRequest};
 use response::WireResponse;
 use stream::Decoder;
 
@@ -36,12 +40,44 @@ pub struct ChatOpenAi {
     profile: Option<ModelProfile>,
     /// Finds the default profile.
     profile_lookup: ProfileLookup,
+    /// LangChain's `use_responses_api`; `None` infers it.
+    use_responses_api: Option<bool>,
+    /// Whether `use_responses_api` may be inferred (OpenAI and Azure OpenAI).
+    infer_responses: bool,
+    /// LangChain's `use_previous_response_id`.
+    use_previous_response_id: bool,
+    /// LangChain's `output_version`.
+    output_version: Option<String>,
+    /// Path of the Responses API after the base URL, with any query.
+    responses_path: String,
+    /// Client for the Responses API when it differs from the chat one.
+    responses_http: Option<HttpClient>,
+    /// LangChain's `include_response_headers`.
+    include_response_headers: bool,
+    /// `BaseChatOpenAI`'s `stream_chunk_timeout`; `None` turns it off.
+    stream_chunk_timeout: Option<std::time::Duration>,
 }
+
+/// Body fields of `BaseChatOpenAI` settings that are not sent: they choose
+/// how requests are made.
+const SETTINGS: &[&str] = &[
+    "use_responses_api",
+    "use_previous_response_id",
+    "output_version",
+    "include_response_headers",
+];
+
+/// Responses payload fields that the request sets itself.
+const RESPONSES_RESERVED: &[&str] = &["model", "input", "tools", "tool_choice", "stream"];
+
+/// `ChatOpenAI`'s own settings.
+const CHAT_OPENAI: Compatibility =
+    Compatibility { stream_chunk_timeout: true, ..Compatibility::openai() };
 
 impl ChatOpenAi {
     /// Creates a model with default settings.
     pub fn new(model: impl Into<String>, api_key: &SecretString) -> Result<Self> {
-        Self::with_config(model, api_key, HttpConfig::new(BASE_URL))
+        Self::with_config(model, api_key, crate::sdk_http_config(BASE_URL))
     }
 
     /// Creates a model with the key from `OPENAI_API_KEY`.
@@ -55,7 +91,7 @@ impl ChatOpenAi {
         api_key: &SecretString,
         config: HttpConfig,
     ) -> Result<Self> {
-        Self::compatible(model, api_key, config, Compatibility::openai())
+        Self::compatible(model, api_key, config, CHAT_OPENAI)
     }
 
     /// Creates a model for a compatible server that differs as `compat` says.
@@ -84,16 +120,316 @@ impl ChatOpenAi {
         compat: Compatibility,
         path: String,
     ) -> Self {
+        let infer_responses =
+            compat.provider == "openai" || compat.provider == crate::AZURE_PROVIDER;
         Self {
             http,
             model,
             compat,
+            responses_path: responses::path_for(&path),
             path,
             stream_path: None,
             extra: Map::new(),
             profile: None,
             profile_lookup: chat_completions_profile,
+            use_responses_api: None,
+            infer_responses,
+            use_previous_response_id: false,
+            output_version: None,
+            responses_http: None,
+            include_response_headers: false,
+            stream_chunk_timeout: if compat.stream_chunk_timeout {
+                crate::stream_chunk_timeout(
+                    std::env::var("LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S").ok().as_deref(),
+                )
+            } else {
+                None
+            },
         }
+    }
+
+    /// LangChain's `include_response_headers`: the HTTP headers of the reply
+    /// go in `response_metadata["headers"]` (of the first chunk when
+    /// streaming), lowercase names to values, repeated headers joined with
+    /// `", "`.
+    #[must_use]
+    pub fn with_response_headers(mut self, include: bool) -> Self {
+        self.include_response_headers = include;
+        self
+    }
+
+    /// Posts JSON and reads the JSON reply, with its headers when
+    /// `include_response_headers` is set.
+    async fn post<R: serde::de::DeserializeOwned>(
+        &self,
+        http: &HttpClient,
+        path: &str,
+        body: &impl serde::Serialize,
+    ) -> Result<(R, Option<Value>)> {
+        if !self.include_response_headers {
+            return Ok((http.post_json(path, body).await?, None));
+        }
+        let bytes = serde_json::to_vec(body).map_err(|e| Error::InvalidInput(e.to_string()))?;
+        let raw = http.send_raw("POST", path, Some(("application/json", bytes.into()))).await?;
+        let reply = serde_json::from_slice(&raw.body).map_err(|e| {
+            Error::Parse(format!("unexpected {} response: {e}", self.compat.provider))
+        })?;
+        Ok((reply, Some(headers_value(raw.headers))))
+    }
+
+    /// Opens a stream, with its headers when `include_response_headers` is set.
+    async fn open(
+        &self,
+        http: &HttpClient,
+        path: &str,
+        body: &impl serde::Serialize,
+    ) -> Result<(langchain_http::ByteStream, Option<Value>)> {
+        if !self.include_response_headers {
+            return Ok((http.post_stream(path, body).await?, None));
+        }
+        let (headers, bytes) = http.post_stream_with_headers(path, body).await?;
+        Ok((bytes, Some(headers_value(headers))))
+    }
+
+    /// `BaseChatOpenAI`'s `stream_chunk_timeout`, in seconds: the longest
+    /// wait for a stream to open (retries included) and for each event of
+    /// it, after which the stream fails with
+    /// [`Error::StreamChunkTimeout`]. `None` or `0` turns it off; a
+    /// negative value falls back to the default
+    /// (`LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S`, else 120) with a warning,
+    /// as `_validate_stream_chunk_timeout` does.
+    #[must_use]
+    pub fn with_stream_chunk_timeout(mut self, seconds: Option<f64>) -> Self {
+        let seconds = match seconds {
+            Some(value) if value < 0.0 => {
+                let fallback = crate::stream_chunk_timeout(
+                    std::env::var("LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S").ok().as_deref(),
+                );
+                tracing::warn!(
+                    "Invalid `stream_chunk_timeout={}` (negative); falling back to {}. Pass \
+                     `None` or `0` to disable.",
+                    langchain_core::utils::python::repr_float(value),
+                    fallback.map_or_else(
+                        || "0.0".to_owned(),
+                        |d| langchain_core::utils::python::repr_float(d.as_secs_f64())
+                    ),
+                );
+                self.stream_chunk_timeout = fallback;
+                return self;
+            }
+            Some(value) => value,
+            None => 0.0,
+        };
+        self.stream_chunk_timeout = (seconds > 0.0 && seconds.is_finite())
+            .then(|| std::time::Duration::from_secs_f64(seconds));
+        self
+    }
+
+    /// Opens a stream and reads its events, within `stream_chunk_timeout`.
+    async fn open_events(
+        &self,
+        http: &HttpClient,
+        path: &str,
+        body: &impl serde::Serialize,
+    ) -> Result<(
+        futures::stream::BoxStream<'static, Result<langchain_http::SseEvent>>,
+        Option<Value>,
+    )> {
+        let max = http.max_response_bytes();
+        let Some(timeout) = self.stream_chunk_timeout else {
+            let (bytes, headers) = self.open(http, path, body).await?;
+            return Ok((decode_sse(bytes, max), headers));
+        };
+        let model = self.model.clone();
+        let fired = move |chunks_received: u64| {
+            tracing::warn!(
+                source = "stream_chunk_timeout",
+                timeout_s = timeout.as_secs_f64(),
+                model_name = %model,
+                chunks_received,
+                "langchain_openai.stream_chunk_timeout fired"
+            );
+            Error::StreamChunkTimeout {
+                timeout,
+                model_name: Some(model.clone()).filter(|m| !m.is_empty()),
+                chunks_received,
+            }
+        };
+        // `_await_stream_open`: the SDK's retries and their waits included.
+        let (bytes, headers) = tokio::time::timeout(timeout, self.open(http, path, body))
+            .await
+            .map_err(|_| fired(0))??;
+        // `_astream_with_chunk_timeout`: parsed events only, so keepalive
+        // comments do not reset it.
+        let events = futures::stream::unfold(
+            (decode_sse(bytes, max), 0u64, false),
+            move |(mut events, received, stopped)| {
+                let fired = fired.clone();
+                async move {
+                    if stopped {
+                        return None;
+                    }
+                    match tokio::time::timeout(timeout, futures::StreamExt::next(&mut events)).await
+                    {
+                        Ok(Some(event)) => Some((event, (events, received + 1, false))),
+                        Ok(None) => None,
+                        Err(_) => Some((Err(fired(received)), (events, received, true))),
+                    }
+                }
+            },
+        );
+        Ok((Box::pin(events), headers))
+    }
+
+    /// Sends Responses API requests with `http` to `path` instead, for
+    /// servers that put that API elsewhere, such as Azure OpenAI's dated API.
+    pub(crate) fn with_responses_client(mut self, http: HttpClient, path: String) -> Self {
+        self.responses_http = Some(http);
+        self.responses_path = path;
+        self
+    }
+
+    /// LangChain's `use_responses_api`: `true` sends every request to the
+    /// Responses API (`/responses`), `false` to Chat Completions. Without
+    /// it, OpenAI and Azure OpenAI models use the Responses API as
+    /// `BaseChatOpenAI` decides: for an `output_version` of
+    /// `"responses/v1"`, the `reasoning`, `include`, `truncation` or
+    /// `context_management` body fields, [`with_previous_response_id`](Self::with_previous_response_id),
+    /// models served only there (`gpt-5-pro`, `…-codex`, ...), and requests
+    /// with hosted tools or with `previous_response_id`, `text` or the
+    /// fields above among their provider options. Other servers use Chat
+    /// Completions unless this is `true`.
+    #[must_use]
+    pub fn with_responses_api(mut self, use_responses_api: bool) -> Self {
+        self.use_responses_api = Some(use_responses_api);
+        self
+    }
+
+    /// LangChain's `use_previous_response_id`: requests go to the Responses
+    /// API with `previous_response_id` set to the id of the last reply whose
+    /// `response_metadata["id"]` starts with `resp_`, and only the messages
+    /// after that reply.
+    #[must_use]
+    pub fn with_previous_response_id(mut self, use_previous_response_id: bool) -> Self {
+        self.use_previous_response_id = use_previous_response_id;
+        self
+    }
+
+    /// LangChain's `output_version`. Replies are always LangChain's v1
+    /// standard content blocks here (what Python's `content_blocks`
+    /// returns); `"responses/v1"` also routes requests to the Responses API,
+    /// as in LangChain.
+    #[must_use]
+    pub fn with_output_version(mut self, version: impl Into<String>) -> Self {
+        self.output_version = Some(version.into());
+        self
+    }
+
+    /// LangChain's `n`: how many choices Chat Completions makes. Replies are
+    /// the first choice, as LangChain's `invoke` returns; all choices come
+    /// from [`generate_choices`](Self::generate_choices). `n` below 1 is an
+    /// error, as in LangChain.
+    pub fn with_n(self, n: u32) -> Result<Self> {
+        self.with_body_field("n", n.into())
+    }
+
+    /// Every choice of a Chat Completions reply (LangChain's `generations`
+    /// of `generate`), for `n` above 1. Each has the response's usage.
+    /// Responses API requests have one reply.
+    pub async fn generate_choices(&self, request: &ChatRequest) -> Result<Vec<AiMessage>> {
+        let routing = self.routing(request)?;
+        if routing {
+            return Ok(vec![self.generate(request).await?]);
+        }
+        let fields = self.fields_for(request, false)?;
+        let body = WireRequest::new(&self.model, request, false, &self.compat, &fields)?;
+        let response: WireResponse = self.http.post_json(&self.path, &body).await?;
+        response.into_messages(&self.compat)
+    }
+
+    /// Request-level body fields: the provider options other than the
+    /// crate's own, LangChain's invoke kwargs.
+    fn request_fields(&self, request: &ChatRequest) -> Map<String, Value> {
+        let Some(Value::Object(options)) = request.provider_options.get(self.compat.provider)
+        else {
+            return Map::new();
+        };
+        options
+            .iter()
+            .filter(|(k, v)| {
+                !v.is_null()
+                    && !matches!(k.as_str(), crate::DEFER_LOADING | crate::SERVER_TOOLS)
+                    && k.as_str() != LEAVE_STRICT_UNSET
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Whether the request goes to the Responses API.
+    fn routing(&self, request: &ChatRequest) -> Result<bool> {
+        let options = ProviderOptions::of(request, self.compat.provider)?;
+        let request_fields = self.request_fields(request);
+        let routing = responses::Routing {
+            use_responses_api: self.use_responses_api,
+            infer: self.infer_responses,
+            output_version: self.output_version.as_deref(),
+            use_previous_response_id: self.use_previous_response_id,
+            model: &self.model,
+            body_fields: &self.extra,
+            request_fields: &request_fields,
+            server_tools: options.server_tools,
+        };
+        Ok(routing.uses_responses(request))
+    }
+
+    /// Model-level body fields with the request-level ones on top, for
+    /// Chat Completions (`responses: false`) or the Responses API.
+    fn fields_for(
+        &self,
+        request: &ChatRequest,
+        responses: bool,
+    ) -> Result<Cow<'_, Map<String, Value>>> {
+        let request_fields = self.request_fields(request);
+        if request_fields.is_empty() {
+            return Ok(Cow::Borrowed(&self.extra));
+        }
+        let reserved = if responses { RESPONSES_RESERVED } else { RESERVED_FIELDS };
+        let mut fields = self.extra.clone();
+        for (name, value) in request_fields {
+            if !reserved.contains(&name.as_str()) && !SETTINGS.contains(&name.as_str()) {
+                fields.insert(name, value);
+            }
+        }
+        Ok(Cow::Owned(fields))
+    }
+
+    /// The Responses payload of a request.
+    fn responses_payload(&self, request: &ChatRequest, stream: bool) -> Result<Map<String, Value>> {
+        let options = ProviderOptions::of(request, self.compat.provider)?;
+        let request_fields: Map<String, Value> = self
+            .request_fields(request)
+            .into_iter()
+            .filter(|(k, _)| {
+                !RESPONSES_RESERVED.contains(&k.as_str()) && !SETTINGS.contains(&k.as_str())
+            })
+            .collect();
+        let parts = responses::request::Parts {
+            model: &self.model,
+            request,
+            stream,
+            compat: &self.compat,
+            body_fields: &self.extra,
+            request_fields: &request_fields,
+            server_tools: options.server_tools,
+            deferred: &options.deferred,
+            use_previous_response_id: self.use_previous_response_id,
+            default_strict_off: !request
+                .provider_options
+                .get(self.compat.provider)
+                .and_then(|o| o.get(LEAVE_STRICT_UNSET))
+                .is_some_and(|v| v.as_bool() == Some(true)),
+        };
+        responses::request::payload(&parts)
     }
 
     /// Replaces the model's [profile](ChatModel::profile), LangChain's
@@ -121,6 +457,14 @@ impl ChatOpenAi {
     /// start with `/` and may end with a query, such as `/chat?version=1`.
     pub fn with_path(mut self, path: impl Into<String>) -> Result<Self> {
         self.path = checked_path(path.into())?;
+        self.responses_path = responses::path_for(&self.path);
+        Ok(self)
+    }
+
+    /// Sends Responses API requests to `path` after the base URL instead of
+    /// `/responses`. The rules of [`with_path`](Self::with_path) apply.
+    pub fn with_responses_path(mut self, path: impl Into<String>) -> Result<Self> {
+        self.responses_path = checked_path(path.into())?;
         Ok(self)
     }
 
@@ -160,10 +504,47 @@ impl ChatOpenAi {
     /// ...) are refused with [`Error::Config`]. `parallel_tool_calls`,
     /// `logprobs`, `top_logprobs` and `reasoning_effort` set here are
     /// replaced by a request's own values.
+    ///
+    /// The `BaseChatOpenAI` settings `use_responses_api`,
+    /// `use_previous_response_id` (booleans) and `output_version` (a
+    /// string) given here are not sent but set as their `with_…` methods
+    /// do, and `n` must be at least 1, so that `init_chat_model` keyword
+    /// arguments work as in LangChain.
     pub fn with_body_field(mut self, name: impl Into<String>, value: Value) -> Result<Self> {
         let name = name.into();
         if RESERVED_FIELDS.contains(&name.as_str()) {
             return Err(Error::Config(format!("the body field `{name}` is set by the request")));
+        }
+        let wrong_type = || Error::Config(format!("`{name}` has the wrong type"));
+        match name.as_str() {
+            "use_responses_api" => {
+                self.use_responses_api = match value {
+                    Value::Null => None,
+                    Value::Bool(b) => Some(b),
+                    _ => return Err(wrong_type()),
+                };
+                return Ok(self);
+            }
+            "use_previous_response_id" => {
+                self.use_previous_response_id = value.as_bool().ok_or_else(wrong_type)?;
+                return Ok(self);
+            }
+            "include_response_headers" => {
+                self.include_response_headers = value.as_bool().ok_or_else(wrong_type)?;
+                return Ok(self);
+            }
+            "output_version" => {
+                self.output_version = match value {
+                    Value::Null => None,
+                    Value::String(s) => Some(s),
+                    _ => return Err(wrong_type()),
+                };
+                return Ok(self);
+            }
+            "n" if value.as_i64().is_some_and(|n| n < 1) => {
+                return Err(Error::Config("n must be at least 1.".into()));
+            }
+            _ => {}
         }
         self.extra.insert(name, value);
         Ok(self)
@@ -213,18 +594,47 @@ impl ChatModel for ChatOpenAi {
     }
 
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
-        let body = WireRequest::new(&self.model, request, false, &self.compat, &self.extra)?;
-        let response: WireResponse = self.http.post_json(&self.path, &body).await?;
-        response.into_message(&self.compat)
+        if self.routing(request)? {
+            let payload = self.responses_payload(request, false)?;
+            let http = self.responses_http.as_ref().unwrap_or(&self.http);
+            let (response, headers): (Value, _) =
+                self.post(http, &self.responses_path, &payload).await?;
+            let parse_json = request.output_schema.is_some();
+            let mut reply = responses::output::message(response, self.compat.provider, parse_json)?;
+            if let Some(headers) = headers {
+                reply.response_metadata.insert("headers".into(), headers);
+            }
+            return Ok(reply);
+        }
+        let fields = self.fields_for(request, false)?;
+        let body = WireRequest::new(&self.model, request, false, &self.compat, &fields)?;
+        let (response, headers): (WireResponse, _) =
+            self.post(&self.http, &self.path, &body).await?;
+        let mut reply = response.into_message(&self.compat)?;
+        if let Some(headers) = headers {
+            reply.response_metadata.insert("headers".into(), headers);
+        }
+        Ok(reply)
     }
 
     async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
-        let body = WireRequest::new(&self.model, request, true, &self.compat, &self.extra)?;
+        if self.routing(request)? {
+            let payload = self.responses_payload(request, true)?;
+            let http = self.responses_http.as_ref().unwrap_or(&self.http);
+            let (events, headers) = self.open_events(http, &self.responses_path, &payload).await?;
+            let decoder = responses::stream::Decoder::new(
+                self.compat.provider,
+                request.output_schema.is_some(),
+            );
+            return Ok(chunk_stream(events, WithHeaders { decoder, headers }));
+        }
+        let fields = self.fields_for(request, false)?;
+        let body = WireRequest::new(&self.model, request, true, &self.compat, &fields)?;
         let path = self.stream_path.as_deref().unwrap_or(&self.path);
-        let bytes = self.http.post_stream(path, &body).await?;
+        let (events, headers) = self.open_events(&self.http, path, &body).await?;
         let max = self.http.max_response_bytes();
-        let events = decode_sse(bytes, max);
-        Ok(chunk_stream(events, Decoder::new(self.compat, max)))
+        let decoder = Decoder::new(self.compat, max);
+        Ok(chunk_stream(events, WithHeaders { decoder, headers }))
     }
 }
 
@@ -238,5 +648,55 @@ fn checked_path(path: String) -> Result<String> {
         Ok(path)
     } else {
         Err(Error::Config("the path must start with `/` and hold no spaces, `..` or `#`".into()))
+    }
+}
+
+/// Response headers as LangChain's `dict(headers)`: lowercase names, values
+/// of repeated headers joined with `", "`.
+fn headers_value(headers: Vec<(String, String)>) -> Value {
+    let mut out = Map::new();
+    for (name, value) in headers {
+        let name = name.to_ascii_lowercase();
+        match out.get_mut(&name) {
+            Some(Value::String(existing)) => {
+                existing.push_str(", ");
+                existing.push_str(&value);
+            }
+            _ => {
+                out.insert(name, Value::String(value));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// Puts the reply's headers in the response metadata of the first chunk.
+struct WithHeaders<D> {
+    decoder: D,
+    headers: Option<Value>,
+}
+
+impl<D: langchain_http::ChunkDecoder> langchain_http::ChunkDecoder for WithHeaders<D> {
+    type Event = D::Event;
+
+    fn decode(
+        &mut self,
+        event: D::Event,
+    ) -> Result<Option<langchain_core::messages::AiMessageChunk>> {
+        let mut chunk = self.decoder.decode(event)?;
+        if let Some(chunk) = &mut chunk
+            && let Some(headers) = self.headers.take()
+        {
+            chunk.response_metadata.insert("headers".into(), headers);
+        }
+        Ok(chunk)
+    }
+
+    fn is_done(&self) -> bool {
+        self.decoder.is_done()
+    }
+
+    fn may_end(&self) -> bool {
+        self.decoder.may_end()
     }
 }

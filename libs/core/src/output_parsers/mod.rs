@@ -36,8 +36,8 @@ pub use datetime::DatetimeOutputParser;
 pub use enum_parser::EnumOutputParser;
 pub(crate) use json::parse_partial_value;
 pub use json::{
-    JsonError, JsonOutputParser, SimpleJsonOutputParser, parse_and_check_json_markdown,
-    parse_json_markdown, parse_partial_json,
+    JsonError, JsonOutputParser, SimpleJsonOutputParser, loads, loads_strict,
+    parse_and_check_json_markdown, parse_json_markdown, parse_partial_json,
 };
 pub use list::{
     CommaSeparatedListOutputParser, CommaSeparatedListParser, MarkdownListOutputParser,

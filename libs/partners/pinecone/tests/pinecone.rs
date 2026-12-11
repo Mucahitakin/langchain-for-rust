@@ -9,7 +9,9 @@ use langchain_core::testing::HashEmbeddings;
 use langchain_core::utils::RetryPolicy;
 use langchain_core::vectorstores::Filter;
 use langchain_core::{Document, Error, VectorStore};
-use langchain_pinecone::{HttpConfig, PineconeVectorStore};
+use langchain_pinecone::{
+    DistanceStrategy, HttpConfig, PineconeVectorStore, SparseEmbeddings, SparseValues,
+};
 use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -177,7 +179,8 @@ async fn maps_query_results() {
     let store = store(&server).with_text_key("body").with_metadata_filter(filter.clone());
     let hits = store.similarity_search("query", 3, None).await.unwrap();
 
-    assert_eq!(hits.len(), 3);
+    // Matches without the text key are skipped, as langchain-pinecone does.
+    assert_eq!(hits.len(), 2);
     assert_eq!(
         hits[0].document,
         Document::new("first").with_id("a").with_metadata("source", "s.txt")
@@ -185,7 +188,6 @@ async fn maps_query_results() {
     assert_eq!(hits[0].score, 0.9);
     assert_eq!(hits[1].document.page_content, "second");
     assert!(hits[1].document.metadata.is_empty());
-    assert_eq!(hits[2].document.page_content, "");
 
     let body = &bodies(&server, "/query").await[0];
     assert_eq!(body["topK"], 3);
@@ -399,4 +401,101 @@ async fn structured_filters_travel_with_queries() {
     );
     let like: FilterDirective = Comparison::new(Comparator::Like, "genre", "d").into();
     assert!(Arc::new(store(&server)).with_structured_filter(&like).is_err());
+}
+
+#[tokio::test]
+async fn mmr_native_filters_and_relevance_scores() {
+    let server = server_with(json!({"matches": [
+        {"id": "a", "score": 0.9, "values": [1.0, 0.0, 0.0, 0.0], "metadata": {"text": "a"}},
+        {"id": "b", "score": 0.8, "values": [1.0, 0.0, 0.0, 0.0], "metadata": {"text": "b"}},
+        {"id": "c", "score": 0.2, "values": [0.0, 1.0, 0.0, 0.0], "metadata": {"text": "c"}}
+    ]}))
+    .await;
+    let store = store(&server);
+    let picked = store.max_marginal_relevance_search("q", 2, 3, 0.0, None).await.unwrap();
+    assert_eq!(picked.len(), 2);
+    let body = &bodies(&server, "/query").await[0];
+    assert_eq!(body["topK"], 3);
+    assert_eq!(body["includeValues"], true);
+
+    let native = json!({"genre": {"$eq": "drama"}});
+    store.similarity_search_with_native_filter("q", 1, &native).await.unwrap();
+    assert_eq!(bodies(&server, "/query").await[1]["filter"], native);
+
+    let scored = store.similarity_search_with_relevance_scores("q", 3, Some(0.9), None).await;
+    let scored = scored.unwrap();
+    assert_eq!(scored.len(), 2, "(0.9 + 1) / 2 and (0.8 + 1) / 2 pass 0.9");
+    assert!((scored[0].score - 0.95).abs() < 1e-6);
+    let dot = self::store(&server).with_distance_strategy(DistanceStrategy::MaxInnerProduct);
+    assert!((dot.relevance_score(0.9) - 0.1).abs() < 1e-6);
+}
+
+struct Sparse;
+
+#[async_trait::async_trait]
+impl SparseEmbeddings for Sparse {
+    async fn embed_documents(&self, texts: &[String]) -> langchain_core::Result<Vec<SparseValues>> {
+        Ok(texts.iter().map(|_| SparseValues { indices: vec![3], values: vec![0.5] }).collect())
+    }
+    async fn embed_query(&self, _: &str) -> langchain_core::Result<SparseValues> {
+        Ok(SparseValues { indices: vec![1, 3], values: vec![0.5, 0.5] })
+    }
+}
+
+#[tokio::test]
+async fn sparse_store_matches_pinecone_sparse_vector_store() {
+    let server = server_with(json!({"matches": [
+        {"id": "a", "score": 3.0, "sparseValues": {"indices": [3], "values": [1.0]},
+         "metadata": {"text": "a"}},
+        {"id": "b", "score": 2.0, "sparseValues": {"indices": [3], "values": [1.0]},
+         "metadata": {"text": "b"}},
+        {"id": "c", "score": 1.0, "sparseValues": {"indices": [1], "values": [1.0]},
+         "metadata": {"text": "c"}}
+    ]}))
+    .await;
+    let store = store(&server).with_sparse_embeddings(Arc::new(Sparse));
+    store.add_documents(docs(1)).await.unwrap();
+    let upsert = &bodies(&server, "/vectors/upsert").await[0];
+    let record = &upsert["vectors"][0];
+    assert!(record.get("values").is_none());
+    assert_eq!(record["sparseValues"], json!({"indices": [3], "values": [0.5]}));
+
+    let hits = store.similarity_search("q", 2, None).await.unwrap();
+    assert_eq!(hits.len(), 2);
+    let query = &bodies(&server, "/query").await[0];
+    assert_eq!(query["sparseVector"], json!({"indices": [1, 3], "values": [0.5, 0.5]}));
+    assert!(query.get("vector").is_none());
+
+    let picked = store.max_marginal_relevance_search("q", 2, 3, 0.0, None).await.unwrap();
+    let ids: Vec<_> = picked.iter().map(|h| h.document.id.clone().unwrap()).collect();
+    assert_eq!(ids, ["a", "c"], "the duplicate of a is skipped");
+}
+
+#[tokio::test]
+async fn gets_by_ids_with_fetch() {
+    let server = server_with(json!({"matches": []})).await;
+    Mock::given(method("GET"))
+        .and(path("/vectors/fetch"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"vectors": {
+            "x": {"id": "x", "values": [0.1], "metadata": {"text": "hello", "k": "v"}}
+        }, "namespace": "ns"})))
+        .mount(&server)
+        .await;
+    let store = store(&server).with_namespace("ns");
+    let found = store.get_by_ids(&["x".into(), "y".into()]).await.unwrap();
+    assert_eq!(found, [Document::new("hello").with_id("x").with_metadata("k", "v")]);
+    let sent = requests(&server, "/vectors/fetch").await;
+    assert_eq!(sent[0].url.query(), Some("ids=x&ids=y&namespace=ns"));
+}
+
+#[tokio::test]
+async fn mmr_asks_for_fetch_k_even_below_k() {
+    let server = server_with(json!({"matches": [
+        {"id": "a", "score": 0.9, "values": [1.0, 0.0, 0.0, 0.0], "metadata": {"text": "a"}}
+    ]}))
+    .await;
+    let picked = store(&server).max_marginal_relevance_search("q", 5, 2, 0.5, None).await.unwrap();
+    assert_eq!(picked.len(), 1);
+    // langchain-pinecone queries `top_k=fetch_k`.
+    assert_eq!(bodies(&server, "/query").await[0]["topK"], 2);
 }

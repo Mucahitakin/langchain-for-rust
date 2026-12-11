@@ -13,6 +13,21 @@
 //! and a `data:` URL as `inlineData`. A block with no usable source, such as a
 //! plain-text block with only text, fails the request with
 //! [`Error::InvalidInput`], as in LangChain.
+//!
+//! # Generation settings
+//!
+//! [`GeminiSettings`] holds what a provider-neutral request has no field for:
+//! `top_p`, `top_k`, `seed`, `n`, penalties, `response_modalities`,
+//! `media_resolution`, `safety_settings`, `cached_content` and built-in tools
+//! (`google_search`, `code_execution`, `url_context`, ...). Set them with
+//! [`ChatGoogleGenerativeAi::with_settings`], or per call as an object under
+//! `"google_genai"` in
+//! [`ChatRequest::provider_options`](langchain_core::ChatRequest::provider_options).
+//!
+//! Replies read code execution as `code_interpreter` server tool calls and
+//! results, inline images and audio as data blocks, and grounding metadata
+//! into `response_metadata["grounding_metadata"]` and citations on the first
+//! text block, as LangChain does.
 
 mod chat_models;
 mod embeddings;
@@ -32,6 +47,7 @@ mod profiles;
 pub mod gemini {
     pub use crate::chat_models::request::WireRequest as GeminiRequest;
     pub use crate::chat_models::response::WireResponse as GeminiResponse;
+    pub use crate::chat_models::settings::GeminiSettings;
     pub use crate::chat_models::stream::Decoder as GeminiStreamDecoder;
 
     /// Whether Gemini takes inline data of this MIME type: images, audio,
@@ -42,7 +58,7 @@ pub mod gemini {
     }
 }
 
-pub use chat_models::{ChatGoogleGenerativeAi, ThinkingLevel};
+pub use chat_models::{ChatGoogleGenerativeAi, GeminiSettings, ThinkingLevel};
 pub use embeddings::{GoogleGenerativeAiEmbeddings, TaskType};
 pub use langchain_http::HttpConfig;
 

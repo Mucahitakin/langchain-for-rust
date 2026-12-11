@@ -17,9 +17,75 @@ pub enum Jitter {
     /// The computed delay plus or minus this fraction of it, never below
     /// zero; LangChain's retry middleware uses `0.25` (`jitter=True`).
     Relative(f64),
+    /// The computed delay times a random factor between `1 - fraction` and
+    /// one, as the Stainless SDKs (`openai`, `anthropic`, `groq`) do with
+    /// `0.25`.
+    Reduce(f64),
     /// The computed delay plus a random delay between zero and this one;
     /// LangGraph's `RetryPolicy(jitter=True)` adds up to one second.
     Additive(Duration),
+    /// As [`Additive`](Self::Additive), then capped at
+    /// [`max_delay`](RetryPolicy::max_delay), as the Speakeasy SDKs
+    /// (`openrouter`) do.
+    AdditiveCapped(Duration),
+}
+
+/// Which errors [`RetryPolicy::run`] retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RetryOn {
+    /// Every [retryable](Error::is_retryable) error.
+    Retryable,
+    /// Transport failures and timeouts ([`Error::Transport`],
+    /// [`Error::Timeout`]), never an error status of the server, as
+    /// `ChatMistralAI` retries only `httpx.RequestError` and
+    /// `httpx.StreamError`.
+    Transport,
+    /// Transport failures, timeouts and `5xx` statuses, as the Speakeasy
+    /// SDKs' `retry_config=(..., ["5XX"])` with `retry_connection_errors=True`
+    /// do.
+    TransportAndServerErrors,
+    /// Timeouts and `429` or `5xx` statuses, `MistralAIEmbeddings`'
+    /// `_is_retryable_error`.
+    TimeoutsAndBusyStatuses,
+    /// Transport failures, timeouts, these statuses, and `400` errors whose
+    /// message starts with one of these error codes and `": "` (as
+    /// `langchain-http`'s `HttpClient::with_error_code_header` writes them),
+    /// as botocore's legacy retry policies match them.
+    TransportStatusesAndCodes {
+        /// Statuses always retried.
+        statuses: &'static [u16],
+        /// Error codes retried with status `400`.
+        codes: &'static [&'static str],
+    },
+}
+
+impl RetryOn {
+    /// Whether `error` is retried.
+    pub fn accepts(self, error: &Error) -> bool {
+        match self {
+            Self::Retryable => error.is_retryable(),
+            Self::Transport => matches!(error, Error::Transport { .. } | Error::Timeout(_)),
+            Self::TransportAndServerErrors => matches!(
+                error,
+                Error::Transport { .. }
+                    | Error::Timeout(_)
+                    | Error::Provider { status: Some(500..=599), .. }
+            ),
+            Self::TimeoutsAndBusyStatuses => matches!(
+                error,
+                Error::Timeout(_) | Error::Provider { status: Some(429 | 500..), .. }
+            ),
+            Self::TransportStatusesAndCodes { statuses, codes } => match error {
+                Error::Transport { .. } | Error::Timeout(_) => true,
+                Error::Provider { status: Some(400), message, .. } => codes.iter().any(|code| {
+                    message.strip_prefix(code).is_some_and(|rest| rest.starts_with(": "))
+                }),
+                Error::Provider { status: Some(status), .. } => statuses.contains(status),
+                _ => false,
+            },
+        }
+    }
 }
 
 /// How often and how patiently to retry.
@@ -42,6 +108,26 @@ pub struct RetryPolicy {
     pub backoff_factor: f64,
     /// How delays are randomized.
     pub jitter: Jitter,
+    /// Floor of any delay before randomizing, tenacity's
+    /// `wait_exponential(min=...)`.
+    pub min_delay: Duration,
+    /// Which errors [`run`](Self::run) retries.
+    pub retry_on: RetryOn,
+    /// In [`run`](Self::run): a delay the provider asks for up to this long
+    /// is waited, and a longer one is replaced by the computed delay, as the
+    /// Stainless SDKs treat `Retry-After` (up to 60 seconds). `None` waits
+    /// any requested delay up to [`max_delay`](Self::max_delay) and ends the
+    /// retries for a longer one.
+    pub retry_after_cap: Option<Duration>,
+    /// With [`retry_after_cap`](Self::retry_after_cap): a longer requested
+    /// delay ends the retries instead, as the current `openai` SDK does.
+    pub refuse_retry_after_over_cap: bool,
+    /// In [`run`](Self::run): waits the computed delay even when the
+    /// provider asks for another, as tenacity does.
+    pub ignore_retry_after: bool,
+    /// Stops retrying once this long has passed since the first attempt
+    /// began, checked after each failure, Speakeasy's `max_elapsed_time`.
+    pub max_elapsed: Option<Duration>,
 }
 
 impl Default for RetryPolicy {
@@ -54,6 +140,12 @@ impl Default for RetryPolicy {
             max_delay: Duration::from_secs(30),
             backoff_factor: 2.0,
             jitter: Jitter::Full,
+            min_delay: Duration::ZERO,
+            retry_after_cap: None,
+            refuse_retry_after_over_cap: false,
+            ignore_retry_after: false,
+            retry_on: RetryOn::Retryable,
+            max_elapsed: None,
         }
     }
 }
@@ -67,6 +159,12 @@ impl RetryPolicy {
             max_delay: Duration::ZERO,
             backoff_factor: 2.0,
             jitter: Jitter::None,
+            min_delay: Duration::ZERO,
+            retry_after_cap: None,
+            refuse_retry_after_over_cap: false,
+            ignore_retry_after: false,
+            retry_on: RetryOn::Retryable,
+            max_elapsed: None,
         }
     }
 
@@ -81,6 +179,12 @@ impl RetryPolicy {
             max_delay: Duration::from_secs(60),
             backoff_factor: 2.0,
             jitter: Jitter::Relative(0.25),
+            min_delay: Duration::ZERO,
+            retry_after_cap: None,
+            refuse_retry_after_over_cap: false,
+            ignore_retry_after: false,
+            retry_on: RetryOn::Retryable,
+            max_elapsed: None,
         }
     }
 
@@ -94,6 +198,135 @@ impl RetryPolicy {
             max_delay: Duration::from_secs(128),
             backoff_factor: 2.0,
             jitter: Jitter::Additive(Duration::from_secs(1)),
+            min_delay: Duration::ZERO,
+            retry_after_cap: None,
+            refuse_retry_after_over_cap: false,
+            ignore_retry_after: false,
+            retry_on: RetryOn::Retryable,
+            max_elapsed: None,
+        }
+    }
+
+    /// The retries of the Stainless SDKs (`groq`, and `openai` before its
+    /// 120-second `Retry-After` limit)
+    /// with their default `max_retries=2`: `0.5 * 2^n` seconds capped at 8,
+    /// times a random factor in `[0.75, 1]`, and a `Retry-After` of up to 60
+    /// seconds waited instead.
+    pub const fn stainless_sdk() -> Self {
+        Self {
+            max_retries: 2,
+            base_delay: Duration::from_millis(500),
+            max_delay: Duration::from_secs(8),
+            backoff_factor: 2.0,
+            jitter: Jitter::Reduce(0.25),
+            min_delay: Duration::ZERO,
+            retry_after_cap: Some(Duration::from_secs(60)),
+            refuse_retry_after_over_cap: false,
+            ignore_retry_after: false,
+            retry_on: RetryOn::Retryable,
+            max_elapsed: None,
+        }
+    }
+
+    /// The retries of the `openai` SDK: those of
+    /// [`stainless_sdk`](Self::stainless_sdk), except that a `Retry-After`
+    /// of up to 120 seconds (`MAX_RETRY_AFTER_DELAY`) is waited and a longer
+    /// one ends the retries (`_should_retry`).
+    pub const fn openai_sdk() -> Self {
+        Self {
+            retry_after_cap: Some(Duration::from_secs(120)),
+            refuse_retry_after_over_cap: true,
+            ..Self::stainless_sdk()
+        }
+    }
+
+    /// The retries of the Speakeasy SDKs (`openrouter`) with LangChain's
+    /// `BackoffStrategy(initial_interval=500, max_interval=60000,
+    /// exponent=1.5, max_elapsed_time=...)`: `0.5 * 1.5^n` seconds plus up to
+    /// one second, capped at 60; a `Retry-After` waited as it is; transport
+    /// failures, timeouts and `5xx` statuses retried until `max_elapsed`
+    /// has passed, with no limit on the number of attempts.
+    pub const fn speakeasy_sdk(max_elapsed: Duration) -> Self {
+        Self {
+            max_retries: u32::MAX,
+            base_delay: Duration::from_millis(500),
+            max_delay: Duration::from_secs(60),
+            backoff_factor: 1.5,
+            jitter: Jitter::AdditiveCapped(Duration::from_secs(1)),
+            min_delay: Duration::ZERO,
+            retry_after_cap: Some(Duration::MAX),
+            refuse_retry_after_over_cap: false,
+            ignore_retry_after: false,
+            retry_on: RetryOn::TransportAndServerErrors,
+            max_elapsed: Some(max_elapsed),
+        }
+    }
+
+    /// botocore's default `legacy` retry mode (`_retry.json`): 5 attempts,
+    /// waits of `random() * 2^(n-1)` seconds with no cap, `Retry-After`
+    /// ignored, retrying connection errors and timeouts, statuses 500, 502,
+    /// 503, 504, 509 and 429, and `400` errors with a throttling code.
+    pub const fn botocore_legacy() -> Self {
+        Self {
+            max_retries: 4,
+            base_delay: Duration::from_secs(1),
+            max_delay: Duration::MAX,
+            backoff_factor: 2.0,
+            jitter: Jitter::Full,
+            min_delay: Duration::ZERO,
+            retry_on: RetryOn::TransportStatusesAndCodes {
+                statuses: &[500, 502, 503, 504, 509, 429],
+                codes: &[
+                    "ThrottlingException",
+                    "ThrottledException",
+                    "RequestThrottledException",
+                    "Throttling",
+                    "ProvisionedThroughputExceededException",
+                ],
+            },
+            retry_after_cap: None,
+            refuse_retry_after_over_cap: false,
+            ignore_retry_after: true,
+            max_elapsed: None,
+        }
+    }
+
+    /// `MistralAIEmbeddings`' tenacity retry with its defaults
+    /// (`max_retries=5`, `wait_time=30`): `stop_after_attempt(5)` and
+    /// `wait_fixed(30)`, retrying timeouts and `429` or `5xx` statuses.
+    pub const fn mistral_embeddings() -> Self {
+        Self {
+            max_retries: 4,
+            base_delay: Duration::from_secs(30),
+            max_delay: Duration::from_secs(30),
+            backoff_factor: 0.0,
+            jitter: Jitter::None,
+            min_delay: Duration::ZERO,
+            retry_on: RetryOn::TimeoutsAndBusyStatuses,
+            retry_after_cap: None,
+            refuse_retry_after_over_cap: false,
+            ignore_retry_after: true,
+            max_elapsed: None,
+        }
+    }
+
+    /// LangChain's `create_base_retry_decorator` (tenacity) for transport
+    /// errors: `stop_after_attempt(max_retries)` and
+    /// `wait_exponential(multiplier=1, min=4, max=10)`, retrying only
+    /// transport failures and timeouts, as `ChatMistralAI` does.
+    pub const fn langchain_transport(max_attempts: u32) -> Self {
+        Self {
+            max_retries: max_attempts.saturating_sub(1),
+            base_delay: Duration::from_secs(1),
+            max_delay: Duration::from_secs(10),
+            backoff_factor: 2.0,
+            jitter: Jitter::None,
+            min_delay: Duration::from_secs(4),
+            retry_after_cap: None,
+            refuse_retry_after_over_cap: false,
+            ignore_retry_after: true,
+            retry_on: RetryOn::Transport,
+            max_elapsed: None,
         }
     }
 
@@ -138,7 +371,7 @@ impl RetryPolicy {
         if !self.backoff_factor.is_finite() || self.backoff_factor < 0.0 {
             return Err(Error::InvalidInput("backoff_factor must be >= 0".into()));
         }
-        if let Jitter::Relative(fraction) = self.jitter
+        if let Jitter::Relative(fraction) | Jitter::Reduce(fraction) = self.jitter
             && (!fraction.is_finite() || fraction < 0.0)
         {
             return Err(Error::InvalidInput("the jitter fraction must be >= 0".into()));
@@ -165,11 +398,25 @@ impl RetryPolicy {
                 seconds_or(seconds.max(0.0), ceiling)
             }
             Jitter::Additive(extra) => ceiling.saturating_add(extra.mul_f64(fastrand::f64())),
+            Jitter::AdditiveCapped(extra) => {
+                ceiling.saturating_add(extra.mul_f64(fastrand::f64())).min(self.max_delay)
+            }
+            Jitter::Reduce(fraction) => {
+                if !fraction.is_finite() || fraction <= 0.0 {
+                    return ceiling;
+                }
+                let factor = (1.0 - fraction * fastrand::f64()).max(0.0);
+                seconds_or(ceiling.as_secs_f64() * factor, ceiling)
+            }
         }
     }
 
-    /// The delay before randomizing.
+    /// The delay before randomizing, at least [`min_delay`](Self::min_delay).
     fn ceiling(&self, retry: u32) -> Duration {
+        self.exponential(retry).max(self.min_delay)
+    }
+
+    fn exponential(&self, retry: u32) -> Duration {
         if self.backoff_factor == 0.0 {
             return self.base_delay.min(self.max_delay);
         }
@@ -191,7 +438,8 @@ impl RetryPolicy {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        self.retry(Error::is_retryable, true, operation).await
+        let retry_on = self.retry_on;
+        self.retry(move |error| retry_on.accepts(error), !self.ignore_retry_after, operation).await
     }
 
     /// Retries the errors `retry_on` accepts, LangChain's and LangGraph's
@@ -221,6 +469,7 @@ impl RetryPolicy {
         P: Fn(&Error) -> bool,
     {
         let mut attempt = 0;
+        let started = tokio::time::Instant::now();
         loop {
             let error = match operation().await {
                 Ok(value) => return Ok(value),
@@ -229,14 +478,26 @@ impl RetryPolicy {
             if attempt >= self.max_retries
                 || matches!(error, Error::Interrupted | Error::Handoff | Error::Drained(_))
                 || !retry_on(&error)
+                || self.max_elapsed.is_some_and(|budget| started.elapsed() > budget)
             {
                 return Err(error);
             }
-            let delay = match error.retry_after().filter(|_| honour_retry_after) {
-                Some(requested) if requested > self.max_delay => return Err(error),
-                Some(requested) => requested,
-                None => self.delay(attempt),
-            };
+            let delay =
+                match (error.retry_after().filter(|_| honour_retry_after), self.retry_after_cap) {
+                    // `0 < retry_after <= MAX_RETRY_AFTER_DELAY`.
+                    (Some(requested), Some(cap)) if !requested.is_zero() && requested <= cap => {
+                        requested
+                    }
+                    (Some(requested), Some(cap))
+                        if requested > cap && self.refuse_retry_after_over_cap =>
+                    {
+                        return Err(error);
+                    }
+                    (Some(_), Some(_)) => self.delay(attempt),
+                    (Some(requested), None) if requested > self.max_delay => return Err(error),
+                    (Some(requested), None) => requested,
+                    (None, _) => self.delay(attempt),
+                };
             tokio::time::sleep(delay).await;
             attempt += 1;
         }
@@ -412,5 +673,199 @@ mod tests {
             .await;
         assert!(result.is_err());
         assert_eq!(calls.into_inner(), 1);
+    }
+
+    #[test]
+    fn waits_like_tenacity_and_the_stainless_sdks() {
+        // `wait_exponential(multiplier=1, min=4, max=10)`, 5 attempts.
+        let tenacity = RetryPolicy::langchain_transport(5);
+        assert_eq!(tenacity.max_retries, 4);
+        let waits: Vec<u64> = (0..5).map(|n| tenacity.delay(n).as_secs()).collect();
+        assert_eq!(waits, [4, 4, 4, 8, 10]);
+        // `min(0.5 * 2**n, 8) * (1 - 0.25 * random())`.
+        let sdk = RetryPolicy::stainless_sdk();
+        for (n, ceiling) in [(0, 0.5), (1, 1.0), (2, 2.0), (4, 8.0), (6, 8.0)] {
+            let delay = sdk.delay(n).as_secs_f64();
+            assert!(delay <= ceiling && delay >= ceiling * 0.75, "{n}: {delay}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transport_only_leaves_error_statuses_alone() {
+        let policy = RetryPolicy::langchain_transport(5);
+        let count = |error: fn() -> Error| {
+            let calls = AtomicU32::new(0);
+            async move {
+                let _: Result<()> = policy
+                    .run(|| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        async { Err(error()) }
+                    })
+                    .await;
+                calls.into_inner()
+            }
+        };
+        assert_eq!(
+            count(|| Error::Transport { message: "reset".into(), retryable: true }).await,
+            5
+        );
+        assert_eq!(count(|| Error::Timeout(Duration::from_secs(1))).await, 5);
+        let status = || Error::Provider {
+            provider: "p".into(),
+            status: Some(503),
+            message: "busy".into(),
+            retryable: true,
+            retry_after: None,
+        };
+        assert_eq!(count(status).await, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_retry_after_falls_back_to_the_computed_delay_with_a_cap() {
+        let error = || Error::Provider {
+            provider: "p".into(),
+            status: Some(429),
+            message: "slow down".into(),
+            retryable: true,
+            retry_after: Some(Duration::from_secs(120)),
+        };
+        let calls = AtomicU32::new(0);
+        let started = tokio::time::Instant::now();
+        let _: Result<()> = RetryPolicy::stainless_sdk()
+            .run(|| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                async { Err(error()) }
+            })
+            .await;
+        // Retried with backoff (at most 0.5 + 1 seconds), not given up.
+        assert_eq!(calls.into_inner(), 3);
+        assert!(started.elapsed() <= Duration::from_millis(1500));
+
+        // The `openai` SDK waits up to 120 seconds and gives up past that.
+        let waited = || Error::Provider {
+            provider: "p".into(),
+            status: Some(429),
+            message: "slow down".into(),
+            retryable: true,
+            retry_after: Some(Duration::from_secs(120)),
+        };
+        let calls = AtomicU32::new(0);
+        let started = tokio::time::Instant::now();
+        let _: Result<()> = RetryPolicy::openai_sdk()
+            .run(|| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                async { Err(waited()) }
+            })
+            .await;
+        assert_eq!(calls.into_inner(), 3);
+        assert_eq!(started.elapsed(), Duration::from_secs(240));
+        let too_long = || Error::Provider {
+            provider: "p".into(),
+            status: Some(429),
+            message: "slow down".into(),
+            retryable: true,
+            retry_after: Some(Duration::from_secs(121)),
+        };
+        let calls = AtomicU32::new(0);
+        let _: Result<()> = RetryPolicy::openai_sdk()
+            .run(|| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                async { Err(too_long()) }
+            })
+            .await;
+        assert_eq!(calls.into_inner(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn speakeasy_retries_server_errors_until_the_time_budget_runs_out() {
+        let policy = RetryPolicy::speakeasy_sdk(Duration::from_secs(300));
+        for n in [0u32, 3, 20] {
+            let delay = policy.delay(n).as_secs_f64();
+            let base = (0.5 * 1.5f64.powi(i32::try_from(n).unwrap())).min(60.0);
+            assert!(delay >= base && delay <= (base + 1.0).min(60.0), "{n}: {delay}");
+        }
+        let status = |code| {
+            move || Error::Provider {
+                provider: "p".into(),
+                status: Some(code),
+                message: "x".into(),
+                retryable: true,
+                retry_after: None,
+            }
+        };
+        let calls = AtomicU32::new(0);
+        let started = tokio::time::Instant::now();
+        let _: Result<()> = policy
+            .run(|| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                async { Err(status(503)()) }
+            })
+            .await;
+        // Retried until the 300 seconds had passed, then given up.
+        assert!(calls.into_inner() > 5);
+        let elapsed = started.elapsed();
+        assert!(elapsed > Duration::from_secs(300) && elapsed <= Duration::from_secs(361));
+        // `429` is not in `["5XX"]`.
+        let calls = AtomicU32::new(0);
+        let _: Result<()> = policy
+            .run(|| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                async { Err(status(429)()) }
+            })
+            .await;
+        assert_eq!(calls.into_inner(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mistral_embeddings_wait_thirty_seconds_between_five_attempts() {
+        let policy = RetryPolicy::mistral_embeddings();
+        let busy = || Error::Provider {
+            provider: "p".into(),
+            status: Some(429),
+            message: "x".into(),
+            retryable: true,
+            retry_after: Some(Duration::from_secs(1)),
+        };
+        let calls = AtomicU32::new(0);
+        let started = tokio::time::Instant::now();
+        let _: Result<()> = policy
+            .run(|| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                async { Err(busy()) }
+            })
+            .await;
+        assert_eq!(calls.into_inner(), 5);
+        // `Retry-After` is not read by tenacity.
+        assert_eq!(started.elapsed(), Duration::from_secs(120));
+        let calls = AtomicU32::new(0);
+        let _: Result<()> = policy
+            .run(|| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                async { Err(Error::Transport { message: "reset".into(), retryable: true }) }
+            })
+            .await;
+        assert_eq!(calls.into_inner(), 1);
+    }
+
+    #[test]
+    fn botocore_legacy_retries_what_its_policies_name() {
+        let policy = RetryPolicy::botocore_legacy();
+        let error = |status, message: &str| Error::Provider {
+            provider: "bedrock".into(),
+            status: Some(status),
+            message: message.into(),
+            retryable: true,
+            retry_after: None,
+        };
+        let retried = |e: &Error| policy.retry_on.accepts(e);
+        assert!(retried(&error(429, "ThrottlingException: {}")));
+        assert!(retried(&error(503, "x")));
+        assert!(retried(&error(400, "ThrottlingException: {}")));
+        assert!(!retried(&error(400, "ValidationException: {}")));
+        assert!(!retried(&error(501, "x")));
+        assert!(retried(&Error::Transport { message: "reset".into(), retryable: false }));
+        for n in 0..4 {
+            assert!(policy.delay(n) <= Duration::from_secs(1 << n));
+        }
     }
 }

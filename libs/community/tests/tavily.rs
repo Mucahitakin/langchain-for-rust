@@ -88,3 +88,85 @@ async fn errors_do_not_leak_the_key() {
     assert!(!error.contains(KEY), "{error}");
     assert!(retriever.retrieve("  ").await.is_err());
 }
+
+mod crawl_and_map {
+    use langchain_community::tools::{TavilyCategory, TavilyCrawl, TavilyMap};
+    use langchain_core::{SecretString, Tool};
+    use wiremock::matchers::body_json;
+
+    use super::*;
+
+    fn key() -> SecretString {
+        SecretString::new(KEY)
+    }
+
+    #[tokio::test]
+    async fn crawl_sends_given_arguments_and_tool_options_win() {
+        let server = MockServer::start().await;
+        let reply = json!({"base_url": "https://a.dev", "results": [{"url": "https://a.dev/x",
+            "raw_content": "x"}], "response_time": 1.0});
+        Mock::given(method("POST"))
+            .and(path("/crawl"))
+            .and(header("authorization", format!("Bearer {KEY}").as_str()))
+            .and(header("x-client-source", "langchain-tavily"))
+            .and(body_json(json!({
+                "url": "https://a.dev", "max_depth": 3, "instructions": "SDK docs",
+                "categories": ["Documentation"], "format": "text", "chunks_per_source": 2,
+                "custom": 1
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&reply))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tool = TavilyCrawl::with_config(&key(), config(&server))
+            .unwrap()
+            .with_max_depth(3)
+            .with_format("text")
+            .with_chunks_per_source(2)
+            .with_categories(vec![TavilyCategory::Documentation]);
+        let got = tool
+            .call(json!({"url": "https://a.dev", "max_depth": 1, "instructions": "SDK docs",
+                "categories": ["Blogs"], "custom": 1}))
+            .await
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&got).unwrap(), reply);
+
+        let forbidden = tool.call(json!({"url": "https://a.dev", "format": "text"})).await.unwrap();
+        assert_eq!(
+            forbidden,
+            "{'error': ValueError(\"The parameter 'format' can only be set during \
+             instantiation, not during invocation. Please set it when creating the TavilyCrawl \
+             instance.\")}"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_results_answer_with_suggestions() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+            .mount(&server)
+            .await;
+        let crawl = TavilyCrawl::with_config(&key(), config(&server)).unwrap();
+        let got = crawl
+            .call(json!({"url": "u", "instructions": "x", "exclude_paths": ["/a"]}))
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            "No crawl results found for 'u'. Suggestions: Try more consice instructions, Remove \
+             exclude_paths argument. Try modifying your crawl parameters with one of these \
+             approaches."
+        );
+        let map = TavilyMap::with_config(&key(), config(&server)).unwrap();
+        let got = map.call(json!({"url": "u", "instructions": "x"})).await.unwrap();
+        assert!(got.contains("Suggestions: Try a more consice instructions."), "{got}");
+        assert_eq!(map.definition().name, "tavily_map");
+        assert!(
+            map.call(json!({"url": "u", "include_usage": true}))
+                .await
+                .unwrap()
+                .contains("creating the TavilyMap instance")
+        );
+    }
+}

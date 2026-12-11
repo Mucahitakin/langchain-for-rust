@@ -30,6 +30,8 @@ const PATH: &str = "/chat";
 
 const COMPAT: Compatibility = Compatibility {
     provider: PROVIDER,
+    // `_convert_message_to_dict` writes `str(tool["args"])`.
+    tool_call_arguments: langchain_openai::ToolCallArguments::PythonStr,
     legacy_max_tokens: true,
     native_structured_output: false,
     message_names: false,

@@ -1,23 +1,27 @@
 //! An open connection to one server.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use langchain_core::{Error, Message, Result, SecretString};
 use rmcp::model::{
-    CallToolRequest, CallToolResult, CancelledNotificationParam, ClientCapabilities, ClientConfig,
-    ClientRequest, ContentBlock, GetPromptRequestParams, GetPromptResult, Implementation,
-    PaginatedRequestParams, ProgressToken, Prompt, PromptMessage, ProtocolVersion,
-    ReadResourceRequestParams, RequestId, Resource, Role, ServerPeerInfo, ServerResult,
+    CallToolRequest, CallToolRequestParams, CallToolResponse, CallToolResult,
+    CancelledNotificationParam, ClientCapabilities, ClientConfig, ClientRequest, ContentBlock,
+    DiscoverResult, GetPromptRequestParams, GetPromptResult, Implementation, InputResponses,
+    ListToolsRequest, ListToolsResult, PaginatedRequestParams, ProgressToken, Prompt,
+    PromptMessage, ProtocolVersion, ReadResourceRequestParams, RequestId, RequestMetaObject,
+    Resource, Role, ServerCapabilities, ServerPeerInfo, ServerResult,
 };
-use rmcp::service::{Peer, PeerRequestOptions, RunningService};
-use rmcp::{RoleClient, ServiceExt};
+use rmcp::service::{ClientInitializeError, Peer, PeerRequestOptions, RunningService};
+use rmcp::{ClientCacheConfig, ClientServiceExt, RoleClient};
 use serde_json::{Map, Value};
 
+use crate::cache::ResponseCache;
 use crate::callbacks::{
     CallbackContext, Callbacks, Handler, ProgressCallback, SharedRoutes, add_route, finish_route,
 };
-use crate::config::{Connection, McpAuth, McpLimits};
+use crate::config::{AuthChallenge, ConnectMode, Connection, McpAuth, McpLimits};
 use crate::convert::{redact, resource_text, service_error, truncate};
 use crate::resource::McpBlob;
 use crate::stdio::{self, ServerProcess, StderrTail};
@@ -45,11 +49,12 @@ struct Inner {
     // Declared before `service`: a server that ends when its input closes
     // could otherwise leave the programs it started behind.
     process: Mutex<Option<ServerProcess>>,
-    service: tokio::sync::Mutex<Option<RunningService<RoleClient, Handler>>>,
+    service: tokio::sync::RwLock<Option<RunningService<RoleClient, Handler>>>,
     routes: SharedRoutes,
     stderr: Option<StderrTail>,
     secrets: Vec<SecretString>,
     limits: McpLimits,
+    client_config: ClientConfig,
 }
 
 impl std::fmt::Debug for McpSession {
@@ -88,7 +93,19 @@ impl McpSession {
         callbacks: Callbacks,
         tool_name: Option<&str>,
     ) -> Result<Self> {
-        let name = name.into();
+        Self::open(name.into(), connection, limits, callbacks, tool_name, None).await
+    }
+
+    /// Opens a session whose list-changed notifications evict entries of
+    /// `cache`, the response cache of a FastMCP client.
+    pub(crate) async fn open(
+        name: String,
+        connection: &Connection,
+        limits: McpLimits,
+        callbacks: Callbacks,
+        tool_name: Option<&str>,
+        cache: Option<Arc<ResponseCache>>,
+    ) -> Result<Self> {
         let options = connection.session_kwargs();
         let mut limits = limits;
         if let Some(timeout) = options.read_timeout {
@@ -101,13 +118,30 @@ impl McpSession {
         .with_protocol_version(PROTOCOL_VERSION);
         let mut context = CallbackContext::new(name.clone());
         context.tool_name = tool_name.map(str::to_owned);
-        let info = Handler::new(config, callbacks, options, context);
-        let routes = std::sync::Arc::clone(&info.routes);
+        // FastMCP treats `"auto"` as `"legacy"` on a transport that cannot
+        // serve the modern era (`legacy_only`), the SSE transport.
+        let mode = match (&options.mode, connection) {
+            (ConnectMode::Auto, Connection::Sse(_)) => ConnectMode::Legacy,
+            (mode, _) => mode.clone(),
+        };
+        let handler = || {
+            let mut handler =
+                Handler::new(config.clone(), callbacks.clone(), options, context.clone());
+            handler.cache.clone_from(&cache);
+            handler
+        };
+        let info = handler();
+        // Over Streamable HTTP, a refusal of a later request is answered by
+        // the credential provider once the session is open.
+        let armed = Arc::new(AtomicBool::new(false));
+        let client_config = info.info.clone();
+        let mut routes = std::sync::Arc::clone(&info.routes);
         let (service, process, stderr, secrets) = match connection {
             Connection::Stdio(stdio) => {
                 let (process, transport, tail) =
                     stdio::spawn(stdio, limits.max_message_bytes, limits.max_stderr_bytes)?;
-                let started = tokio::time::timeout(limits.startup_timeout, info.serve(transport));
+                let started =
+                    tokio::time::timeout(limits.startup_timeout, start(info, transport, &mode));
                 match started.await {
                     Ok(Ok(service)) => (service, Some(process), Some(tail), Vec::new()),
                     failed => {
@@ -121,27 +155,59 @@ impl McpSession {
                 }
             }
             remote => {
-                let started = open_remote(&name, info, remote, &limits);
-                match tokio::time::timeout(limits.startup_timeout, started).await {
-                    Ok(Ok((service, secrets))) => (service, None, None, secrets),
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => {
-                        let reason = format!("no answer within {:?}", limits.startup_timeout);
-                        return Err(startup_error(&name, &reason, None));
+                let mut info = Some(info);
+                let mut retried = false;
+                loop {
+                    let attempt = match info.take() {
+                        Some(info) => info,
+                        None => {
+                            let info = handler();
+                            routes = std::sync::Arc::clone(&info.routes);
+                            info
+                        }
+                    };
+                    let started = open_remote(&name, attempt, remote, &limits, &mode, &armed);
+                    match tokio::time::timeout(limits.startup_timeout, started).await {
+                        Ok(Ok(Opened::Service(service, secrets))) => {
+                            armed.store(true, Ordering::Release);
+                            break (service, None, None, secrets);
+                        }
+                        Ok(Ok(Opened::Unauthorized(challenge, error))) => {
+                            // The authorization flow may wait for a person, so
+                            // it is not bounded by the startup deadline.
+                            let auth = remote_auth(remote);
+                            let renewed = match auth {
+                                Some(auth) if !retried => auth.on_unauthorized(&challenge).await?,
+                                _ => false,
+                            };
+                            if !renewed {
+                                return Err(error);
+                            }
+                            retried = true;
+                        }
+                        Ok(Err(e)) => return Err(e),
+                        Err(_) => {
+                            let reason = format!("no answer within {:?}", limits.startup_timeout);
+                            return Err(startup_error(&name, &reason, None));
+                        }
                     }
                 }
             }
         };
+        // The response cache of a FastMCP client replaces `rmcp`'s own; the
+        // MCP SDK's `ClientSession` caches nothing by default.
+        service.peer().set_response_cache_config(ClientCacheConfig::disabled()).await;
         let session = Self {
             inner: Arc::new(Inner {
                 name,
                 peer: service.peer().clone(),
                 process: Mutex::new(process),
-                service: tokio::sync::Mutex::new(Some(service)),
+                service: tokio::sync::RwLock::new(Some(service)),
                 routes,
                 stderr,
                 secrets,
                 limits,
+                client_config,
             }),
         };
         let version = session.inner.peer.peer_info().map(|info| info.protocol_version.clone());
@@ -178,15 +244,17 @@ impl McpSession {
         &self.inner.peer
     }
 
-    /// Lists the tools, reading at most [`McpLimits::max_pages`] pages and
-    /// accepting at most [`McpLimits::max_tools`] tools.
+    /// Lists the tools as `langchain-mcp-adapters`' `_list_all_tools` does:
+    /// page after page until a page without a cursor (an empty cursor ends
+    /// too), failing after [`McpLimits::max_pages`] pages (Python's 1000
+    /// iterations) or beyond [`McpLimits::max_tools`] tools (no bound by
+    /// default).
     pub async fn list_tools(&self) -> Result<Vec<rmcp::model::Tool>> {
         let limits = self.inner.limits;
         let mut tools = Vec::new();
         let mut cursor = None;
         for _ in 0..limits.max_pages {
-            let params = PaginatedRequestParams::default().with_cursor(cursor);
-            let page = self.bounded(self.inner.peer.list_tools(Some(params))).await?;
+            let page = self.list_tools_page(cursor).await?;
             tools.extend(page.tools);
             if tools.len() > limits.max_tools {
                 return Err(Error::LimitExceeded(format!(
@@ -194,15 +262,33 @@ impl McpSession {
                     self.inner.name, limits.max_tools
                 )));
             }
-            match page.next_cursor {
+            match page.next_cursor.filter(|next| !next.is_empty()) {
                 Some(next) => cursor = Some(next),
                 None => return Ok(tools),
             }
         }
         Err(Error::LimitExceeded(format!(
-            "MCP server `{}` sent more than {} pages of tools",
-            self.inner.name, limits.max_pages
+            "Reached max of {} iterations while listing tools.",
+            limits.max_pages
         )))
+    }
+
+    /// Sends one `tools/list` for the page at `cursor`, bypassing every
+    /// cache.
+    pub async fn list_tools_page(&self, cursor: Option<String>) -> Result<ListToolsResult> {
+        let params = PaginatedRequestParams::default().with_cursor(cursor);
+        let request = ClientRequest::ListToolsRequest(ListToolsRequest {
+            method: Default::default(),
+            params: Some(params),
+            extensions: Default::default(),
+        });
+        self.bounded(async {
+            match self.inner.peer.send_request(request).await? {
+                ServerResult::ListToolsResult(page) => Ok(page),
+                _ => Err(rmcp::ServiceError::UnexpectedResponse),
+            }
+        })
+        .await
     }
 
     /// The tools of this server as agent tools; see [`load_mcp_tools`](crate::load_mcp_tools).
@@ -215,6 +301,88 @@ impl McpSession {
     /// `InitializeResult` from `get_server_info`.
     pub fn server_info(&self) -> Option<Arc<ServerPeerInfo>> {
         self.inner.peer.peer_info()
+    }
+
+    /// The protocol version negotiated with the server, FastMCP's
+    /// `Client.protocol_version`.
+    pub fn protocol_version(&self) -> Option<ProtocolVersion> {
+        self.inner.peer.peer_info().map(|info| info.protocol_version.clone())
+    }
+
+    /// Whether the session speaks a modern protocol version (`2026-07-28`
+    /// or newer, started with `server/discover`), the era in which a server
+    /// may answer a tool call with an `InputRequiredResult`; Python's
+    /// `is_version_at_least(version, LATEST_MODERN_VERSION)`.
+    pub fn is_modern(&self) -> bool {
+        self.protocol_version().is_some_and(|version| !version.has_initialize())
+    }
+
+    /// Asks the server for its versions and capabilities with
+    /// `server/discover`.
+    pub async fn discover(&self) -> Result<DiscoverResult> {
+        let version = self.protocol_version().unwrap_or(ProtocolVersion::LATEST);
+        let config = &self.inner.client_config;
+        let meta = RequestMetaObject::with_client_context(
+            version,
+            config.client_info.clone(),
+            config.capabilities.clone(),
+        );
+        self.bounded(self.inner.peer.discover(meta)).await
+    }
+
+    /// Sends one `tools/call` and returns what the server answered: the
+    /// result, or an `InputRequiredResult` asking for input first, like the
+    /// MCP SDK's `ClientSession.call_tool(..., allow_input_required=True)`.
+    /// `input_responses` and `request_state` answer a previous
+    /// `InputRequiredResult`; the state is echoed verbatim.
+    ///
+    /// The error is `rmcp`'s, so that a caller can tell a JSON-RPC error by
+    /// its code; a request without an answer within
+    /// [`McpLimits::call_timeout`] is [`rmcp::ServiceError::Timeout`].
+    pub async fn call_tool_once(
+        &self,
+        name: &str,
+        arguments: Option<Map<String, Value>>,
+        input_responses: Option<InputResponses>,
+        request_state: Option<String>,
+    ) -> std::result::Result<CallToolResponse, rmcp::ServiceError> {
+        let mut params = CallToolRequestParams::new(name.to_owned());
+        params.arguments = arguments;
+        params.input_responses = input_responses;
+        params.request_state = request_state;
+        let timeout = self.inner.limits.call_timeout;
+        match tokio::time::timeout(timeout, self.inner.peer.call_tool_once(params)).await {
+            Ok(result) => result,
+            Err(_) => Err(rmcp::ServiceError::Timeout { timeout }),
+        }
+    }
+
+    /// Calls a tool and answers every `InputRequiredResult` of a modern
+    /// server through the session's callbacks (elicitation, sampling,
+    /// roots) until the result, as FastMCP's `call_tool` drives the MCP
+    /// SDK's input-required loop. The error is `rmcp`'s, as for
+    /// [`call_tool_once`](Self::call_tool_once).
+    pub async fn call_tool_driven(
+        &self,
+        name: &str,
+        arguments: Option<Map<String, Value>>,
+    ) -> std::result::Result<CallToolResult, rmcp::ServiceError> {
+        let mut params = CallToolRequestParams::new(name.to_owned());
+        params.arguments = arguments;
+        let timeout = self.inner.limits.call_timeout;
+        let service = self.inner.service.read().await;
+        let Some(service) = service.as_ref() else {
+            return Err(rmcp::ServiceError::TransportClosed);
+        };
+        match tokio::time::timeout(timeout, service.call_tool(params)).await {
+            Ok(result) => result,
+            Err(_) => Err(rmcp::ServiceError::Timeout { timeout }),
+        }
+    }
+
+    /// Removes credentials of this session from `text`.
+    pub fn redact(&self, text: &str) -> String {
+        redact(text, &self.inner.secrets)
     }
 
     /// Calls a tool by its name on the server and returns its result as the
@@ -381,7 +549,7 @@ impl McpSession {
         if let Some(process) = process {
             process.kill();
         }
-        if let Some(service) = self.inner.service.lock().await.take() {
+        if let Some(service) = self.inner.service.write().await.take() {
             let _ = tokio::time::timeout(self.inner.limits.call_timeout, service.cancel()).await;
         }
     }
@@ -427,18 +595,90 @@ impl Drop for CallGuard<'_> {
     }
 }
 
-/// Connects to a server over the network and completes the handshake;
-/// returns the session and the secrets to keep out of error text.
+/// What an attempt to open a remote session gave.
+enum Opened {
+    /// The session and the secrets to keep out of error text.
+    Service(RunningService<RoleClient, Handler>, Vec<SecretString>),
+    /// The server refused the credentials; the error to report if they
+    /// cannot be renewed.
+    Unauthorized(AuthChallenge, Error),
+}
+
+fn remote_auth(connection: &Connection) -> Option<&Arc<dyn McpAuth>> {
+    match connection {
+        Connection::StreamableHttp(http) => http.auth.as_ref(),
+        Connection::Sse(sse) => sse.auth.as_ref(),
+        _ => None,
+    }
+}
+
+fn remote_url(connection: &Connection) -> &str {
+    match connection {
+        Connection::StreamableHttp(http) => &http.url,
+        Connection::Sse(sse) => &sse.url,
+        Connection::Websocket(ws) => &ws.url,
+        Connection::Stdio(_) => "",
+    }
+}
+
+/// The HTTP status and `WWW-Authenticate` of a refused handshake.
+fn auth_failure(error: &ClientInitializeError) -> Option<(u16, String)> {
+    use rmcp::transport::streamable_http_client::{AuthRequiredError, InsufficientScopeError};
+    let inner = match error {
+        ClientInitializeError::TransportError { error, .. } => error.error.as_ref(),
+        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
+            return auth_failure(fallback);
+        }
+        _ => return None,
+    };
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(inner);
+    while let Some(current) = source {
+        if let Some(required) = current.downcast_ref::<AuthRequiredError>() {
+            return Some((401, required.www_authenticate_header.clone()));
+        }
+        if let Some(scope) = current.downcast_ref::<InsufficientScopeError>() {
+            return Some((403, scope.www_authenticate_header.clone()));
+        }
+        source = current.source();
+    }
+    None
+}
+
+/// Starts the session on `transport` as `mode` says. A pinned modern
+/// version sends nothing: as FastMCP's `session.adopt(_synthesize_discover(mode))`,
+/// the session adopts that version with empty server capabilities.
+#[allow(clippy::result_large_err)]
+async fn start<T, E, A>(
+    handler: Handler,
+    transport: T,
+    mode: &ConnectMode,
+) -> std::result::Result<RunningService<RoleClient, Handler>, ClientInitializeError>
+where
+    T: rmcp::transport::IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    match mode {
+        ConnectMode::Version(version) => {
+            let info = ServerPeerInfo::new(version.clone(), ServerCapabilities::default());
+            Ok(rmcp::service::serve_directly(handler, transport, Some(info)))
+        }
+        mode => handler.serve_with_lifecycle(transport, mode.lifecycle()).await,
+    }
+}
+/// Connects to a server over the network and completes the handshake.
 async fn open_remote(
     name: &str,
     info: Handler,
     connection: &Connection,
     limits: &McpLimits,
-) -> Result<(RunningService<RoleClient, Handler>, Vec<SecretString>)> {
+    mode: &ConnectMode,
+    armed: &Arc<AtomicBool>,
+) -> Result<Opened> {
     let auth_of = async |auth: Option<&Arc<dyn McpAuth>>| match auth {
         Some(auth) => auth.headers().await,
         None => Ok(BTreeMap::new()),
     };
+
     let (started, secrets) = match connection {
         Connection::Stdio(_) => {
             return Err(Error::Config("a stdio server is not reached over the network".into()));
@@ -446,8 +686,8 @@ async fn open_remote(
         Connection::StreamableHttp(connection) => {
             let auth = auth_of(connection.auth.as_ref()).await?;
             let secrets = http::secrets(connection.secret_headers.values().chain(auth.values()));
-            let transport = http::transport(connection, &auth, limits)?;
-            (info.serve(transport).await, secrets)
+            let transport = http::transport(connection, &auth, limits, Arc::clone(armed))?;
+            (start(info, transport, mode).await, secrets)
         }
         Connection::Sse(connection) => {
             let auth = auth_of(connection.auth.as_ref()).await?;
@@ -457,7 +697,7 @@ async fn open_remote(
                 Err(e @ Error::Config(_)) => return Err(e),
                 Err(e) => return Err(startup_error(name, &redact(&e.to_string(), &secrets), None)),
             };
-            (info.serve(transport).await, secrets)
+            (start(info, transport, mode).await, secrets)
         }
         #[cfg(feature = "websocket")]
         Connection::Websocket(connection) => {
@@ -466,7 +706,7 @@ async fn open_remote(
                 Err(e @ Error::Config(_)) => return Err(e),
                 Err(e) => return Err(startup_error(name, &redact(&e.to_string(), &[]), None)),
             };
-            (info.serve(transport).await, Vec::new())
+            (start(info, transport, mode).await, Vec::new())
         }
         #[cfg(not(feature = "websocket"))]
         Connection::Websocket(_) => {
@@ -477,8 +717,46 @@ async fn open_remote(
         }
     };
     match started {
-        Ok(service) => Ok((service, secrets)),
-        Err(e) => Err(startup_error(name, &redact(&e.to_string(), &secrets), None)),
+        Ok(service) => Ok(Opened::Service(service, secrets)),
+        Err(e) => {
+            let error = startup_error(name, &redact(&e.to_string(), &secrets), None);
+            match auth_failure(&e) {
+                Some((status, www_authenticate)) => {
+                    let challenge = AuthChallenge {
+                        server_url: remote_url(connection).to_owned(),
+                        status,
+                        www_authenticate,
+                    };
+                    Ok(Opened::Unauthorized(challenge, error))
+                }
+                None => Err(error),
+            }
+        }
+    }
+}
+
+/// How a listing reads the client-side response cache (SEP-2549), the MCP
+/// SDK's `CacheMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CacheMode {
+    /// Serves a cached listing while it is within the server's TTL hint,
+    /// `"use"`.
+    #[default]
+    Use,
+    /// Asks the server and repopulates the cache, `"refresh"`.
+    Refresh,
+    /// Skips the cache entirely, `"bypass"`.
+    Bypass,
+}
+
+impl CacheMode {
+    /// The wire spelling: `use`, `refresh` or `bypass`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Use => "use",
+            Self::Refresh => "refresh",
+            Self::Bypass => "bypass",
+        }
     }
 }
 

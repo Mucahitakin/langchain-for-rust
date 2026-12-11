@@ -166,7 +166,8 @@ async fn send_media(blocks: Vec<ContentBlock>) -> (Value, Value) {
                      "message": {"role": "assistant", "content": "ok"}}]
     })))
     .await;
-    let call = ToolCall { id: "c1".into(), name: "t".into(), args: json!({}) };
+    let call =
+        ToolCall { extras: Default::default(), id: "c1".into(), name: "t".into(), args: json!({}) };
     let ai = Message::Ai(AiMessage {
         content: vec![ContentBlock::ToolCall(call)],
         ..AiMessage::default()

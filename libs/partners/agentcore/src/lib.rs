@@ -24,7 +24,6 @@
 //! [`CredentialChain`].
 
 mod client;
-mod credentials;
 pub mod eventstream;
 mod provider;
 mod sandbox;
@@ -33,8 +32,8 @@ mod util;
 pub use client::{
     ClientError, CodeInterpreter, StreamEvent, client_error, data_plane_endpoint, user_agent,
 };
-pub use credentials::{ChainSigner, CredentialChain, ResolvedCredentials};
 pub use deepagents::backends::SandboxBackend;
+pub use langchain_aws::credentials::{ChainSigner, CredentialChain, ResolvedCredentials};
 pub use langchain_http::HttpConfig;
 pub use langchain_http::aws_sigv4::AwsCredentials;
 pub use provider::{AgentCoreProvider, EnvLookup};

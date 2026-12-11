@@ -33,7 +33,7 @@ struct WireResponse {
 impl OllamaEmbeddings {
     /// Creates embeddings served on this machine's default port.
     pub fn new(model: impl Into<String>) -> Result<Self> {
-        Self::with_config(model, HttpConfig::new(BASE_URL))
+        Self::with_config(model, crate::http_config(BASE_URL))
     }
 
     /// Creates embeddings with a custom endpoint or limits.

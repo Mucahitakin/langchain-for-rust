@@ -54,7 +54,12 @@ fn with_id(mut message: Message, id: &str) -> Message {
 
 fn tool_call(id: &str, name: &str, args: Value) -> Message {
     Message::Ai(AiMessage {
-        content: vec![ContentBlock::ToolCall(ToolCall { id: id.into(), name: name.into(), args })],
+        content: vec![ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
+            id: id.into(),
+            name: name.into(),
+            args,
+        })],
         ..Default::default()
     })
 }

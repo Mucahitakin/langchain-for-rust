@@ -25,7 +25,12 @@ fn fake(replies: Vec<Result<AiMessage>>) -> Arc<FakeChatModel> {
 }
 
 fn call(id: &str, name: &str, args: Value) -> Result<AiMessage> {
-    let call = ContentBlock::ToolCall(ToolCall { id: id.into(), name: name.into(), args });
+    let call = ContentBlock::ToolCall(ToolCall {
+        extras: Default::default(),
+        id: id.into(),
+        name: name.into(),
+        args,
+    });
     Ok(AiMessage {
         content: vec![call],
         stop_reason: Some(StopReason::ToolUse),

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::content::{Annotation, ReasoningContent};
+use super::content::{Annotation, ReasoningContent, ToolCall};
 use super::{AiMessage, ContentBlock, StopReason, Usage};
 use crate::utils::merge_dicts;
 use crate::{Error, Result};
@@ -166,6 +166,7 @@ enum Partial {
         id: String,
         name: String,
         args: String,
+        extras: Map<String, Value>,
     },
     Done(ContentBlock),
 }
@@ -233,8 +234,9 @@ impl MessageAccumulator {
                         id: String::new(),
                         name: String::new(),
                         args: String::new(),
+                        extras: Map::new(),
                     });
-                    let Partial::ToolCall { id: i, name: n, args: a } = entry else {
+                    let Partial::ToolCall { id: i, name: n, args: a, .. } = entry else {
                         return Err(conflict(index));
                     };
                     if let Some(id) = id.filter(|v| !v.is_empty()) {
@@ -286,8 +288,16 @@ impl MessageAccumulator {
                 Partial::Reasoning { reasoning, id, index, extras } => {
                     ContentBlock::Reasoning(ReasoningContent { id, index, reasoning, extras })
                 }
-                Partial::ToolCall { id, name, args } => {
-                    ContentBlock::tool_call_from_raw(id, name, args)
+                Partial::ToolCall { id, name, args, extras } => {
+                    match ContentBlock::tool_call_from_raw(id, name, args) {
+                        ContentBlock::ToolCall(call) => {
+                            ContentBlock::ToolCall(ToolCall { extras, ..call })
+                        }
+                        ContentBlock::InvalidToolCall { id, name, args, error, index, .. } => {
+                            ContentBlock::InvalidToolCall { id, name, args, error, index, extras }
+                        }
+                        other => other,
+                    }
                 }
                 Partial::Done(block) => block,
             })
@@ -359,6 +369,12 @@ impl MessageAccumulator {
                 merge_index(at, more.index)?;
                 merge_dicts(extras, more.extras)?;
                 self.grow(grown)?;
+            }
+            // A tool call block at the index of a streamed tool call adds
+            // its `extras` (merged as Python's `merge_dicts` merges a
+            // tool call chunk's), such as an item id.
+            (Some(Partial::ToolCall { extras, .. }), ContentBlock::ToolCall(more)) => {
+                merge_dicts(extras, more.extras)?;
             }
             (Some(_), _) => return Err(conflict(index)),
         }
@@ -459,6 +475,23 @@ mod tests {
         let calls: Vec<_> = m.tool_calls().collect();
         assert_eq!((calls[0].id.as_str(), &calls[0].args), ("a", &json!({})));
         assert_eq!((calls[1].id.as_str(), &calls[1].args), ("b", &json!({"x": 1})));
+    }
+
+    #[test]
+    fn tool_call_blocks_add_extras_to_streamed_calls() {
+        let mut acc = MessageAccumulator::default();
+        acc.push(tool(0, Some("a"), "{}")).unwrap();
+        let mut extras = Map::new();
+        extras.insert("item_id".into(), json!("fc_1"));
+        let block = ContentBlock::ToolCall(ToolCall { extras, ..ToolCall::default() });
+        let chunk = AiMessageChunk {
+            deltas: vec![ContentDelta::Block { index: 0, block }],
+            ..Default::default()
+        };
+        acc.push(chunk).unwrap();
+        let m = acc.finish();
+        let call = m.tool_calls().next().unwrap();
+        assert_eq!((call.id.as_str(), &call.extras["item_id"]), ("a", &json!("fc_1")));
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub use langchain_openai::HttpConfig;
 use std::borrow::Cow;
 
 use langchain_openai::Compatibility;
+use sha2::{Digest, Sha256};
 
 const API_KEY_VARIABLE: &str = "MISTRAL_API_KEY";
 const BASE_URL: &str = "https://api.mistral.ai/v1";
@@ -54,29 +55,54 @@ const COMPAT: Compatibility = Compatibility {
     // Its LangChain integration converts v1 content itself and sends no
     // refusal parts.
     refusal_parts: false,
+    // `_convert_message_to_mistral_chat_message`: tool calls without a
+    // type, arguments from `json.dumps(args, ensure_ascii=False)` (the
+    // default), `""` as the content of a message with tool calls, and
+    // `prefix` passed on.
+    assistant_tool_call_type: false,
+    omit_empty_tool_call_ids: true,
+    empty_content_with_tool_calls: true,
+    assistant_kwargs: &["prefix"],
+    // Magistral's `thinking` and citations' `reference` chunks.
+    typed_content_lists: true,
+    // `completion_with_retry` always sets `stream`.
+    explicit_stream_false: true,
     ..Compatibility::openai()
 };
 
-/// Mistral accepts only ids of 9 ASCII letters and digits. Ids it wrote itself
-/// already are; others (for example after falling back from another provider)
-/// are hashed, so a call and its result still map to the same id.
+/// `_convert_tool_call_id_to_mistral_compatible`: Mistral accepts only ids
+/// of 9 ASCII letters and digits. Others (for example after falling back from
+/// another provider) become the first 9 base-62 digits of their SHA-256, so a
+/// call and its result still map to the same id, the one LangChain sends.
 fn tool_call_id(id: &str) -> Cow<'_, str> {
-    if id.len() == TOOL_CALL_ID_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    // `re.match(r"^[a-zA-Z0-9]{9}$")`: `$` also matches before a final newline.
+    let body = id.strip_suffix('\n').unwrap_or(id);
+    if body.len() == TOOL_CALL_ID_LEN && body.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Cow::Borrowed(id);
     }
-    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    // FNV-1a, 64 bits: stable across runs and platforms, unlike `DefaultHasher`.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in id.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    const ALPHABET: &[u8; 62] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut number: Vec<u8> = Sha256::digest(id.as_bytes()).to_vec();
+    // Base-62 digits, least significant first, by long division.
+    let mut digits = Vec::new();
+    while number.iter().any(|&b| b != 0) {
+        let mut remainder = 0u32;
+        for byte in &mut number {
+            let value = (remainder << 8) | u32::from(*byte);
+            // `value / 62 < 256`, as `remainder < 62`.
+            *byte = u8::try_from(value / 62).unwrap_or(u8::MAX);
+            remainder = value % 62;
+        }
+        digits.push(ALPHABET[remainder as usize]);
     }
-    let mut mapped = String::with_capacity(TOOL_CALL_ID_LEN);
-    for _ in 0..TOOL_CALL_ID_LEN {
-        mapped.push(char::from(ALPHABET[(hash % 62) as usize]));
-        hash /= 62;
+    if digits.is_empty() {
+        digits.push(ALPHABET[0]);
     }
-    Cow::Owned(mapped)
+    let encoded: String = digits.iter().rev().map(|&b| char::from(b)).collect();
+    if encoded.len() >= TOOL_CALL_ID_LEN {
+        Cow::Owned(encoded[..TOOL_CALL_ID_LEN].to_owned())
+    } else {
+        Cow::Owned(format!("{encoded:0>9}"))
+    }
 }
 
 #[cfg(test)]
@@ -93,5 +119,11 @@ mod tests {
             assert_eq!(mapped, tool_call_id(foreign));
         }
         assert_ne!(tool_call_id("call_1"), tool_call_id("call_2"));
+        // The ids LangChain's `_convert_tool_call_id_to_mistral_compatible`
+        // gives (sha256, base 62, first 9 digits).
+        assert_eq!(tool_call_id("call_abc123"), "eyvxv1det");
+        assert_eq!(tool_call_id("toolu_01A"), "lw18Z8xDZ");
+        assert_eq!(tool_call_id(""), "RZwTDmWjE");
+        assert_eq!(tool_call_id("aB3dE6gH9\n"), "aB3dE6gH9\n");
     }
 }

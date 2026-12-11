@@ -1,0 +1,36 @@
+[package]
+name = "langchain-aws"
+description = "Amazon Bedrock chat models (Converse API) and embeddings."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.22"
+bytes.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+# CRC-32 of AWS event stream messages (ConverseStream).
+crc32fast = "1.5"
+futures.workspace = true
+langchain-core = { workspace = true, features = ["tiktoken"] }
+langchain-http = { workspace = true, features = ["aws-sigv4"] }
+serde.workspace = true
+serde_json.workspace = true
+# SSO cache file names.
+sha1 = "0.11"
+# Names of unnamed documents, as `hashlib.sha256` makes them.
+sha2 = "0.11"
+# Splits `credential_process` like Python's `shlex.split`.
+shlex = "2"
+tokio = { workspace = true, features = ["fs", "process", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock.workspace = true
+
+[lints]
+workspace = true

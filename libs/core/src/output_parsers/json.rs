@@ -37,10 +37,22 @@ impl std::fmt::Display for JsonError {
 }
 
 /// Python's `json.loads(text, strict=False)`: control characters are allowed
-/// inside strings.
-fn loads(text: &str) -> std::result::Result<Value, JsonError> {
-    let escaped = escape_control_characters(text);
-    serde_json::from_str(&escaped).map_err(|e| {
+/// inside strings, and `NaN`, `Infinity` and `-Infinity` are accepted.
+///
+/// A [`Value`] cannot hold a non-finite float, so those become `null`, the
+/// value pydantic's JSON mode (`ser_json_inf_nan="null"`) writes for them.
+pub fn loads(text: &str) -> std::result::Result<Value, JsonError> {
+    from_str(&escape_control_characters(text))
+}
+
+/// Python's `json.loads(text)` with its default `strict=True`: like
+/// [`loads`], but a raw control character inside a string is an error.
+pub fn loads_strict(text: &str) -> std::result::Result<Value, JsonError> {
+    from_str(text)
+}
+
+fn from_str(text: &str) -> std::result::Result<Value, JsonError> {
+    serde_json::from_str(&replace_non_finite(text)).map_err(|e| {
         let message = e.to_string();
         if message.starts_with("recursion limit exceeded") {
             JsonError::TooDeep(message)
@@ -74,6 +86,39 @@ fn escape_control_characters(text: &str) -> std::borrow::Cow<'_, str> {
             inside = true;
         }
         out.push(c);
+    }
+    out.into()
+}
+
+/// `NaN`, `Infinity` and `-Infinity` outside strings as `null`. Outside a
+/// string a letter is never valid JSON, so nothing valid changes.
+fn replace_non_finite(text: &str) -> std::borrow::Cow<'_, str> {
+    if !(text.contains("NaN") || text.contains("Infinity")) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let (mut inside, mut escaped) = (false, false);
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if inside {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                inside = false;
+            }
+        } else if c == '"' {
+            inside = true;
+        } else if let Some(token) =
+            ["NaN", "Infinity", "-Infinity"].into_iter().find(|t| rest.starts_with(t))
+        {
+            out.push_str("null");
+            rest = &rest[token.len()..];
+            continue;
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
     }
     out.into()
 }
@@ -251,8 +296,8 @@ pub(crate) fn reduced_schema_text<T: JsonSchema>() -> String {
 /// The value is then deserialized into `T`; with the default
 /// [`Value`] the result is exactly Python's.
 ///
-/// Differences from Python: `NaN` and `Infinity` are not accepted, integers
-/// beyond 64 bits become floats, and documents nested deeper than 128 levels
+/// Differences from Python: `NaN`, `Infinity` and `-Infinity` become
+/// `null` (see [`loads`]), integers beyond 64 bits become floats, and documents nested deeper than 128 levels
 /// fail (Python's limit is about 1000).
 #[derive(Debug)]
 pub struct JsonOutputParser<T = Value> {
@@ -445,6 +490,19 @@ mod tests {
         assert!(parse_partial_json("nope").is_err());
         let action = "{\"action\": \"x\", \"action_input\": \"line1\nline2\"}";
         assert_eq!(parse_json_markdown(action).unwrap()["action_input"], "line1\nline2");
+    }
+
+    #[test]
+    fn loads_accepts_non_finite_numbers_as_python_does() {
+        assert_eq!(
+            loads(r#"{"a": NaN, "b": [Infinity, -Infinity], "c": "NaN -Infinity"}"#).unwrap(),
+            serde_json::json!({"a": null, "b": [null, null], "c": "NaN -Infinity"})
+        );
+        assert_eq!(loads("NaN").unwrap(), Value::Null);
+        assert!(loads("NaNa").is_err());
+        assert_eq!(loads_strict("[NaN]").unwrap(), serde_json::json!([null]));
+        assert!(loads_strict("\"a\nb\"").is_err());
+        assert_eq!(loads("\"a\nb\"").unwrap(), serde_json::json!("a\nb"));
     }
 
     #[test]

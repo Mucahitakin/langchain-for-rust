@@ -774,9 +774,12 @@ fn id_of(raw: &Value) -> String {
 /// A tool call block from a name and arguments that may be JSON text.
 fn call_block(id: String, name: String, args: Value) -> ContentBlock {
     match args {
-        Value::Object(_) => ContentBlock::ToolCall(ToolCall { id, name, args }),
+        Value::Object(_) => {
+            ContentBlock::ToolCall(ToolCall { extras: Default::default(), id, name, args })
+        }
         Value::String(text) => ContentBlock::tool_call_from_raw(id, name, text),
         other => ContentBlock::InvalidToolCall {
+            extras: Default::default(),
             id,
             name,
             args: other.to_string(),
@@ -1011,6 +1014,7 @@ fn apply_forced_tool_call(message: &mut AiMessage, tool: Option<&str>) {
         return;
     }
     message.content = vec![ContentBlock::ToolCall(ToolCall {
+        extras: Default::default(),
         id: format!("call_{}", uuid4()),
         name: tool.to_owned(),
         args,

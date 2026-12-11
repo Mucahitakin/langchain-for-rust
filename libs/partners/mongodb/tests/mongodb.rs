@@ -36,11 +36,15 @@ async fn store(uri: &SecretString) -> MongoDBAtlasVectorSearch {
     .unwrap()
 }
 
-fn nanos_suffix() -> u64 {
-    std::time::SystemTime::now()
+/// A suffix no other store of this run shares: tests start in parallel,
+/// and the clock alone can give two of them the same value.
+fn nanos_suffix() -> String {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    format!("{nanos}_{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
 }
 
 #[tokio::test]
@@ -89,8 +93,11 @@ async fn searches_once_the_index_is_ready() {
     };
     assert_eq!(hits.len(), 2, "only English documents pass the pre-filter");
     assert!(hits.iter().all(|h| h.document.metadata["lang"] == "en"));
-    assert_eq!(hits[0].document.id.as_deref(), Some("1"));
     assert!(hits[0].score >= hits[1].score);
+    // With 4-dimensional hash embeddings "alpha" and "alpha beta" may tie,
+    // so the exact match only has to share the top score.
+    let exact = hits.iter().find(|h| h.document.id.as_deref() == Some("1")).unwrap();
+    assert!((exact.score - hits[0].score).abs() < 1e-6);
     let picked = store.max_marginal_relevance_search("alpha", 1, 2, 0.5, None).await.unwrap();
     assert_eq!(picked.len(), 1);
     store.collection().drop().await.unwrap();

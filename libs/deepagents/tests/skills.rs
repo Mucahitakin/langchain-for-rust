@@ -92,7 +92,12 @@ impl ChatModel for Model {
 }
 
 fn call(name: &str, id: &str, args: Value) -> ContentBlock {
-    ContentBlock::ToolCall(ToolCall { id: id.into(), name: name.into(), args })
+    ContentBlock::ToolCall(ToolCall {
+        extras: Default::default(),
+        id: id.into(),
+        name: name.into(),
+        args,
+    })
 }
 
 fn ai(calls: Vec<ContentBlock>) -> AiMessage {

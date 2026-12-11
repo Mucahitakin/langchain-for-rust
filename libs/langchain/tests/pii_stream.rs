@@ -133,6 +133,7 @@ async fn short_replies_come_out_whole_at_the_end_of_the_call() {
 #[tokio::test]
 async fn tool_events_and_state_snapshots_are_redacted() {
     let call = ContentBlock::ToolCall(ToolCall {
+        extras: Default::default(),
         id: "1".into(),
         name: "echo".into(),
         args: json!({ "text": format!("to {EMAIL}") }),
@@ -281,6 +282,7 @@ async fn an_agent_inside_another_streams_through_the_outer_one_s_transformers() 
     };
     let replies = || {
         let call = ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
             id: "1".into(),
             name: "helper".into(),
             args: json!({ "task": "go" }),

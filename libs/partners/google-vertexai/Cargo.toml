@@ -19,6 +19,7 @@ langchain-google-genai.workspace = true
 langchain-http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

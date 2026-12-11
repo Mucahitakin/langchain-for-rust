@@ -27,6 +27,7 @@ struct Answer {
 fn call(name: &str, args: Value) -> AiMessage {
     AiMessage {
         content: vec![ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
             id: "call_1".into(),
             name: name.into(),
             args,

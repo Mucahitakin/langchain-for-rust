@@ -628,7 +628,12 @@ pub fn message_from_python(value: &Value) -> Option<Message> {
                 }
                 let name = call.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
                 let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                content.push(ContentBlock::ToolCall(ToolCall { id, name, args }));
+                content.push(ContentBlock::ToolCall(ToolCall {
+                    extras: Default::default(),
+                    id,
+                    name,
+                    args,
+                }));
             }
             Message::Ai(AiMessage {
                 content,

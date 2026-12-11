@@ -10,7 +10,7 @@ mod store;
 mod translator;
 
 pub use langchain_http::HttpConfig;
-pub use store::PineconeVectorStore;
+pub use store::{DistanceStrategy, PineconeVectorStore, SparseEmbeddings, SparseValues};
 pub use translator::PineconeTranslator;
 
 /// Data plane API version sent in `X-Pinecone-Api-Version`.

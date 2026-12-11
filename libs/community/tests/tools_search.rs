@@ -472,8 +472,11 @@ mod searxng {
 
 #[cfg(feature = "wikipedia")]
 mod wikipedia {
+    use langchain_community::retrievers::{WikipediaAPIWrapper, WikipediaRetriever};
     use langchain_community::tools::WikipediaQueryRun;
+    use langchain_core::Retriever;
     use langchain_core::Tool;
+    use serde_json::Value;
     use serde_json::json;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, ResponseTemplate};
@@ -486,43 +489,134 @@ mod wikipedia {
         config
     }
 
-    #[tokio::test]
-    async fn searches_then_reads_extracts() {
-        let server = MockServer::start().await;
+    async fn mount_pages(server: &MockServer) {
         Mock::given(method("GET"))
             .and(path("/w/api.php"))
             .and(query_param("list", "search"))
             .and(query_param("srsearch", "rust language"))
-            .and(query_param("srlimit", "2"))
+            .and(query_param("srlimit", "3"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"query": {"search": [
-                {"title": "Rust (programming language)"}, {"title": "Rust"}
+                {"title": "Rust (programming language)"}, {"title": "Rust"},
+                {"title": "Rust (disambiguation)"}
             ]}})))
-            .expect(2)
-            .mount(&server)
+            .mount(server)
             .await;
         Mock::given(path("/w/api.php"))
-            .and(query_param("prop", "extracts"))
-            .and(query_param("explaintext", "1"))
+            .and(query_param("prop", "info|pageprops|extracts|revisions"))
+            .and(query_param("redirects", "1"))
             .and(query_param("titles", "Rust (programming language)"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"query": {"pages": [
-                {"title": "Rust (programming language)", "extract": "Rust is a language."}
+                {"pageid": 7, "title": "Rust (programming language)",
+                 "fullurl": "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                 "extract": "Rust is a language.\n\nHistory\nLong text.",
+                 "revisions": [{"revid": 100, "parentid": 99}]}
             ]}})))
-            .mount(&server)
+            .mount(server)
             .await;
         Mock::given(path("/w/api.php"))
             .and(query_param("titles", "Rust"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"query": {"pages": [
                 {"title": "Rust", "missing": true}
             ]}})))
-            .mount(&server)
+            .mount(server)
             .await;
-        let tool = WikipediaQueryRun::with_config(api(&server)).unwrap().with_top_k_results(2);
-        assert_eq!(tool.definition().name, "wikipedia-api");
-        let text = tool.call(json!({"input": "rust language"})).await.unwrap();
+        Mock::given(path("/w/api.php"))
+            .and(query_param("titles", "Rust (disambiguation)"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"query": {"pages": [
+                {"pageid": 8, "title": "Rust (disambiguation)", "pageprops": {"disambiguation": ""}}
+            ]}})))
+            .mount(server)
+            .await;
+        Mock::given(path("/w/api.php"))
+            .and(query_param("exintro", "1"))
+            .and(query_param("pageids", "7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"query": {"pages": [
+                {"pageid": 7, "extract": "Rust is a language."}
+            ]}})))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn searches_then_reads_summaries() {
+        let server = MockServer::start().await;
+        mount_pages(&server).await;
+        let tool = WikipediaQueryRun::with_config(api(&server)).unwrap();
+        assert_eq!(tool.definition().name, "wikipedia");
+        let text = tool.call(json!({"query": "rust language"})).await.unwrap();
         assert_eq!(text, "Page: Rust (programming language)\nSummary: Rust is a language.");
         let short = tool.clone().with_max_doc_content_length(10);
-        let text = short.call(json!({"input": "rust language"})).await.unwrap();
-        assert!(text.starts_with("Page: Rust\n[output truncated]"), "{text}");
+        let text = short.call(json!({"query": "rust language"})).await.unwrap();
+        assert_eq!(text, "Page: Rust");
+    }
+
+    #[tokio::test]
+    async fn the_retriever_loads_pages_with_their_metadata() {
+        let server = MockServer::start().await;
+        mount_pages(&server).await;
+        Mock::given(query_param("prop", "categories"))
+            .and(query_param("pageids", "7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"query": {"pages": [
+                {"categories": [{"title": "Category:Languages"}]}
+            ]}})))
+            .mount(&server)
+            .await;
+        Mock::given(query_param("generator", "images"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"query": {"pages": [
+                {"imageinfo": [{"url": "https://u/logo.svg"}]}
+            ]}})))
+            .mount(&server)
+            .await;
+        Mock::given(query_param("prop", "links"))
+            .and(query_param("plcontinue", "next"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"query": {"pages": [
+                {"links": [{"title": "Cargo"}]}
+            ]}})))
+            .mount(&server)
+            .await;
+        Mock::given(query_param("prop", "links"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "continue": {"plcontinue": "next", "continue": "||"},
+                "query": {"pages": [{"links": [{"title": "Mozilla"}]}]}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(query_param("prop", "extlinks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"query": {"pages": [
+                {"extlinks": [{"url": "//rust-lang.org"}]}
+            ]}})))
+            .mount(&server)
+            .await;
+        Mock::given(query_param("action", "parse"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"parse": {
+                "sections": [{"line": "History"}]
+            }})))
+            .mount(&server)
+            .await;
+        let wrapper = WikipediaAPIWrapper::with_config(api(&server)).unwrap();
+        let docs =
+            WikipediaRetriever::new(wrapper.clone()).retrieve("rust language").await.unwrap();
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].page_content, "Rust is a language.\n\nHistory\nLong text.");
+        assert_eq!(
+            Value::Object(docs[0].metadata.clone()),
+            json!({"title": "Rust (programming language)", "summary": "Rust is a language.",
+                   "source": "https://en.wikipedia.org/wiki/Rust_(programming_language)"})
+        );
+        let retriever = WikipediaRetriever::new(
+            wrapper.with_load_all_available_meta(true).with_doc_content_chars_max(4),
+        );
+        let docs = retriever.retrieve("rust language").await.unwrap();
+        assert_eq!(docs[0].page_content, "Rust");
+        let meta = &docs[0].metadata;
+        assert_eq!(meta["categories"], json!(["Languages"]));
+        assert_eq!(meta["image_urls"], json!(["https://u/logo.svg"]));
+        assert_eq!(meta["related_titles"], json!(["Mozilla", "Cargo"]));
+        assert_eq!(meta["references"], json!(["http://rust-lang.org"]));
+        assert_eq!(meta["sections"], json!(["History"]));
+        assert_eq!(meta["revision_id"], json!(100));
+        assert_eq!(meta["parent_id"], json!(99));
+        assert_eq!(meta["page_url"], meta["source"]);
     }
 
     #[tokio::test]
@@ -542,9 +636,9 @@ mod wikipedia {
             .mount(&server)
             .await;
         let tool = WikipediaQueryRun::with_config(api(&server)).unwrap();
-        let text = tool.call(json!({"input": "zzz"})).await.unwrap();
+        let text = tool.call(json!({"query": "zzz"})).await.unwrap();
         assert_eq!(text, "No good Wikipedia Search Result was found");
-        let error = tool.call(json!({"input": "bad"})).await.unwrap_err();
+        let error = tool.call(json!({"query": "bad"})).await.unwrap_err();
         assert!(matches!(&error, Error::Tool(m) if m.contains("bad request")), "{error:?}");
         assert!(WikipediaQueryRun::with_language("en.evil.com/x?").is_err());
         assert!(WikipediaQueryRun::with_language("de").is_ok());

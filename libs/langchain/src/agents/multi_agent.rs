@@ -310,7 +310,8 @@ async fn run_member(
 /// which keeps the conversation valid for providers.
 fn hand_back(worker: &str, finish: Option<Finish>, task_id: &str) -> [Message; 2] {
     let id = format!("back-{task_id}");
-    let call = ToolCall { id: id.clone(), name: BACK.into(), args: json!({}) };
+    let call =
+        ToolCall { extras: Default::default(), id: id.clone(), name: BACK.into(), args: json!({}) };
     let reply = AiMessage { content: vec![ContentBlock::ToolCall(call)], ..Default::default() };
     let content = match finish {
         Some(Finish::Completed) => format!("{worker} finished and transferred back to supervisor"),

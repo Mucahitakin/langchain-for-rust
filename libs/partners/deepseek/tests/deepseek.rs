@@ -2,7 +2,6 @@
 
 #![allow(clippy::unwrap_used)]
 
-use futures::StreamExt;
 use langchain_core::language_models::collect_stream;
 use langchain_core::tools::ToolDefinition;
 use langchain_core::utils::OutputSchema;
@@ -167,13 +166,13 @@ async fn errors_name_deepseek_and_hide_the_key() {
     let shown = format!("{error} {error:?}");
     assert!(!shown.contains(KEY), "{shown}");
 
-    // The server running out of capacity part way is an error, not a reply.
+    // `ChatDeepSeek` raises on no finish reason: running out of capacity
+    // part way is a reply with that reason.
     let events = [delta(json!({"content": "x"}), Some("insufficient_system_resource"))];
     let (_server, model) = serve(sse(&events)).await;
-    let results: Vec<_> =
-        model.stream(&ChatRequest::new(vec![Message::human("h")])).await.unwrap().collect().await;
-    let error = results.into_iter().find_map(Result::err).unwrap();
-    assert!(matches!(&error, Error::Provider { provider, .. } if provider == "deepseek"));
+    let stream = model.stream(&ChatRequest::new(vec![Message::human("h")])).await.unwrap();
+    let reply = langchain_core::language_models::collect_stream(stream).await.unwrap();
+    assert_eq!(reply.stop_reason, Some(StopReason::Other("insufficient_system_resource".into())));
 }
 
 /// Sends image, file and audio blocks with every source in a user message and
@@ -185,7 +184,8 @@ async fn send_media(blocks: Vec<ContentBlock>) -> (Value, Value) {
                      "message": {"role": "assistant", "content": "ok"}}]
     })))
     .await;
-    let call = ToolCall { id: "c1".into(), name: "t".into(), args: json!({}) };
+    let call =
+        ToolCall { extras: Default::default(), id: "c1".into(), name: "t".into(), args: json!({}) };
     let ai = Message::Ai(AiMessage {
         content: vec![ContentBlock::ToolCall(call)],
         ..AiMessage::default()

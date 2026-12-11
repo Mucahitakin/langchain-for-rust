@@ -8,7 +8,7 @@ mod secret;
 mod uuid;
 
 pub use merge::{merge_dicts, merge_lists};
-pub use retry::{Jitter, RetryPolicy, default_retry_on};
+pub use retry::{Jitter, RetryOn, RetryPolicy, default_retry_on};
 pub use schema::OutputSchema;
 pub(crate) use schema::plain_schema;
 pub use secret::SecretString;

@@ -15,7 +15,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 fn call(id: &str, name: &str, args: Value) -> Result<AiMessage> {
-    let call = ContentBlock::ToolCall(ToolCall { id: id.into(), name: name.into(), args });
+    let call = ContentBlock::ToolCall(ToolCall {
+        extras: Default::default(),
+        id: id.into(),
+        name: name.into(),
+        args,
+    });
     reply(vec![call], StopReason::ToolUse)
 }
 
@@ -186,11 +191,13 @@ async fn a_handoff_to_an_unknown_agent_is_an_error_for_the_model() {
 async fn other_calls_of_a_handoff_reply_are_answered() {
     let calls = vec![
         ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
             id: "a1".into(),
             name: "transfer_to_bob".into(),
             args: json!({}),
         }),
         ContentBlock::ToolCall(ToolCall {
+            extras: Default::default(),
             id: "a2".into(),
             name: "nothing".into(),
             args: json!({}),

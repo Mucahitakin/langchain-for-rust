@@ -329,6 +329,7 @@ async fn tool_calls_have_a_projection_with_their_transformer() {
     let graph = StateGraph::<Log>::new()
         .add_node("tools", |_, context: Context| async move {
             let call = langchain_core::ToolCall {
+                extras: Default::default(),
                 id: "c1".into(),
                 name: "search".into(),
                 args: json!({"q": "x"}),

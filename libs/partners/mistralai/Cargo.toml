@@ -12,6 +12,7 @@ async-trait.workspace = true
 langchain-core.workspace = true
 langchain-openai.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
 
 [dev-dependencies]
 futures.workspace = true

@@ -191,7 +191,7 @@ impl fmt::Debug for ToolErrors {
 ///     let sum: i64 = ["a", "b"].iter().filter_map(|key| x.get(*key)?.as_i64()).sum();
 ///     Ok(sum.to_string())
 /// })?);
-/// let call = ToolCall { id: "1".into(), name: "add".into(), args: serde_json::json!({"a": 2, "b": 3}) };
+/// let call = ToolCall::new("1", "add", serde_json::json!({"a": 2, "b": 3}));
 /// let model = Arc::new(FakeChatModel::new([
 ///     Ok(AiMessage { content: vec![ContentBlock::ToolCall(call)], ..AiMessage::default() }),
 ///     Ok(AiMessage::new("5")),
