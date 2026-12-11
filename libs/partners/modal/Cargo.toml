@@ -1,0 +1,50 @@
+[package]
+name = "langchain-modal"
+description = "Modal sandboxes for Deep Agents."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.22"
+deepagents = { path = "../../deepagents" }
+fastrand = "2"
+# `ModalChannel` connections: proxies and TLS as the Python client sets them up.
+hyper-util = { version = "0.1", features = ["tokio"] }
+langchain-core.workspace = true
+percent-encoding = "2"
+# Protocol Buffers messages, written by hand from the Modal protos.
+prost = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
+tokio-stream = "0.1"
+# `~/.modal.toml`, read as the Python client reads it.
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
+tonic = { version = "0.14", default-features = false, features = ["codegen", "transport"] }
+tonic-prost = "0.14"
+tower-service = "0.3"
+tracing.workspace = true
+uuid = { version = "1", features = ["v4"] }
+# The `certifi` roots of grpclib.
+webpki-roots = "1"
+
+# `getproxies_registry()` on Windows.
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
+tonic = { version = "0.14", default-features = false, features = ["codegen", "transport", "router", "server"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+base64 = "0.22"
+serde_json.workspace = true
+
+[lints]
+workspace = true

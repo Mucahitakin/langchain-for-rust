@@ -47,10 +47,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use langchain_core::{Error, Result};
 use langgraph_checkpoint::checkpoint::legacy;
+use langgraph_checkpoint::checkpoint::maintenance::{self, Stored};
 use langgraph_checkpoint::{
     ChannelVersions, Checkpoint, CheckpointConfig, CheckpointMetadata, CheckpointSaver,
-    CheckpointTuple, ERROR, INTERRUPT, JsonPlusSerializer, ListOptions, PendingWrite, RESUME,
-    SCHEDULED, Serializer, write_index,
+    CheckpointTuple, ERROR, INTERRUPT, JsonPlusSerializer, ListOptions, PendingWrite,
+    PruneStrategy, RESUME, SCHEDULED, Serializer, TASKS, write_index,
 };
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -619,4 +620,185 @@ impl CheckpointSaver for SqliteSaver {
         })
         .await
     }
+
+    /// Deletes the checkpoints whose metadata has one of `run_ids` as
+    /// `run_id`, in every thread and namespace, with their writes, in one
+    /// transaction.
+    async fn delete_for_runs(&self, run_ids: &[String]) -> Result<()> {
+        if run_ids.is_empty() {
+            return Ok(());
+        }
+        let run_ids = run_ids.to_vec();
+        self.run(move |connection, _| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(database)?;
+            let doomed: Vec<(String, String, String)> = {
+                let mut query = transaction
+                    .prepare(
+                        "SELECT thread_id, checkpoint_ns, checkpoint_id FROM checkpoints
+                         WHERE json_valid(metadata) AND json_extract(metadata, '$.run_id') = ?1",
+                    )
+                    .map_err(database)?;
+                let mut doomed = Vec::new();
+                for run in &run_ids {
+                    let rows = query
+                        .query_map([run], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+                        .map_err(database)?;
+                    doomed.extend(rows);
+                }
+                doomed
+            };
+            delete_checkpoints(&transaction, &doomed)?;
+            transaction.commit().map_err(database)
+        })
+        .await
+    }
+
+    /// Copies every checkpoint and write of a thread, in all namespaces, to
+    /// another thread, in one transaction. A source without checkpoints
+    /// copies nothing.
+    async fn copy_thread(&self, source_thread_id: &str, target_thread_id: &str) -> Result<()> {
+        let (source, target) = (source_thread_id.to_owned(), target_thread_id.to_owned());
+        self.run(move |connection, _| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(database)?;
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id,
+                         parent_checkpoint_id, type, checkpoint, metadata)
+                     SELECT ?2, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type,
+                         checkpoint, metadata
+                     FROM checkpoints WHERE thread_id = ?1",
+                    [&source, &target],
+                )
+                .map_err(database)?;
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO writes (thread_id, checkpoint_ns, checkpoint_id,
+                         task_id, task_path, idx, channel, type, value)
+                     SELECT ?2, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel,
+                         type, value
+                     FROM writes WHERE thread_id = ?1",
+                    [&source, &target],
+                )
+                .map_err(database)?;
+            transaction.commit().map_err(database)
+        })
+        .await
+    }
+
+    /// Python `PostgresSaver.prune`'s strategies, in one transaction:
+    /// [`PruneStrategy::Delete`] deletes the threads;
+    /// [`PruneStrategy::KeepLatest`] keeps the latest checkpoint of each
+    /// namespace (see [`maintenance::keep_latest`]) with its writes, unsets
+    /// the parent of a kept checkpoint whose parent goes, and refuses,
+    /// pruning nothing, if a thread uses a `DeltaChannel`.
+    async fn prune(&self, thread_ids: &[String], strategy: PruneStrategy) -> Result<()> {
+        if thread_ids.is_empty() {
+            return Ok(());
+        }
+        let thread_ids = thread_ids.to_vec();
+        self.run(move |connection, serde| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(database)?;
+            if strategy == PruneStrategy::Delete {
+                for table in ["checkpoints", "writes"] {
+                    let sql = format!("DELETE FROM {table} WHERE thread_id = ?1");
+                    for thread in &thread_ids {
+                        transaction.execute(&sql, [thread]).map_err(database)?;
+                    }
+                }
+                return transaction.commit().map_err(database);
+            }
+            let mut delta = Vec::new();
+            let mut plans = Vec::new();
+            for thread in &thread_ids {
+                let rows = transaction
+                    .prepare_cached(&format!("SELECT {COLUMNS} FROM checkpoints WHERE thread_id = ?1"))
+                    .and_then(|mut q| {
+                        q.query_map([thread], StoredCheckpoint::read)
+                            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+                    })
+                    .map_err(database)?;
+                let mut stored = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let parent = row.parent.clone().filter(|p| !p.is_empty());
+                    let ns = row.ns.clone();
+                    let tuple = row.tuple(&transaction, serde)?;
+                    if maintenance::uses_delta(&tuple.checkpoint, &tuple.metadata) {
+                        delta.push(thread.clone());
+                    }
+                    stored.push(Stored::of(&ns, &tuple.checkpoint, &tuple.metadata, parent.as_deref()));
+                }
+                let mut sends = transaction
+                    .prepare_cached(
+                        "SELECT 1 FROM writes WHERE thread_id = ?1 AND checkpoint_ns = ?2
+                         AND checkpoint_id = ?3 AND channel = ?4 LIMIT 1",
+                    )
+                    .map_err(database)?;
+                let plan = maintenance::keep_latest(&stored, |ns, id| {
+                    sends.exists(params![thread, ns, id, TASKS]).unwrap_or(false)
+                });
+                plans.push((thread.clone(), stored, plan));
+            }
+            maintenance::refuse_delta(delta)?;
+            for (thread, stored, plan) in plans {
+                for ns in &plan.calls {
+                    for table in ["checkpoints", "writes"] {
+                        transaction
+                            .execute(
+                                &format!("DELETE FROM {table} WHERE thread_id = ?1 AND checkpoint_ns = ?2"),
+                                params![thread, ns],
+                            )
+                            .map_err(database)?;
+                    }
+                }
+                let doomed: Vec<_> = stored
+                    .iter()
+                    .filter(|c| !plan.calls.contains(&c.ns) && !plan.keeps(&c.ns, &c.id))
+                    .map(|c| (thread.clone(), c.ns.clone(), c.id.clone()))
+                    .collect();
+                delete_checkpoints(&transaction, &doomed)?;
+                // Python `PRUNE_PARENTS_SQL`.
+                for (ns, ids) in &plan.kept {
+                    for id in ids {
+                        transaction
+                            .execute(
+                                "UPDATE checkpoints SET parent_checkpoint_id = NULL
+                                 WHERE thread_id = ?1 AND checkpoint_ns = ?2 AND checkpoint_id = ?3
+                                 AND parent_checkpoint_id IS NOT NULL
+                                 AND NOT EXISTS (SELECT 1 FROM checkpoints p
+                                     WHERE p.thread_id = ?1 AND p.checkpoint_ns = ?2
+                                     AND p.checkpoint_id = checkpoints.parent_checkpoint_id)",
+                                params![thread, ns, id],
+                            )
+                            .map_err(database)?;
+                    }
+                }
+            }
+            transaction.commit().map_err(database)
+        })
+        .await
+    }
+}
+
+/// Deletes checkpoints, given as (thread, namespace, identifier), with their
+/// writes.
+fn delete_checkpoints(
+    transaction: &Transaction<'_>,
+    doomed: &[(String, String, String)],
+) -> Result<()> {
+    for table in ["checkpoints", "writes"] {
+        let sql = format!(
+            "DELETE FROM {table} WHERE thread_id = ?1 AND checkpoint_ns = ?2 AND checkpoint_id = ?3"
+        );
+        let mut statement = transaction.prepare_cached(&sql).map_err(database)?;
+        for (thread, ns, id) in doomed {
+            statement.execute(params![thread, ns, id]).map_err(database)?;
+        }
+    }
+    Ok(())
 }

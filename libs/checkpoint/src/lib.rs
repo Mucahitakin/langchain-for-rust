@@ -8,6 +8,8 @@
 
 pub mod cache;
 pub mod checkpoint;
+pub mod encrypted;
+mod python_types;
 pub mod serializer;
 pub mod store;
 
@@ -16,10 +18,12 @@ pub use cache::{
 };
 pub use checkpoint::{
     CHECKPOINT_VERSION, ChannelVersions, Checkpoint, CheckpointConfig, CheckpointMetadata,
-    CheckpointSaver, CheckpointTuple, ERROR, INTERRUPT, InMemorySaver, Interrupt, ListOptions,
-    NO_WRITES, NULL_TASK_ID, PendingWrite, PruneStrategy, RESUME, SCHEDULED, Source, TASKS, Task,
-    TaskProgress, ThreadKey, get_checkpoint_metadata, iso_now, next_version, uuid6, write_index,
+    CheckpointSaver, CheckpointTuple, DeltaChannelHistory, ERROR, ERROR_SOURCE_NODE, INTERRUPT,
+    InMemorySaver, Interrupt, ListOptions, NO_WRITES, NULL_TASK_ID, PendingWrite, PruneStrategy,
+    RESUME, RETURN, SCHEDULED, Source, TASKS, Task, TaskProgress, ThreadKey,
+    get_checkpoint_metadata, iso_now, next_version, uuid6, write_index,
 };
+pub use encrypted::{AesEaxCipher, Cipher, EncryptedSerializer};
 pub use serializer::{JsonPlusSerializer, JsonSerializer, Serializer};
 pub use store::{
     AsyncBatchedStore, Clock, GetOp, InMemoryStore, IndexConfig, Indexing, Item, ListNamespacesOp,

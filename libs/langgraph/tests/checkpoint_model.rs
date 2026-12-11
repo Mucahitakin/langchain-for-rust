@@ -68,11 +68,13 @@ async fn snapshots_carry_python_metadata_configs_and_tasks() {
         latest.parent_config.as_ref().and_then(|c| c.checkpoint_id.as_ref()),
         Some(&history[1].checkpoint_id)
     );
-    assert!(latest.created_at.ends_with("+00:00"), "{}", latest.created_at);
-    assert_eq!(latest.metadata.source, Some(Source::Loop));
-    assert_eq!(latest.metadata.step, Some(1));
-    assert_eq!(latest.metadata.extra.get("user"), Some(&json!("u1")));
-    assert!(latest.metadata.parents.as_ref().is_some_and(|parents| parents.is_empty()));
+    let created_at = latest.created_at.clone().unwrap();
+    assert!(created_at.ends_with("+00:00"), "{created_at}");
+    let metadata = latest.metadata.clone().unwrap();
+    assert_eq!(metadata.source, Some(Source::Loop));
+    assert_eq!(metadata.step, Some(1));
+    assert_eq!(metadata.extra.get("user"), Some(&json!("u1")));
+    assert!(metadata.parents.as_ref().is_some_and(|parents| parents.is_empty()));
     let task = &latest.tasks[0];
     assert_eq!((task.name.as_str(), task.path.as_str()), ("b", "~__pregel_pull, b"));
     assert_eq!(task.interrupts.len(), 1);
@@ -112,6 +114,45 @@ async fn the_saved_layout_is_python_v4() {
         assert!(random.parse::<f64>().is_ok_and(|r| (0.0..1.0).contains(&r)), "{version}");
     }
     assert!(latest.checkpoint.versions_seen.contains_key("a"));
+}
+
+#[tokio::test]
+async fn versions_are_global_and_seen_only_for_triggers_as_python() {
+    let saver = Arc::new(InMemorySaver::new());
+    let graph = chain(&saver);
+    let config = RunConfig::thread("t").unwrap();
+    let _ = graph.invoke("in".into(), &config).await.unwrap();
+    let all = saver.list(None, &ListOptions::default()).await.unwrap();
+    let counter = |version: &str| version.split_once('.').unwrap().0.parse::<u64>().unwrap();
+    let counters = |versions: &checkpoint::ChannelVersions| -> Vec<(String, u64)> {
+        versions.iter().map(|(channel, version)| (channel.clone(), counter(version))).collect()
+    };
+    // Python's `apply_writes`: what a step changes gets the version after
+    // the highest of all channels; a node records the versions of its
+    // trigger channels only, and the input task `__input__` records none.
+    let latest = &all[0].checkpoint;
+    assert_eq!(
+        counters(&latest.channel_versions),
+        [
+            ("__root__".to_owned(), 3),
+            ("__start__".to_owned(), 2),
+            ("branch:to:a".to_owned(), 3),
+            ("branch:to:b".to_owned(), 3),
+        ]
+    );
+    let seen: Vec<(String, Vec<(String, u64)>)> = latest
+        .versions_seen
+        .iter()
+        .map(|(node, versions)| (node.clone(), counters(versions)))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("__input__".to_owned(), vec![]),
+            ("__start__".to_owned(), vec![("__start__".to_owned(), 1)]),
+            ("a".to_owned(), vec![("branch:to:a".to_owned(), 2)]),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -223,4 +264,34 @@ async fn cache_keys_come_from_the_key_function() {
         assert_eq!(output.state.0, [input, "computed"]);
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_node_run_by_send_records_no_versions_as_python() {
+    let saver = Arc::new(InMemorySaver::new());
+    // `work` runs pulled by its edge, then once more by a `Send`.
+    let graph = StateGraph::<Log>::new()
+        .add_node("fan", |_, _| async { Ok(Command::<String>::goto(Goto::send("work", ["x"])?)) })
+        .add_node("work", |_, _| async { Ok("worked".to_owned()) })
+        .add_edge(START, "work")
+        .add_conditional_edges(
+            "work",
+            |state: &Log| if state.0.len() < 3 { "fan" } else { END },
+            ["fan", END],
+        )
+        .compile_with(with(&saver))
+        .unwrap();
+    let config = RunConfig::thread("t").unwrap();
+    let out = graph.invoke("in".into(), &config).await.unwrap();
+    assert_eq!(out.state.0, ["in", "worked", "worked"]);
+    let all = saver.list(None, &ListOptions::default()).await.unwrap();
+    let seen = &all[0].checkpoint.versions_seen;
+    let counter = |node: &str, channel: &str| {
+        seen[node][channel].split_once('.').unwrap().0.parse::<u64>().unwrap()
+    };
+    // Python: a push task's only trigger is `__pregel_push`, which has no
+    // version, so the `Send` run leaves what the pulled run recorded.
+    assert_eq!(seen["work"].keys().collect::<Vec<_>>(), ["branch:to:work"]);
+    assert_eq!(counter("work", "branch:to:work"), 2);
+    assert_eq!(counter("fan", "branch:to:fan"), 3);
 }

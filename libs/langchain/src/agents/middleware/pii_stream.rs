@@ -3,9 +3,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use langchain_core::messages::{AiMessageChunk, ContentDelta, ToolMessage};
+use langchain_core::messages::ToolMessage;
 use langchain_core::{ContentBlock, Error, Message, Result};
-use langgraph::{Event, EventKind, StreamMode, StreamTransformer, StreamTransformerFactory};
+use langgraph::{
+    Projection, ProtocolEvent, StreamMode, StreamTransformer, StreamTransformerFactory,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -18,36 +20,32 @@ use super::redaction::{ResolvedRule, apply_strategy};
 /// token.
 pub(super) const LOOKBACK: usize = 128;
 
-/// A fresh transformer for each streamed run.
+/// A fresh transformer for each streamed graph.
 pub(super) fn factory(rule: ResolvedRule) -> StreamTransformerFactory {
     let rule = Arc::new(rule);
-    Arc::new(move || Box::new(PiiStreamTransformer::new(Arc::clone(&rule), LOOKBACK)))
+    Arc::new(move |_scope: &[String]| {
+        Box::new(PiiStreamTransformer::new(Arc::clone(&rule), LOOKBACK))
+            as Box<dyn StreamTransformer>
+    })
 }
 
-/// What a held-back tail belongs to.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Field {
-    Text,
-    Args,
-}
-
-/// Redacts model output, tool events, and state snapshots of a streamed run
-/// in flight, Python's `_PIIStreamTransformer`.
+/// Redacts model output, tool events, and state snapshots of a v3 run in
+/// flight, Python's `_PIIStreamTransformer`. It sees events before
+/// LangGraph's own transformers, so what they project is redacted.
 ///
-/// Streamed text and tool call arguments go through a buffer per model call
-/// and block that always holds the last [`LOOKBACK`] characters back: data
-/// is looked for in everything held plus the new delta, and only what lies
-/// before the held-back tail is passed on. The tail comes out, redacted, in a
-/// last chunk when the model call ends (the end of its node in
-/// [`Graph::stream_events_v3`](langgraph::Graph::stream_events_v3)), where
-/// Python has `content-block-finish`. Under
-/// [`RedactionStrategy::Block`](super::RedactionStrategy::Block) the stream
+/// Streamed text, reasoning, and tool call arguments go through a buffer
+/// per model call and block that always holds the last [`LOOKBACK`]
+/// characters back: data is looked for in everything held plus the new
+/// delta, and only what lies before the held-back tail is passed on. The
+/// tail is not sent as a delta: `content-block-finish` carries the whole
+/// block, redacted, from which a reader's projection takes the rest. Under
+/// [`RedactionStrategy::Block`](super::RedactionStrategy::Block) the run
 /// fails as soon as data shows up.
 pub(super) struct PiiStreamTransformer {
     rule: Arc<ResolvedRule>,
     lookback: usize,
     /// Held-back tails by model call and block index.
-    buffers: HashMap<(String, u32), (Field, String)>,
+    buffers: HashMap<(String, i64), String>,
     /// Held-back tails of tool progress text by tool call.
     tool_buffers: HashMap<String, String>,
 }
@@ -79,7 +77,7 @@ impl PiiStreamTransformer {
     }
 
     /// Adds a delta to what is held, redacts it all, and leaves in `delta`
-    /// what may be passed on.
+    /// what may be passed on; returns the new tail.
     fn hold_back(&self, held: String, delta: &mut String) -> Result<String> {
         let mut combined = held + delta;
         self.redact(&mut combined)?;
@@ -92,63 +90,140 @@ impl PiiStreamTransformer {
     }
 
     /// Python's `_mutate_string_field_delta`.
-    fn buffered(&mut self, key: &str, index: u32, field: Field, delta: &mut String) -> Result<()> {
-        if delta.is_empty() {
+    fn string_delta(&mut self, run_id: &str, index: i64, text: &mut String) -> Result<()> {
+        if text.is_empty() {
             return Ok(());
         }
-        let slot = (key.to_owned(), index);
-        let held = self.buffers.remove(&slot).map(|(_, held)| held).unwrap_or_default();
-        let tail = self.hold_back(held, delta)?;
-        self.buffers.insert(slot, (field, tail));
+        let key = (run_id.to_owned(), index);
+        let held = self.buffers.remove(&key).unwrap_or_default();
+        let tail = self.hold_back(held, text)?;
+        self.buffers.insert(key, tail);
         Ok(())
     }
 
-    /// Redacts the deltas of a streamed chunk of one model call.
-    fn chunk(&mut self, key: &str, chunk: &mut AiMessageChunk) -> Result<()> {
-        for delta in &mut chunk.deltas {
-            match delta {
-                ContentDelta::Text { index, text } => {
-                    self.buffered(key, *index, Field::Text, text)?;
+    /// Python's `_mutate_delta`.
+    fn delta(&mut self, payload: &mut Value, run_id: &str) -> Result<()> {
+        let index = payload.get("index").and_then(Value::as_i64);
+        let Some(Value::Object(delta)) = payload.get_mut("delta") else { return Ok(()) };
+        let field = match delta.get("type").and_then(Value::as_str) {
+            Some("text-delta") => "text",
+            Some("reasoning-delta") => "reasoning",
+            Some("tool-call-delta") => "args",
+            Some("block-delta") => {
+                let Some(Value::Object(fields)) = delta.get_mut("fields") else { return Ok(()) };
+                let chunk = matches!(
+                    fields.get("type").and_then(Value::as_str),
+                    Some("tool_call_chunk" | "server_tool_call_chunk")
+                );
+                let Some(Value::String(args)) = fields.get_mut("args").filter(|_| chunk) else {
+                    return Ok(());
+                };
+                if args.is_empty() {
+                    return Ok(());
                 }
-                ContentDelta::ToolCall { index, args, .. } => {
-                    self.buffered(key, *index, Field::Args, args)?;
+                // Python `_mutate_tool_call_chunk_delta`: the arguments so
+                // far, redacted, with the tail held back.
+                let tail = self.hold_back(String::new(), args)?;
+                if let Some(index) = index {
+                    self.buffers.insert((run_id.to_owned(), index), tail);
                 }
-                ContentDelta::Block { block, .. } => self.block(block)?,
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        let (Some(index), Some(Value::String(text))) = (index, delta.get_mut(field)) else {
+            return Ok(());
+        };
+        self.string_delta(run_id, index, text)
+    }
+
+    /// Python's `_finalize_block`: the whole block, redacted.
+    fn finish_block(&mut self, payload: &mut Value, run_id: &str) -> Result<()> {
+        let Some(index) = payload.get("index").and_then(Value::as_i64) else { return Ok(()) };
+        if let Some(Value::Object(content)) = payload.get_mut("content") {
+            match content.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(Value::String(text)) = content.get_mut("text") {
+                        self.redact(text)?;
+                    }
+                }
+                Some("reasoning") => {
+                    if let Some(Value::String(text)) = content.get_mut("reasoning") {
+                        self.redact(text)?;
+                    }
+                }
+                Some("tool_call" | "server_tool_call" | "invalid_tool_call") => {
+                    if let Some(args) = content.get_mut("args").filter(|args| !args.is_null()) {
+                        self.value(args)?;
+                    }
+                }
                 _ => {}
             }
         }
+        self.buffers.remove(&(run_id.to_owned(), index));
         Ok(())
     }
 
-    /// The held-back tails of a model call that ended, redacted, as one last
-    /// chunk; Python's `_finalize_block`.
-    fn flush(&mut self, key: &str) -> Result<Option<AiMessageChunk>> {
-        let mut tails: Vec<(u32, Field, String)> = Vec::new();
-        self.buffers.retain(|(owner, index), (field, held)| {
-            if owner != key {
-                return true;
-            }
-            tails.push((*index, *field, std::mem::take(held)));
-            false
-        });
-        tails.sort_by_key(|(index, ..)| *index);
-        let mut deltas = Vec::new();
-        for (index, field, mut tail) in tails {
-            if tail.is_empty() {
-                continue;
-            }
-            self.redact(&mut tail)?;
-            deltas.push(match field {
-                Field::Text => ContentDelta::Text { index, text: tail },
-                Field::Args => ContentDelta::ToolCall { index, id: None, name: None, args: tail },
-            });
-        }
-        Ok((!deltas.is_empty()).then(|| AiMessageChunk { deltas, ..AiMessageChunk::default() }))
+    /// Python's `_drop_run`.
+    fn forget(&mut self, run_id: &str) {
+        self.buffers.retain(|(owner, _), _| owner != run_id);
     }
 
-    /// Python's `_drop_run`, for a model call that failed.
-    fn forget(&mut self, key: &str) {
-        self.buffers.retain(|(owner, _), _| owner != key);
+    /// Python's `_process_messages_event`.
+    fn messages(&mut self, data: &mut Value) -> Result<()> {
+        let Value::Array(pair) = data else { return Ok(()) };
+        let [payload, metadata] = pair.as_mut_slice() else { return Ok(()) };
+        let run_id = match metadata.get("run_id") {
+            Some(Value::String(id)) => id.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
+        match payload.get("event").and_then(Value::as_str) {
+            Some("content-block-delta") => self.delta(payload, &run_id),
+            Some("content-block-finish") => self.finish_block(payload, &run_id),
+            Some("message-finish" | "error") => {
+                self.forget(&run_id);
+                Ok(())
+            }
+            Some(_) => Ok(()),
+            // A whole message.
+            None => {
+                typed(payload, |message: &mut Message| self.message(message))?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Python's `_process_tools_event`.
+    fn tools(&mut self, data: &mut Value) -> Result<()> {
+        let Value::Object(data) = data else { return Ok(()) };
+        let id = data.get("tool_call_id").and_then(Value::as_str).unwrap_or_default().to_owned();
+        match data.get("event").and_then(Value::as_str) {
+            Some("tool-started") => {
+                if let Some(input) = data.get_mut("input") {
+                    self.value(input)?;
+                }
+            }
+            Some("tool-output-delta") => {
+                if let Some(delta) = data.get_mut("delta") {
+                    self.tool_progress(&id, delta)?;
+                }
+            }
+            Some("tool-finished") => {
+                if let Some(output) = data.get_mut("output") {
+                    self.state(output)?;
+                }
+                self.tool_buffers.remove(&id);
+            }
+            Some("tool-error") => {
+                if let Some(Value::String(message)) = data.get_mut("message") {
+                    self.redact(message)?;
+                }
+                self.tool_buffers.remove(&id);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// A complete block: its text and tool call arguments.
@@ -218,39 +293,37 @@ impl PiiStreamTransformer {
 }
 
 impl StreamTransformer for PiiStreamTransformer {
-    /// Python's `("messages", "tools", "values")`, and the ends of nodes,
-    /// which end the model calls in them.
-    fn required_modes(&self) -> Vec<StreamMode> {
-        vec![StreamMode::Messages, StreamMode::Tools, StreamMode::Values, StreamMode::Tasks]
+    fn required_stream_modes(&self) -> Vec<StreamMode> {
+        vec![StreamMode::Messages, StreamMode::Tools, StreamMode::Values]
     }
 
-    fn event(&mut self, mut event: Event) -> Result<Vec<Event>> {
-        let key = format!("{}\u{1f}{}", event.namespace, event.node);
-        match &mut event.kind {
-            EventKind::Message(chunk) => self.chunk(&key, chunk)?,
-            EventKind::Ended => {
-                if let Some(chunk) = self.flush(&key)? {
-                    let last = Event {
-                        namespace: event.namespace.clone(),
-                        node: event.node.clone(),
-                        kind: EventKind::Message(chunk),
-                    };
-                    return Ok(vec![last, event]);
-                }
-            }
-            EventKind::Failed(_) => self.forget(&key),
-            EventKind::State(state) => self.state(state)?,
-            EventKind::ToolStarted(call) => self.value(&mut call.args)?,
-            EventKind::ToolProgress { tool_call_id, data } => {
-                self.tool_progress(tool_call_id, data)?;
-            }
-            EventKind::ToolEnded(result) => {
-                self.tool_buffers.remove(&result.tool_call_id);
-                self.tool_result(result)?;
-            }
+    fn before_builtins(&self) -> bool {
+        true
+    }
+
+    fn init(&mut self) -> Vec<(String, Projection)> {
+        Vec::new()
+    }
+
+    fn process(&mut self, event: &mut ProtocolEvent) -> Result<bool> {
+        match event.method.as_str() {
+            "messages" => self.messages(&mut event.data)?,
+            "tools" => self.tools(&mut event.data)?,
+            "values" => self.state(&mut event.data)?,
             _ => {}
         }
-        Ok(vec![event])
+        Ok(true)
+    }
+
+    fn finalize(&mut self) -> Result<()> {
+        self.buffers.clear();
+        self.tool_buffers.clear();
+        Ok(())
+    }
+
+    fn fail(&mut self, _: &Error) {
+        self.buffers.clear();
+        self.tool_buffers.clear();
     }
 }
 
@@ -277,21 +350,14 @@ mod tests {
         PiiStreamTransformer::new(Arc::new(rule.resolve().unwrap()), lookback)
     }
 
-    fn args(index: u32, args: &str) -> AiMessageChunk {
-        let delta = ContentDelta::ToolCall { index, id: None, name: None, args: args.into() };
-        AiMessageChunk { deltas: vec![delta], ..AiMessageChunk::default() }
-    }
-
-    fn sent(chunk: &AiMessageChunk) -> String {
-        chunk
-            .deltas
-            .iter()
-            .map(|delta| match delta {
-                ContentDelta::Text { text, .. } => text.clone(),
-                ContentDelta::ToolCall { args, .. } => args.clone(),
-                _ => String::new(),
-            })
-            .collect()
+    fn delta(pii: &mut PiiStreamTransformer, run: &str, index: i64, args: &str) -> String {
+        let mut data = serde_json::json!([
+            {"event": "content-block-delta", "index": index,
+             "delta": {"type": "tool-call-delta", "args": args}},
+            {"run_id": run},
+        ]);
+        pii.messages(&mut data).unwrap();
+        data[0]["delta"]["args"].as_str().unwrap().to_owned()
     }
 
     #[test]
@@ -299,28 +365,32 @@ mod tests {
         let mut pii = transformer(8);
         let mut out = String::new();
         for piece in [r#"{"to": "bo"#, "b@exa", r#"mple.org", "n": "a long tail"}"#] {
-            let mut chunk = args(1, piece);
-            pii.chunk("m", &mut chunk).unwrap();
-            out += &sent(&chunk);
+            out += &delta(&mut pii, "m", 1, piece);
         }
         // Another call's blocks are kept apart.
-        pii.chunk("other", &mut args(1, "x")).unwrap();
-        let last = pii.flush("m").unwrap().unwrap();
-        assert!(matches!(last.deltas[..], [ContentDelta::ToolCall { index: 1, .. }]));
-        out += &sent(&last);
-        assert_eq!(out, r#"{"to": "[REDACTED_EMAIL]", "n": "a long tail"}"#);
-        assert!(pii.flush("m").unwrap().is_none());
-        assert_eq!(sent(&pii.flush("other").unwrap().unwrap()), "x");
+        assert_eq!(delta(&mut pii, "other", 1, "x"), "");
+        let tail = &pii.buffers[&("m".to_owned(), 1)];
+        assert_eq!(tail.chars().count(), 8);
+        assert_eq!(out + tail, r#"{"to": "[REDACTED_EMAIL]", "n": "a long tail"}"#);
+        // The finish carries the whole block, redacted.
+        let mut finish = serde_json::json!([
+            {"event": "content-block-finish", "index": 1,
+             "content": {"type": "tool_call", "id": "c", "name": "send", "args": {"to": "bob@example.org"}}},
+            {"run_id": "m"},
+        ]);
+        pii.messages(&mut finish).unwrap();
+        assert_eq!(finish[0]["content"]["args"]["to"], "[REDACTED_EMAIL]");
+        assert!(!pii.buffers.contains_key(&("m".to_owned(), 1)));
+        assert!(pii.buffers.contains_key(&("other".to_owned(), 1)));
     }
 
     #[test]
-    fn a_failed_call_drops_what_it_held() {
+    fn a_finished_call_drops_what_it_held() {
         let mut pii = transformer(128);
-        let mut chunk = args(0, "a@b.co");
-        pii.chunk("m", &mut chunk).unwrap();
-        assert_eq!(sent(&chunk), "");
-        pii.forget("m");
-        assert!(pii.flush("m").unwrap().is_none());
+        assert_eq!(delta(&mut pii, "m", 0, "a@b.co"), "");
+        let mut finish = serde_json::json!([{"event": "message-finish"}, {"run_id": "m"}]);
+        pii.messages(&mut finish).unwrap();
+        assert!(pii.buffers.is_empty());
     }
 
     #[test]

@@ -23,7 +23,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use langchain_core::Result;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::now_ms;
 use crate::serializer::{JsonPlusSerializer, Serializer};
@@ -56,8 +55,9 @@ pub trait Cache: Send + Sync {
     async fn clear(&self, namespaces: Option<&[Namespace]>) -> Result<()>;
 }
 
-/// The default cache key of a node input: the SHA-256 of its JSON, in hex.
-/// Python `default_cache_key` (which hashes the pickled input with xxh3).
+/// The default cache key of a node input: the XXH3 128-bit hash of its
+/// JSON, in hex. Python `default_cache_key`, whose key is the pickled input,
+/// hashed with `xxh3_128_hexdigest` by the node.
 ///
 /// Keys of objects are sorted, at every depth, before hashing, so the key
 /// does not depend on the order in which the input's fields were inserted:
@@ -65,8 +65,7 @@ pub trait Cache: Send + Sync {
 /// sorted keys.
 pub fn default_cache_key(input: &Value) -> String {
     let canonical = serde_json::to_string(&Canonical(input)).unwrap_or_else(|_| input.to_string());
-    let digest = Sha256::digest(canonical.as_bytes());
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    hash_key(&canonical)
 }
 
 /// A JSON value that serializes with the keys of its objects sorted.
@@ -100,10 +99,10 @@ impl serde::Serialize for Canonical<'_> {
     }
 }
 
-/// The SHA-256 of `raw` in hex: the cache key Python makes with
-/// `xxh3_128_hexdigest` of what a `CachePolicy.key_func` returned.
+/// The cache key of what a `CachePolicy.key_func` returned: its XXH3
+/// 128-bit hash in hex, Python's `xxh3_128_hexdigest`.
 pub fn hash_key(raw: &str) -> String {
-    Sha256::digest(raw.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    crate::checkpoint::xxh3_128_hexdigest(raw.as_bytes())
 }
 
 /// When an entry set at `now_ms` with `ttl` expires, `None` for never.
@@ -277,7 +276,7 @@ mod tests {
     #[test]
     fn keys_are_stable_hashes() {
         let a = default_cache_key(&json!({"x": [1, 2]}));
-        assert_eq!(a.len(), 64);
+        assert_eq!(a.len(), 32);
         assert_eq!(a, default_cache_key(&json!({"x": [1, 2]})));
         assert_ne!(a, default_cache_key(&json!({"x": [2, 1]})));
     }

@@ -20,6 +20,14 @@ use langgraph_checkpoint_mongodb::{MongoDBSaver, MongoDBSaverOptions};
 use serde_json::json;
 
 include!("../../checkpoint/tests/common/saver_checks.rs");
+include!("../../checkpoint/tests/common/maintenance_checks.rs");
+
+#[tokio::test]
+async fn copies_deletes_runs_and_prunes() {
+    let Some(db) = TestDb::new().await else { return };
+    check_maintenance(&saver(&db).await, "").await;
+    db.drop_database().await;
+}
 
 fn options(db: &TestDb) -> MongoDBSaverOptions {
     MongoDBSaverOptions::default().with_db_name(&db.name)

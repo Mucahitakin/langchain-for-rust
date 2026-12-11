@@ -13,7 +13,9 @@ use langchain_core::{
     AiMessage, ChatRequest, ContentBlock, Error, Message, Result, Tool, ToolCall,
 };
 use langgraph::func::{EntryContext, Entrypoint, Task};
-use langgraph::prebuilt::{MessagesState, ToolErrors, ToolNode, route_tool_calls, tools_condition};
+use langgraph::prebuilt::{
+    MessagesState, ToolCallWithContext, ToolErrors, ToolNode, route_tool_calls, tools_condition,
+};
 use langgraph::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -204,7 +206,7 @@ async fn messages_mode_and_run_events_work_together() {
     let chunks = items
         .iter()
         .filter(|item| {
-            matches!(item, Ok(StreamItem::Event(Event { kind: EventKind::Message(_), .. })))
+            matches!(item, Ok(StreamItem::Event(Event { kind: EventKind::Message { .. }, .. })))
         })
         .count();
     assert_eq!(chunks, 2);
@@ -402,11 +404,16 @@ async fn one_task_per_call_with_send() {
     let graph = StateGraph::<MessagesState>::new()
         .add_node("plan", |state: Arc<MessagesState>, _| async move {
             let Some(Message::Ai(reply)) = state.messages.last() else { unreachable!() };
-            let sends: Vec<Goto> =
-                reply.tool_calls().map(|call| Goto::send("tools", call)).collect::<Result<_>>()?;
+            let sends: Vec<Goto> = reply
+                .tool_calls()
+                .map(|call| Goto::send("tools", ToolCallWithContext::new(call.clone(), &*state)?))
+                .collect::<Result<_>>()?;
             Ok(Command::goto(sends))
         })
-        .add_node("tools", ToolNode::new([tool("good", false)]).unwrap().node())
+        .add_node_with_input(
+            "tools",
+            ToolNode::new([tool("good", false)]).unwrap().input_node::<MessagesState>(),
+        )
         .add_edge(START, "plan")
         .compile()
         .unwrap();

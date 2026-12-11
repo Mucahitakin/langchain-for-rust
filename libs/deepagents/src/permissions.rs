@@ -70,6 +70,17 @@ struct Rule {
     access: Access,
 }
 
+/// Python's list equality of `FilesystemPermission` rules: the same
+/// operations, paths, and decisions, in the same order.
+impl PartialEq for Permissions {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self.0.iter().zip(&other.0).all(|(a, b)| {
+                a.operations == b.operations && a.patterns == b.patterns && a.access == b.access
+            })
+    }
+}
+
 impl Permissions {
     /// Compiles rules.
     pub fn new(rules: impl IntoIterator<Item = Permission>) -> Result<Self> {
@@ -209,7 +220,7 @@ fn components(path: &str) -> Vec<&str> {
 
 /// Python's `_glob_anchor`: the longest leading directory of `pattern`
 /// without wildcards, `/` when it starts with one.
-fn glob_anchor(pattern: &str) -> String {
+pub(crate) fn glob_anchor(pattern: &str) -> String {
     let safe: Vec<&str> = components(pattern)
         .into_iter()
         .take_while(|part| !part.contains(GLOB_WILDCARD_CHARS))

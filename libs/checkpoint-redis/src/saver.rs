@@ -138,6 +138,18 @@ end
 return 1
 ";
 
+/// Deletes the only checkpoint of a thread and namespace of the shallow
+/// saver, with its writes. KEYS: checkpoint, write registry, namespaces of
+/// the thread. ARGV: namespace member.
+const DELETE_SHALLOW: &str = r"
+local registry = redis.call('HGET', KEYS[1], 'write_registry')
+if registry then drop_registry(registry) end
+drop_registry(KEYS[2])
+redis.call('DEL', KEYS[1])
+redis.call('SREM', KEYS[3], ARGV[1])
+return 1
+";
+
 /// Deletes every key of a thread, of both savers and of the layout of
 /// earlier versions. KEYS: namespaces of the thread. ARGV: the thread as in
 /// keys.
@@ -617,6 +629,72 @@ impl Core {
         Ok(out)
     }
 
+    /// The task path of each task with writes to checkpoint `id` of
+    /// `thread` and `ns`.
+    async fn task_paths(
+        &self,
+        thread: &str,
+        ns: &str,
+        id: &str,
+        shallow: bool,
+    ) -> Result<HashMap<String, String>> {
+        let keys = Keys::new(thread, ns);
+        let wanted = Wanted {
+            thread_id: thread.to_owned(),
+            ns: ns.to_owned(),
+            id: Some(id.to_owned()),
+            key: if shallow { keys.shallow() } else { keys.checkpoint(id) },
+        };
+        let loaded = self.fetch(std::slice::from_ref(&wanted)).await?;
+        let (writes, _) = self.writes(&loaded, shallow).await?;
+        let mut paths = HashMap::new();
+        for write in writes.into_iter().flatten() {
+            if let RawWrite::Current { task_id, task_path, .. } = write {
+                paths.insert(task_id, task_path);
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Puts `tuples`, oldest first, into thread `target` with their writes:
+    /// `copy_thread` of both savers.
+    async fn copy_tuples(
+        &self,
+        saver: &dyn CheckpointSaver,
+        target: &str,
+        tuples: Vec<CheckpointTuple>,
+        shallow: bool,
+    ) -> Result<()> {
+        for tuple in tuples {
+            let ns = tuple.config.ns().to_owned();
+            let config = CheckpointConfig {
+                thread_id: target.to_owned(),
+                checkpoint_ns: Some(ns.clone()),
+                checkpoint_id: tuple.parent_config.as_ref().and_then(|p| p.checkpoint_id.clone()),
+            };
+            let saved = saver
+                .put(&config, &tuple.checkpoint, &tuple.metadata, &ChannelVersions::new())
+                .await?;
+            let paths = self
+                .task_paths(&tuple.config.thread_id, &ns, &tuple.checkpoint.id, shallow)
+                .await?;
+            // The writes of each task, in order, put together as Python's
+            // `put_writes` put them, so that they keep their indexes.
+            let mut tasks: Vec<(String, Vec<(String, Value)>)> = Vec::new();
+            for (task, channel, value) in tuple.pending_writes {
+                match tasks.iter_mut().find(|(t, _)| *t == task) {
+                    Some((_, writes)) => writes.push((channel, value)),
+                    None => tasks.push((task, vec![(channel, value)])),
+                }
+            }
+            for (task, writes) in tasks {
+                let path = paths.get(&task).cloned().unwrap_or_default();
+                self.put_writes(&saved, &writes, &task, &path, shallow).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn delete_thread(&self, thread_id: &str) -> Result<()> {
         let script = Script::new(&format!("{LUA_HELPERS}{DELETE_THREAD}"));
         let mut invocation = script.key(namespaces_key(thread_id));
@@ -987,6 +1065,57 @@ impl CheckpointSaver for RedisSaver {
         self.0.delete_thread(thread_id).await
     }
 
+    /// Deletes the checkpoints whose metadata has one of `run_ids` as
+    /// `run_id`, in every thread and namespace, with their writes; the
+    /// latest checkpoint of a namespace becomes the newest one left.
+    async fn delete_for_runs(&self, run_ids: &[String]) -> Result<()> {
+        let mut doomed: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+        for run in run_ids {
+            let filter =
+                serde_json::Map::from_iter([("run_id".to_owned(), Value::String(run.clone()))]);
+            let options = ListOptions { filter: Some(filter), ..ListOptions::default() };
+            for tuple in self.list(None, &options).await? {
+                let scope = (tuple.config.thread_id.clone(), tuple.config.ns().to_owned());
+                doomed.entry(scope).or_default().push(tuple.checkpoint.id);
+            }
+        }
+        for ((thread, ns), ids) in doomed {
+            let existing = self.existing(&thread).await?;
+            // Identifiers come newest first.
+            let kept = existing
+                .iter()
+                .filter(|(n, _)| *n == ns)
+                .flat_map(|(_, ids)| ids)
+                .find(|(id, exists)| *exists && !ids.contains(id))
+                .map(|(id, _)| id.clone());
+            let keys = Keys::new(&thread, &ns);
+            let script = Script::new(&format!("{LUA_HELPERS}{PRUNE}"));
+            let mut invocation = script.key(keys.index());
+            invocation.key(keys.history()).key(keys.latest());
+            invocation.arg(format!("{}:{}", keys.thread, keys.ns));
+            invocation.arg(kept.as_deref().unwrap_or_default());
+            invocation.arg(if kept.is_some() { "1" } else { "0" });
+            for id in &ids {
+                invocation.arg(id);
+            }
+            self.0.connection.run_script::<i64>(&invocation).await?;
+        }
+        Ok(())
+    }
+
+    /// Copies every checkpoint and write of a thread, in all namespaces, to
+    /// another thread. A source without checkpoints copies nothing.
+    async fn copy_thread(&self, source_thread_id: &str, target_thread_id: &str) -> Result<()> {
+        let config = CheckpointConfig {
+            thread_id: source_thread_id.to_owned(),
+            checkpoint_ns: None,
+            checkpoint_id: None,
+        };
+        let mut tuples = self.list(Some(&config), &ListOptions::default()).await?;
+        tuples.sort_by(|a, b| a.checkpoint.id.cmp(&b.checkpoint.id));
+        self.0.copy_tuples(self, target_thread_id, tuples, false).await
+    }
+
     /// Python `RedisSaver.prune`: [`PruneStrategy::KeepLatest`] keeps the
     /// checkpoint with the largest identifier of each namespace with its
     /// writes, and deletes the others; [`PruneStrategy::Delete`] deletes
@@ -1168,6 +1297,40 @@ impl CheckpointSaver for ShallowRedisSaver {
 
     async fn delete_thread(&self, thread_id: &str) -> Result<()> {
         self.0.delete_thread(thread_id).await
+    }
+
+    /// Deletes the checkpoints whose metadata has one of `run_ids` as
+    /// `run_id`, in every thread and namespace, with their writes.
+    async fn delete_for_runs(&self, run_ids: &[String]) -> Result<()> {
+        for run in run_ids {
+            let filter =
+                serde_json::Map::from_iter([("run_id".to_owned(), Value::String(run.clone()))]);
+            let options = ListOptions { filter: Some(filter), ..ListOptions::default() };
+            for tuple in self.list(None, &options).await? {
+                let keys = Keys::new(&tuple.config.thread_id, tuple.config.ns());
+                let script = Script::new(&format!("{LUA_HELPERS}{DELETE_SHALLOW}"));
+                let mut invocation = script.key(keys.shallow());
+                invocation
+                    .key(keys.shallow_registry())
+                    .key(namespaces_key(&tuple.config.thread_id));
+                invocation.arg(&keys.ns);
+                self.0.connection.run_script::<i64>(&invocation).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies the checkpoint of each namespace of a thread, with its
+    /// writes, to another thread. A source without checkpoints copies
+    /// nothing.
+    async fn copy_thread(&self, source_thread_id: &str, target_thread_id: &str) -> Result<()> {
+        let config = CheckpointConfig {
+            thread_id: source_thread_id.to_owned(),
+            checkpoint_ns: None,
+            checkpoint_id: None,
+        };
+        let tuples = self.list(Some(&config), &ListOptions::default()).await?;
+        self.0.copy_tuples(self, target_thread_id, tuples, true).await
     }
 
     /// Python `ShallowRedisSaver.prune`: [`PruneStrategy::KeepLatest`]

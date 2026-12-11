@@ -99,7 +99,7 @@ impl AgentTool for AgentAsTool {
         let state =
             runtime.context.invoke(self.agent.graph(), &self.definition.name, input).await?;
         let text = state.last_reply().map(|reply| reply.text()).unwrap_or_default();
-        let output = match state.finish {
+        let output = match Some(state.finished()) {
             Some(Finish::Completed) => ToolOutput::from(text),
             reason => {
                 let reason = reason.unwrap_or(Finish::Stopped);
@@ -250,7 +250,10 @@ fn node(member: Member, team: &Arc<Team>) -> Node {
     let (member, team) = (Arc::new(member), Arc::clone(team));
     Box::new(move |state, context| {
         let (member, team) = (Arc::clone(&member), Arc::clone(&team));
-        Box::pin(async move { run_member(&member, &team, state, context).await })
+        Box::pin(async move {
+            let command = run_member(&member, &team, Arc::clone(&state), context).await?;
+            Ok(super::nodes::finalize(command))
+        })
     })
 }
 
@@ -289,11 +292,15 @@ async fn run_member(
     }
     match member.role {
         Role::Lead => {
-            update.finish = done.finish;
+            update.finish = Some(done.finished());
             Ok(Command::update(update).then(END))
         }
         Role::Worker(_) => {
-            update.messages.extend(hand_back(&member.name, done.finish, context.task_id()));
+            update.messages.extend(hand_back(
+                &member.name,
+                Some(done.finished()),
+                context.task_id(),
+            ));
             Ok(Command::update(update).then(SUPERVISOR))
         }
     }
@@ -343,6 +350,9 @@ pub(super) fn team_agent(
         max_parallel_tools: AgentLimits::default().max_parallel_tools,
         state_schema: Arc::default(),
         name: None,
+        // Not made by `create_agent`: none of its metadata.
+        defaults: Arc::default(),
+        debug: false,
         visibility: Arc::new(super::agent::Visibility::new(&super::StateSchema::default())),
     })
 }

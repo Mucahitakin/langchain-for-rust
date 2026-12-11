@@ -33,7 +33,7 @@ pub use chat_history::{ChatMessageHistory, InMemoryChatMessageHistory, WithMessa
 pub use document_loaders::BaseLoader;
 pub use documents::{Document, DocumentCompressor, Reranker};
 pub use embeddings::Embeddings;
-pub use error::{Error, ErrorCode, ModelErrorKind, Result, create_message};
+pub use error::{Error, ErrorCode, ModelErrorKind, Result, TimeoutKind, create_message};
 pub use indexing::{
     Cleanup, InMemoryRecordManager, IndexOptions, IndexResult, RecordManager, index,
 };

@@ -1,10 +1,11 @@
 //! Daytona sandboxes for Deep Agents, the Rust side of the Python package
 //! `langchain-daytona`.
 //!
-//! [`Daytona`] creates, finds, stops and deletes sandboxes through the Daytona
-//! REST API. [`DaytonaRunner`] runs commands and moves files through the
-//! toolbox API of one sandbox, and [`DaytonaRunner::into_backend`] turns it
-//! into a [`DaytonaSandbox`], a [`SandboxBackend`] for
+//! [`Daytona`] creates, finds, stops and deletes sandboxes, and finds and
+//! builds snapshots, through the Daytona REST API. [`DaytonaRunner`] runs
+//! commands and moves files through the toolbox API of one sandbox, and
+//! [`DaytonaRunner::into_backend`] turns it into a [`DaytonaSandbox`], a
+//! [`SandboxBackend`] for
 //! [`create_deep_agent`](deepagents::create_deep_agent):
 //!
 //! ```no_run
@@ -27,7 +28,7 @@ mod client;
 mod sandbox;
 mod util;
 
-pub use client::{CreateSandboxParams, Daytona, DaytonaConfig, SandboxInfo};
+pub use client::{CreateSandboxParams, Daytona, DaytonaConfig, SandboxInfo, SnapshotInfo};
 pub use langchain_http::HttpConfig;
 pub use sandbox::{DaytonaRunner, DaytonaSandbox, PollingStrategy};
 

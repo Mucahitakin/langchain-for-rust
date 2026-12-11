@@ -44,7 +44,11 @@ fn preview(media_type: &str, data: Option<&str>) -> ContentBlock {
 pub fn replace_unsupported(model: &dyn ChatModel, messages: &mut [Message]) -> usize {
     let mut replaced = 0;
     for message in messages {
-        let Message::Human { content, .. } = message else { continue };
+        let content = match message {
+            Message::Human { content, .. } => content,
+            Message::Tool(result) => &mut result.content_blocks,
+            _ => continue,
+        };
         for block in content.iter_mut() {
             let (media_type, data) = match (&*block, block.data()) {
                 (_, Some(d)) if d.base64.is_some() && d.mime_type.is_some() => {

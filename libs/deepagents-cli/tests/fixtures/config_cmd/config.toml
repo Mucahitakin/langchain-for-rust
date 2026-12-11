@@ -1,0 +1,15 @@
+[models]
+default = "openai:gpt-5"
+recent = "anthropic:claude-x"
+
+[shell]
+allow_list = ["ls", "cat"]
+
+[runtime]
+recursion_limit = 500
+
+[mcp]
+tool_timeout = 5000
+
+[ui]
+theme = "Nord"

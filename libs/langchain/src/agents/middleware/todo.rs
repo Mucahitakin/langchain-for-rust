@@ -63,6 +63,46 @@ impl TodoList {
     }
 }
 
+/// Python's `repr` of a `str`.
+fn repr_str(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') { '"' } else { '\'' };
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push(quote);
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// Python's `f"{todos}"` for the list of `Todo` dicts.
+fn repr_todos(todos: &[Todo]) -> String {
+    let items: Vec<String> = todos
+        .iter()
+        .map(|todo| {
+            let status = serde_json::to_value(todo.status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            format!("{{'content': {}, 'status': {}}}", repr_str(&todo.content), repr_str(&status))
+        })
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
 #[async_trait]
 impl Middleware for TodoList {
     fn name(&self) -> String {
@@ -75,9 +115,10 @@ impl Middleware for TodoList {
 
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         let write = |args: WriteTodos, _: ToolRuntime| async move {
+            let text = format!("Updated todo list to {}", repr_todos(&args.todos));
             let todos = serde_json::to_value(&args.todos)
                 .map_err(|e| Error::InvalidInput(e.to_string()))?;
-            let output = ToolOutput::from("The list was updated.".to_owned());
+            let output = ToolOutput::from(text);
             Ok(output.with_update(AgentUpdate::default().with_data(KEY, todos)))
         };
         let tool = FnAgentTool::new("write_todos", "Creates or replaces your to-do list.", write)?;

@@ -1,27 +1,153 @@
 //! Tools for files and commands.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use langchain::agents::middleware::{Hook, Middleware, ModelRequest, NextModel};
+use langchain::agents::middleware::{
+    ExtendedModelResponse, Hook, Middleware, ModelRequest, NextModel,
+};
 use langchain::agents::{AgentState, AgentTool, AgentUpdate, ToolOutput, ToolRuntime};
 use langchain::tools::ToolDefinition;
-use langchain::{AiMessage, ContentBlock, Error, Message, Result};
+use langchain::{Error, ModelErrorKind, Result};
 use langgraph::Context;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::blobs::{self, Cache};
-use super::files::{Delete, EditFile, GlobFiles, Grep, IMAGES, Ls, ReadFile, WriteFile};
+use super::blobs::Cache;
+use super::files::{
+    DEFAULT_READ_LIMIT, Delete, EditFile, GlobFiles, Grep, Ls, ReadFile, ReadVideoFile, WriteFile,
+};
+use super::video::{
+    VideoDecoder, move_media_results_after_tool_results, replace_rejected_file_content,
+};
 use crate::backends::{Backend, Run};
 use crate::{Access, Operation, Permissions, VirtualPath};
 
 /// Longest time limit the model may ask for, in seconds.
 const MAX_TIMEOUT: u64 = 3600;
+
+/// Python's `LIST_FILES_TOOL_DESCRIPTION`.
+pub const LIST_FILES_TOOL_DESCRIPTION: &str = "Lists all files in a directory.
+
+This is useful for exploring the filesystem and finding the right file to read or edit.
+You should almost ALWAYS use this tool before using the read_file or edit_file tools.";
+
+/// Python's `_IMAGE_PDF_PAGINATION_BULLET`.
+const IMAGE_PDF_PAGINATION_BULLET: &str =
+    "- For images and PDFs, pagination via `offset`/`limit` is text-only - supply `file_path` only";
+
+/// Python's `_READ_FILE_TOOL_DESCRIPTION_TEMPLATE`.
+fn read_file_description(first_line: &str, multimodal_bullets: &str) -> String {
+    format!(
+        "Reads a file from the filesystem. Assume any path the user provides is valid; reading a missing file returns an error.
+
+Usage:
+- {first_line}.
+- A status header, `@@ field | field | ... @@`, sits above the file content, and every line after it is verbatim file content. When content is truncated, there may be an explanation before the header. Never include the header when editing.
+- Speculatively batch multiple `read_file` calls in one response when several files may be useful.
+- An empty file returns a system-reminder warning in place of contents.
+- Large tool results may be offloaded to a file; the tool message gives the path. Read that path here, paging with `offset`/`limit`.
+- Images (`.png`, `.jpg`, etc.), audio, video, and PDFs return multimodal content blocks (https://docs.langchain.com/oss/python/langchain/messages#multimodal).
+{multimodal_bullets}
+- Always read a file before editing it."
+    )
+}
+
+/// Python's `READ_FILE_TOOL_DESCRIPTION`.
+pub fn read_file_tool_description() -> String {
+    read_file_description(
+        &format!(
+            "By default, it reads up to {DEFAULT_READ_LIMIT} lines starting from the beginning of the file"
+        ),
+        IMAGE_PDF_PAGINATION_BULLET,
+    )
+}
+
+/// Python's `READ_FILE_VIDEO_TOOL_DESCRIPTION`.
+pub fn read_file_video_tool_description() -> String {
+    read_file_description(
+        &format!(
+            "For text files, by default it reads up to {DEFAULT_READ_LIMIT} lines starting from the beginning of the file"
+        ),
+        &format!(
+            "{IMAGE_PDF_PAGINATION_BULLET}\n- For videos, `offset`/`limit` are interpreted as seconds (default window {DEFAULT_READ_LIMIT} s; sampled at a fixed rate). Use smaller windows when you need more temporal detail."
+        ),
+    )
+}
+
+/// Python's `EDIT_FILE_TOOL_DESCRIPTION`.
+pub const EDIT_FILE_TOOL_DESCRIPTION: &str = "Performs exact string replacements in files.
+
+Usage:
+- You must read the file before editing.
+- Preserve the exact source indentation from the read output, and never include the read status header in old_string or new_string.
+- Prefer editing an existing file over creating a new one.
+- Only use emojis if the user explicitly requests it.";
+
+/// Python's `WRITE_FILE_TOOL_DESCRIPTION`.
+pub const WRITE_FILE_TOOL_DESCRIPTION: &str = "Writes content to a file. Creates the file if it does not exist; replaces it entirely if it does.
+
+Usage:
+- Use this tool when you intend to create a new file or replace the whole file. You do not need to read the file first.
+- Prefer to edit existing files (with the edit_file tool) over creating new ones when possible.
+";
+
+/// Python's `DELETE_TOOL_DESCRIPTION`.
+pub const DELETE_TOOL_DESCRIPTION: &str = "Deletes a file or directory from the filesystem.
+
+Usage:
+- Permanently removes the file or directory at the given absolute path.
+- Deleting a directory removes it and everything inside it, recursively. Prefer
+  deleting a directory in one call over deleting each file individually.
+- This cannot be undone, so only delete paths you are sure are no longer needed.
+";
+
+/// Python's `GLOB_TOOL_DESCRIPTION`.
+pub const GLOB_TOOL_DESCRIPTION: &str = "Find files matching a glob pattern, returning absolute paths.
+
+Supports `*` (any characters within a path segment), `**` (any directories), `?` (single character), `[abc]` (one character from a set), and `{a,b}` (alternatives), e.g. `*.py`, `src/**/*.py`, `*.{yml,yaml}`.
+
+A pattern without `/` matches the file name at any depth under the search root (`*.py` matches `src/app/main.py`). A pattern containing `/` matches the search-root-relative path (`src/**/*.py`). A leading `/` anchors to the search root (`/*.py` matches only top-level Python files).
+
+Leading-dot names are only matched when the pattern segment itself starts with `.` (use `.env`, or `.github/**/*.yml`). Because `**` will not descend into dot-directories, the bare form `*.yml` is *broader* than `**/*.yml` and is usually what you want.";
+
+/// Python's `_GREP_TOOL_DESCRIPTION_TEMPLATE`.
+fn grep_description(execute_fallback: &str) -> String {
+    format!(
+        "Search for a LITERAL text pattern across files (NOT regex).
+
+The pattern is matched verbatim: regex metacharacters are ordinary characters, not operators. To match any of several strings, run a separate grep for each; `grep(pattern=\"foo|bar\")` searches for the literal text \"foo|bar\", and `.*` or `\\.` match those characters literally.{execute_fallback}
+
+Returns matching files or content per `output_mode`. Offloaded large tool results live under the artifacts root (`/large_tool_results/` by default); grep that directory to search them when you do not know the exact path."
+    )
+}
+
+/// Python's `GREP_TOOL_DESCRIPTION`, for agents with the `execute` tool.
+pub fn grep_tool_description() -> String {
+    grep_description(
+        "\n- If you genuinely need regex, use the execute tool with `rg '<regex>'` instead.",
+    )
+}
+
+/// Python's `_GREP_TOOL_DESCRIPTION_WITHOUT_EXECUTE`.
+pub fn grep_tool_description_without_execute() -> String {
+    grep_description("")
+}
+
+/// Python's `EXECUTE_TOOL_DESCRIPTION`.
+pub const EXECUTE_TOOL_DESCRIPTION: &str = "Executes a shell command in an isolated sandbox and returns combined stdout/stderr with the exit code (truncated if very large).
+
+Usage:
+- Quote paths containing spaces (e.g. cd \"/path/with spaces\").
+- Chain commands with ';' or '&&' (use '&&' when a command depends on the previous); do not use newlines except inside quoted strings.
+- Use absolute paths and avoid `cd` so the working directory stays stable; use the optional timeout to override the default.
+- You MUST avoid using search commands like find and grep. Instead use the grep, glob tools to search. Use read_file rather than cat/head/tail.
+    - execute(command=\"find . -name '*.py'\")  # Use glob tool instead
+    - execute(command=\"grep -r 'pattern' .\")  # Use grep tool instead";
 
 /// What the file tools work on.
 #[derive(Clone)]
@@ -29,6 +155,14 @@ pub struct FileTools {
     pub(super) backend: Arc<dyn Backend>,
     pub(super) permissions: Arc<Permissions>,
     pub(super) offload_binary: bool,
+    /// Python's `tool_token_limit_before_evict`, which also bounds `read_file`.
+    pub(super) token_limit: Option<usize>,
+    /// Python's `grep_max_count`.
+    pub(super) grep_max_count: Option<usize>,
+    /// Decodes videos for `read_file`; Python's `[video]` extra.
+    pub(super) video: Option<Arc<dyn VideoDecoder>>,
+    /// Python's `custom_tool_descriptions`.
+    descriptions: HashMap<String, String>,
 }
 
 impl FileTools {
@@ -36,7 +170,70 @@ impl FileTools {
     /// [`SandboxBackend`](crate::backends::SandboxBackend), the `execute` tool
     /// is added as well.
     pub fn new(backend: Arc<dyn Backend>) -> Self {
-        Self { backend, permissions: Arc::default(), offload_binary: false }
+        crate::backends::register_files_channel();
+        Self {
+            backend,
+            permissions: Arc::default(),
+            offload_binary: false,
+            token_limit: Some(20_000),
+            grep_max_count: Some(1000),
+            // Python decodes videos when its `[video]` extra is installed.
+            video: super::FfmpegDecoder::detect()
+                .map(|decoder| Arc::new(decoder) as Arc<dyn VideoDecoder>),
+            descriptions: HashMap::new(),
+        }
+    }
+
+    /// Python's `tool_token_limit_before_evict` as far as `read_file` uses
+    /// it: longer reads are cut at about four characters per token. `None`
+    /// turns that off. The default is 20,000.
+    #[must_use]
+    pub fn with_read_token_limit(mut self, tokens: Option<usize>) -> Self {
+        self.token_limit = tokens;
+        self
+    }
+
+    /// Python's `grep_max_count`: the default cap on matches of one `grep`
+    /// call, `None` for none. The default is 1,000.
+    pub fn with_grep_max_count(mut self, max_count: Option<usize>) -> Result<Self> {
+        if max_count == Some(0) {
+            return Err(Error::Config("grep_max_count must be positive or None, got 0".into()));
+        }
+        self.grep_max_count = max_count;
+        Ok(self)
+    }
+
+    /// Lets `read_file` sample frames of videos with this decoder, as Python
+    /// does with its `[video]` extra; see [`VideoDecoder`]. The default is
+    /// [`FfmpegDecoder`](super::FfmpegDecoder) when `ffmpeg` and `ffprobe`
+    /// are installed.
+    #[must_use]
+    pub fn with_video_decoder(mut self, decoder: Arc<dyn VideoDecoder>) -> Self {
+        self.video = Some(decoder);
+        self
+    }
+
+    /// Returns videos whole, as Python does without its `[video]` extra.
+    #[must_use]
+    pub fn without_video_decoder(mut self) -> Self {
+        self.video = None;
+        self
+    }
+
+    /// Python's `custom_tool_descriptions`: replaces the description of a
+    /// tool.
+    #[must_use]
+    pub fn with_tool_description(
+        mut self,
+        tool: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        self.descriptions.insert(tool.into(), description.into());
+        self
+    }
+
+    fn description(&self, tool: &str, default: impl FnOnce() -> String) -> String {
+        self.descriptions.get(tool).cloned().unwrap_or_else(default)
     }
 
     /// Restricts the file tools.
@@ -261,10 +458,15 @@ impl AgentTool for FileTool {
     async fn call(&self, args: Value, runtime: ToolRuntime) -> Result<ToolOutput> {
         let run = Run { state: &runtime.state, context: &runtime.context };
         let tools = &self.tools;
+        let call_id = runtime.call_id.as_str();
         // Python's file tools answer the model with error text.
         ToolOutput::answer_tool_errors(match self.kind {
             Kind::Ls => tools.ls(parse::<Ls>(args)?, run).await,
-            Kind::ReadFile => tools.read_file(parse::<ReadFile>(args)?, run).await,
+            Kind::ReadFile if tools.video.is_some() => {
+                let args = parse::<ReadVideoFile>(args)?;
+                tools.read_file(args.into(), call_id, run).await
+            }
+            Kind::ReadFile => tools.read_file(parse::<ReadFile>(args)?, call_id, run).await,
             Kind::WriteFile => tools.write_file(parse::<WriteFile>(args)?, run).await,
             Kind::EditFile => tools.edit_file(parse::<EditFile>(args)?, run).await,
             Kind::Delete => tools.delete(parse::<Delete>(args)?, run).await,
@@ -285,7 +487,20 @@ pub struct Filesystem {
 impl Filesystem {
     /// Creates the middleware.
     pub fn new(tools: FileTools) -> Self {
+        crate::backends::register_files_channel();
         Self { tools, cache: Cache::default() }
+    }
+
+    /// The rules of its file tools.
+    pub(crate) fn permissions(&self) -> &Permissions {
+        &self.tools.permissions
+    }
+
+    /// Python's `_with_permissions`: a copy with these rules.
+    pub(crate) fn with_permissions(&self, permissions: Permissions) -> Self {
+        let mut copy = self.clone();
+        copy.tools.permissions = Arc::new(permissions);
+        copy
     }
 }
 
@@ -299,43 +514,58 @@ impl Middleware for Filesystem {
         langchain::agents::middleware::Hooks::NONE.with_before_model().with_after_model()
     }
 
+    /// Python's `FilesystemState`: `files`, kept in a `DeltaChannel`.
+    fn state_schema(&self) -> Result<Option<langchain::agents::StateSchema>> {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {crate::backends::FILES: {"type": "object"}},
+        });
+        Ok(Some(langchain::agents::StateSchema::from_json_schema(schema)?))
+    }
+
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
+        let tools = &self.tools;
+        let execute = tools.has_execute();
+        let read_file = if tools.video.is_some() {
+            let description = tools.description("read_file", read_file_video_tool_description);
+            ToolDefinition::of::<ReadVideoFile>("read_file", description)?
+        } else {
+            let description = tools.description("read_file", read_file_tool_description);
+            ToolDefinition::of::<ReadFile>("read_file", description)?
+        };
+        let text = |name: &str, text: &str| tools.description(name, || text.to_owned());
+        let grep = tools.description("grep", || {
+            if execute { grep_tool_description() } else { grep_tool_description_without_execute() }
+        });
         let mut all = vec![
-            (Kind::Ls, ToolDefinition::of::<Ls>("ls", "Lists a directory.")?),
-            (
-                Kind::ReadFile,
-                ToolDefinition::of::<ReadFile>(
-                    "read_file",
-                    "Reads a text file with line numbers, or shows an image (PNG, JPEG, GIF, \
-                     WebP, HEIC), audio (WAV, MP3, AIFF, AAC, OGG, FLAC), or video (MP4, MPEG, \
-                     MOV, AVI, FLV, WebM, WMV, 3GPP).",
-                )?,
-            ),
+            (Kind::Ls, ToolDefinition::of::<Ls>("ls", text("ls", LIST_FILES_TOOL_DESCRIPTION))?),
+            (Kind::ReadFile, read_file),
             (
                 Kind::WriteFile,
                 ToolDefinition::of::<WriteFile>(
                     "write_file",
-                    "Writes content to a file. Creates the file if it does not exist; replaces \
-                     it entirely if it does.",
+                    text("write_file", WRITE_FILE_TOOL_DESCRIPTION),
                 )?,
             ),
             (
                 Kind::EditFile,
-                ToolDefinition::of::<EditFile>("edit_file", "Replaces exact text in a file.")?,
+                ToolDefinition::of::<EditFile>(
+                    "edit_file",
+                    text("edit_file", EDIT_FILE_TOOL_DESCRIPTION),
+                )?,
             ),
             (
                 Kind::Delete,
-                ToolDefinition::of::<Delete>("delete", "Deletes a file or a whole directory.")?,
+                ToolDefinition::of::<Delete>("delete", text("delete", DELETE_TOOL_DESCRIPTION))?,
             ),
-            (Kind::Glob, ToolDefinition::of::<GlobFiles>("glob", "Finds files by their path.")?),
-            (Kind::Grep, ToolDefinition::of::<Grep>("grep", "Finds text in files.")?),
+            (
+                Kind::Glob,
+                ToolDefinition::of::<GlobFiles>("glob", text("glob", GLOB_TOOL_DESCRIPTION))?,
+            ),
+            (Kind::Grep, ToolDefinition::of::<Grep>("grep", grep)?),
         ];
-        if self.tools.has_execute() {
-            let description = if self.tools.needs_approval(Kind::Execute, &Value::Null) {
-                "Runs a shell command after a person approved it."
-            } else {
-                "Runs a shell command in the sandbox."
-            };
+        if execute {
+            let description = text("execute", EXECUTE_TOOL_DESCRIPTION);
             all.push((Kind::Execute, ToolDefinition::of::<Execute>("execute", description)?));
         }
         let tool = |(kind, definition)| {
@@ -344,32 +574,13 @@ impl Middleware for Filesystem {
         Ok(all.into_iter().map(tool).collect())
     }
 
-    /// Shows media read by `read_file`, after all tool results of the turn,
-    /// where every provider accepts a user message. Moves media of user
-    /// messages to `/blobs` if asked to.
+    /// Moves media of user and tool messages to `/blobs` if asked to.
     async fn before_model(&self, state: &AgentState, context: &Context) -> Result<Hook> {
         let mut update = AgentUpdate::default();
         if self.tools.offload_binary {
             let run = Run { state, context };
             let backend = &*self.tools.backend;
             update.replace_messages = self.cache.offload(backend, &state.messages, run).await;
-        }
-        let media = state.data.get(IMAGES).and_then(Value::as_object);
-        if let Some(media) = media.filter(|media| !media.is_empty()) {
-            let mut content = vec![ContentBlock::text("Files read with read_file:")];
-            let mut done = serde_json::Map::new();
-            for (key, item) in media {
-                let field = |name: &str| item.get(name).and_then(Value::as_str);
-                let media_type = field("media_type").unwrap_or_default();
-                content.push(ContentBlock::text(field("path").unwrap_or_default()));
-                content.push(match (field("blob"), field("data")) {
-                    (Some(blob), _) => blobs::reference(blob, media_type),
-                    (None, data) => blobs::inline(media_type, data.unwrap_or_default().to_owned()),
-                });
-                done.insert(key.clone(), Value::Null);
-            }
-            update.messages.push(Message::human_blocks(content));
-            update = update.with_data(IMAGES, Value::Object(done));
         }
         Ok(Hook::from(update))
     }
@@ -395,15 +606,38 @@ impl Middleware for Filesystem {
         Ok(Hook { deny, ..Hook::default() })
     }
 
-    async fn wrap_model_call(
+    /// Python's `wrap_model_call`: frames of videos follow the tool
+    /// results, stored media is put back, and when the provider rejects the
+    /// request (HTTP 400) media read since the last reply are replaced with
+    /// a notice, in the request and in the state, and the call is repeated.
+    async fn wrap_model_call_extended(
         &self,
         mut request: ModelRequest,
         next: NextModel<'_>,
-    ) -> Result<AiMessage> {
+    ) -> Result<ExtendedModelResponse> {
         // Like Python, no tool-usage prose: the tools describe themselves.
+        let messages = std::mem::take(&mut request.chat.messages);
+        request.chat.messages = move_media_results_after_tool_results(messages);
         let state = Arc::clone(&request.state);
         let run = Run { state: &state, context: &request.context };
         self.cache.restore(&*self.tools.backend, &mut request.chat.messages, run).await;
-        next.run(request).await
+        match next.call(request.clone()).await {
+            Err(error) if error.model_error_kind() == Some(ModelErrorKind::InvalidRequest) => {
+                let Some(messages) = replace_rejected_file_content(&request.chat.messages) else {
+                    return Err(error);
+                };
+                let replacements: Vec<_> = messages
+                    .iter()
+                    .zip(&request.chat.messages)
+                    .filter(|(new, old)| new != old)
+                    .map(|(new, _)| new.clone())
+                    .collect();
+                request.chat.messages = messages;
+                let response = next.call(request).await?;
+                let update = AgentUpdate { messages: replacements, ..AgentUpdate::default() };
+                Ok(ExtendedModelResponse::new(response, update))
+            }
+            other => other.map(ExtendedModelResponse::from),
+        }
     }
 }

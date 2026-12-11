@@ -5,14 +5,17 @@ use std::fmt::Write;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, Weak};
 
 use async_trait::async_trait;
-use langchain::agents::middleware::Middleware;
+use langchain::agents::middleware::{
+    Middleware, ModelRequest, NextModel, append_to_system_message,
+};
 use langchain::agents::{
-    Agent, AgentState, AgentTool, AgentUpdate, Counters, DecisionKind, Finish, StateSchema,
-    ToolOutput, ToolRuntime,
+    Agent, AgentState, AgentTool, AgentUpdate, Counters, DecisionKind, Finish, ResponseFormat,
+    StateSchema, ToolOutput, ToolRuntime,
 };
 use langchain::tools::ToolDefinition;
 use langchain::utils::OutputSchema;
-use langchain::{ChatModel, Error, Message, Result};
+use langchain::{AiMessage, ChatModel, Error, Message, Result};
+use langgraph::RunConfig;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,15 +33,20 @@ pub struct SubAgent {
     pub(crate) description: String,
     pub(crate) system: String,
     pub(crate) model: Option<Arc<dyn ChatModel>>,
+    /// A `provider:model` string, Python's `model` given as a string, built
+    /// by [`resolve_model`](crate::profiles::resolve_model).
+    pub(crate) model_spec: Option<String>,
     pub(crate) tools: Option<Vec<Arc<dyn AgentTool>>>,
     pub(crate) permissions: Option<Permissions>,
     pub(crate) middleware: Vec<Arc<dyn Middleware>>,
     pub(crate) skills: Vec<String>,
-    pub(crate) output_schema: Option<OutputSchema>,
+    pub(crate) response_format: Option<ResponseFormat>,
     pub(crate) fork: bool,
     pub(crate) approve: Option<crate::agent::Approvals>,
     /// Whether `system` already has the harness profile's prompts.
     pub(crate) prompt_ready: bool,
+    /// The built-in `general-purpose` subagent.
+    pub(crate) general_purpose: bool,
     /// An agent built elsewhere, Python's `CompiledSubAgent`.
     pub(crate) prebuilt: Option<Agent>,
 }
@@ -55,22 +63,47 @@ impl SubAgent {
             description: description.into(),
             system: system.into(),
             model: None,
+            model_spec: None,
             tools: None,
             permissions: None,
             middleware: Vec::new(),
             skills: Vec::new(),
-            output_schema: None,
+            response_format: None,
             fork: false,
             approve: None,
             prompt_ready: false,
+            general_purpose: false,
             prebuilt: None,
         }
+    }
+
+    /// An agent built elsewhere, Python's `CompiledSubAgent`: it runs inside
+    /// the main agent and is saved by the main agent's checkpointer, so build
+    /// it without a checkpointer of its own. It gets no file tools or
+    /// settings from the deep agent; [`with_fork`](Self::with_fork) still
+    /// starts it with the main conversation.
+    pub fn prebuilt(name: impl Into<String>, description: impl Into<String>, agent: Agent) -> Self {
+        let mut subagent = Self::new(name, description, "");
+        subagent.prebuilt = Some(agent);
+        subagent
     }
 
     /// Uses another model.
     #[must_use]
     pub fn with_model(mut self, model: Arc<dyn ChatModel>) -> Self {
         self.model = Some(model);
+        self.model_spec = None;
+        self
+    }
+
+    /// Uses the model a `provider:model` string names, such as
+    /// `"openai:gpt-5.5"`, built as Python's `resolve_model` builds it when
+    /// the deep agent is built; the harness profile is looked up by this
+    /// string.
+    #[must_use]
+    pub fn with_model_spec(mut self, spec: impl Into<String>) -> Self {
+        self.model_spec = Some(spec.into());
+        self.model = None;
         self
     }
 
@@ -132,10 +165,21 @@ impl SubAgent {
         self
     }
 
-    /// Makes it answer with JSON of this form.
+    /// Makes it answer with JSON of this form, constrained by the provider.
     #[must_use]
     pub fn with_output_schema(mut self, schema: OutputSchema) -> Self {
-        self.output_schema = Some(schema);
+        self.response_format = Some(ResponseFormat::Provider(schema.into()));
+        self
+    }
+
+    /// Asks it for a structured answer, Python's `response_format` of the
+    /// spec: a [`ToolStrategy`](langchain::agents::ToolStrategy), a
+    /// [`ProviderStrategy`](langchain::agents::ProviderStrategy), or a schema
+    /// alone, whose strategy suits the model. Its answer is given to the main
+    /// agent as JSON. A fork does not inherit the main agent's.
+    #[must_use]
+    pub fn with_response_format(mut self, format: impl Into<ResponseFormat>) -> Self {
+        self.response_format = Some(format.into());
         self
     }
 }
@@ -253,8 +297,23 @@ Specify subagent_type to select the agent. Usage notes:
 /// `_build_task_tool` describes them.
 pub(crate) fn task_definition<'a>(
     agents: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
+    template: Option<&str>,
 ) -> Result<ToolDefinition> {
-    // Python's `_describe_subagent_for_tool`, one line each.
+    let listing = describe_agents(agents);
+    // Python: the built-in template, or the given one formatted when it has
+    // `{available_agents}`, or else taken as it is.
+    let text = match template {
+        None => format_available_agents(TASK_TOOL_DESCRIPTION, &listing)?,
+        Some(template) if template.contains("{available_agents}") => {
+            format_available_agents(template, &listing)?
+        }
+        Some(template) => template.to_owned(),
+    };
+    ToolDefinition::of::<Task>("task", text)
+}
+
+/// Python's `_describe_subagent_for_tool`, one line each.
+fn describe_agents<'a>(agents: impl IntoIterator<Item = (&'a str, &'a str, bool)>) -> String {
     let lines: Vec<String> = agents
         .into_iter()
         .map(|(name, description, forked)| {
@@ -262,8 +321,41 @@ pub(crate) fn task_definition<'a>(
             format!("- {name}: {description}{note}")
         })
         .collect();
-    let text = TASK_TOOL_DESCRIPTION.replace("{available_agents}", &lines.join("\n"));
-    ToolDefinition::of::<Task>("task", text)
+    lines.join("\n")
+}
+
+/// Python's `template.format(available_agents=...)`: `{{` and `}}` are
+/// braces, `{available_agents}` the listing, and any other field an error,
+/// as Python's `KeyError`.
+fn format_available_agents(template: &str, listing: &str) -> Result<String> {
+    let mut text = String::with_capacity(template.len() + listing.len());
+    let mut rest = template;
+    while let Some(index) = rest.find(['{', '}']) {
+        text.push_str(&rest[..index]);
+        let tail = &rest[index..];
+        if let Some(after) = tail.strip_prefix("{{") {
+            text.push('{');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("}}") {
+            text.push('}');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("{available_agents}") {
+            text.push_str(listing);
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix('{') {
+            let field = after.split('}').next().unwrap_or_default();
+            return Err(Error::Config(format!(
+                "the `task` tool description has an unknown field {{{field}}}; only \
+                 {{available_agents}} can be filled in (write braces as {{{{ and }}}})"
+            )));
+        } else {
+            return Err(Error::Config(
+                "Single '}' encountered in format string of the `task` tool description".into(),
+            ));
+        }
+    }
+    text.push_str(rest);
+    Ok(text)
 }
 
 struct TaskTool {
@@ -271,6 +363,13 @@ struct TaskTool {
     agents: BTreeMap<String, Agent>,
     descriptions: Vec<(String, String)>,
     forks: BTreeSet<String>,
+    /// Forks built elsewhere, Python's forked `CompiledSubAgent`: opaque, so
+    /// they get the state a plain subagent gets, with the conversation.
+    prebuilt_forks: BTreeSet<String>,
+    /// Python's `task_description`.
+    template: Option<String>,
+    /// Python's `SubAgentMiddleware(system_prompt=...)`, with the listing.
+    system_prompt: Option<String>,
     /// A fork's own instructions, given with its task.
     instructions: BTreeMap<String, String>,
     /// Python's `private_state_keys`: private state of the main agent, which
@@ -292,20 +391,47 @@ impl SubAgents {
         let mut descriptions = Vec::new();
         for (name, description, agent) in agents {
             if all.insert(name.clone(), agent).is_some() {
-                return Err(Error::Config(format!("two subagents are named `{name}`")));
+                // Python's `_validate_unique_subagent_names`.
+                return Err(Error::Config(format!(
+                    "Duplicate subagent name '{name}'; each subagent must have a unique name."
+                )));
             }
             descriptions.push((name, description));
         }
-        let definition =
-            task_definition(descriptions.iter().map(|(n, d)| (n.as_str(), d.as_str(), false)))?;
+        if all.is_empty() {
+            return Err(Error::Config("At least one subagent must be specified".into()));
+        }
+        let definition = task_definition(
+            descriptions.iter().map(|(n, d)| (n.as_str(), d.as_str(), false)),
+            None,
+        )?;
         Ok(Self(Arc::new(TaskTool {
             definition,
             agents: all,
             descriptions,
             forks: BTreeSet::new(),
+            prebuilt_forks: BTreeSet::new(),
+            template: None,
+            system_prompt: None,
             instructions: BTreeMap::new(),
             private: RwLock::default(),
         })))
+    }
+
+    /// Rebuilds the tool's description after a change.
+    fn describe(tool: &mut TaskTool) -> Result<()> {
+        let forks = &tool.forks;
+        let entries =
+            tool.descriptions.iter().map(|(n, d)| (n.as_str(), d.as_str(), forks.contains(n)));
+        tool.definition = task_definition(entries, tool.template.as_deref())?;
+        if let Some(prompt) = &tool.system_prompt {
+            let listing = describe_agents(
+                tool.descriptions.iter().map(|(n, d)| (n.as_str(), d.as_str(), forks.contains(n))),
+            );
+            let base = prompt.split("\n\nAvailable subagent types:\n\n").next().unwrap_or(prompt);
+            tool.system_prompt = Some(format!("{base}\n\nAvailable subagent types:\n\n{listing}"));
+        }
+        Ok(())
     }
 
     /// Starts these subagents with a copy of the main conversation and the
@@ -314,12 +440,46 @@ impl SubAgents {
     pub fn with_forks<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> Self {
         if let Some(tool) = Arc::get_mut(&mut self.0) {
             tool.forks.extend(names.into_iter().map(str::to_owned));
-            let forks = &tool.forks;
-            let entries =
-                tool.descriptions.iter().map(|(n, d)| (n.as_str(), d.as_str(), forks.contains(n)));
-            if let Ok(definition) = task_definition(entries) {
-                tool.definition = definition;
-            }
+            let _ = Self::describe(tool);
+        }
+        self
+    }
+
+    /// Marks forks that were built elsewhere, Python's forked
+    /// `CompiledSubAgent`: they start with the main conversation but get only
+    /// the state a plain subagent gets, as the state of an agent built
+    /// elsewhere is its own. Also makes them forks.
+    #[must_use]
+    pub fn with_prebuilt_forks<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> Self {
+        let names: Vec<&str> = names.into_iter().collect();
+        if let Some(tool) = Arc::get_mut(&mut self.0) {
+            tool.prebuilt_forks.extend(names.iter().map(|name| (*name).to_owned()));
+        }
+        self.with_forks(names)
+    }
+
+    /// Replaces the description of the `task` tool, Python's
+    /// `task_description`: `{available_agents}` in it is replaced with the
+    /// list of subagents (`{{` and `}}` are braces); without it, the text is
+    /// used as it is. [`create_deep_agent`](crate::create_deep_agent) passes
+    /// the harness profile's `tool_description_overrides["task"]`.
+    pub fn with_task_description(mut self, template: impl Into<String>) -> Result<Self> {
+        if let Some(tool) = Arc::get_mut(&mut self.0) {
+            tool.template = Some(template.into());
+            Self::describe(tool)?;
+        }
+        Ok(self)
+    }
+
+    /// Adds instructions about the `task` tool to the system prompt, then
+    /// `Available subagent types:` and the list of subagents, Python's
+    /// `system_prompt` argument. There are none by default, as in Python.
+    #[must_use]
+    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
+        let prompt = prompt.into();
+        if let Some(tool) = Arc::get_mut(&mut self.0) {
+            tool.system_prompt = (!prompt.is_empty()).then_some(prompt);
+            let _ = Self::describe(tool);
         }
         self
     }
@@ -370,13 +530,27 @@ impl Middleware for SubAgents {
     fn tools(&self) -> Result<Vec<Arc<dyn AgentTool>>> {
         Ok(vec![self.0.clone()])
     }
+
+    async fn wrap_model_call(
+        &self,
+        mut request: ModelRequest,
+        next: NextModel<'_>,
+    ) -> Result<AiMessage> {
+        if let Some(prompt) = &self.0.system_prompt {
+            request.system_message =
+                Some(append_to_system_message(request.system_message.as_ref(), prompt));
+        }
+        next.run(request).await
+    }
 }
 
 impl TaskTool {
     /// The subagent's input state, Python's `_validate_and_prepare_state`.
     fn inputs(&self, name: &str, state: &AgentState) -> BTreeMap<String, Value> {
         let private = self.private.read().unwrap_or_else(PoisonError::into_inner);
-        let fork = self.forks.contains(name);
+        // A fork built elsewhere is opaque: it gets what a plain subagent
+        // gets (Python's forked `CompiledSubAgent`).
+        let fork = self.forks.contains(name) && !self.prebuilt_forks.contains(name);
         let mut inputs: BTreeMap<String, Value> = state
             .data
             .iter()
@@ -475,7 +649,19 @@ impl AgentTool for TaskTool {
                 input.replace_data.insert(key.clone(), value.clone());
             }
         }
-        let state = match runtime.context.invoke(agent.graph(), "task", input).await {
+        // Python's `_run_subagent`: the namespace the subagent saved its
+        // checkpoints under, if it saved any, which a client can load its
+        // history from. It runs as the first graph of this `task` call.
+        let checkpoint_ns =
+            runtime.context.thread_id().is_some().then(|| runtime.context.checkpoint_ns());
+        // Python's `subagent_config`: the tracing tag and the `task` call's
+        // id, which checkpoints copy into their metadata (Python's
+        // `configurable` keys reach the metadata the same way).
+        let config = RunConfig::default()
+            .with_metadata("ls_agent_type", "subagent")
+            .with_metadata("lc_subagent_tool_call_id", runtime.call_id.clone());
+        let graph = named_graph(agent, &task.subagent_type);
+        let state = match run_subagent(&runtime.context, &graph, "task", input, &config).await {
             Ok(state) => state,
             // Python's `_refusal_notice_for`: a refusal is the task's result.
             Err(Error::ModelRefusal { message, raw_message }) => {
@@ -485,20 +671,32 @@ impl AgentTool for TaskTool {
                     .unwrap_or(Refusal { text: Some(message), category: None });
                 return Ok(ToolOutput::from(refusal_notice(&refusal)));
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // A structured answer that failed because the model refused.
+                if let Error::StructuredOutputValidation { ai_message, .. } = &error
+                    && let Some(refusal) = refusal_of(ai_message)
+                {
+                    return Ok(ToolOutput::from(refusal_notice(&refusal)));
+                }
+                return Err(error);
+            }
         };
 
         let mut update = self.changes(agent, &inputs, &state)?;
         // Counts towards the main agent's token budget.
         update.work = Counters { usage: state.run.usage.clone(), ..Counters::default() };
         let text = task_result(&state);
-        let output = match state.finish {
+        let mut output = match Some(state.finished()) {
             Some(Finish::Completed) => ToolOutput::from(text),
             reason => {
                 let reason = reason.unwrap_or(Finish::Stopped);
                 ToolOutput::error(format!("the subagent did not finish ({reason:?}). {text}"))
             }
         };
+        // The model never sees the artifact.
+        if let Some(namespace) = checkpoint_ns.filter(|ns| !ns.is_empty()) {
+            output = output.with_artifact(serde_json::json!({ "checkpoint_ns": namespace }));
+        }
         Ok(output.with_update(update))
     }
 }
@@ -729,6 +927,48 @@ pub(crate) fn file_changes(
         .collect()
 }
 
+/// The graph of a subagent with Python's `with_config` of a compiled one:
+/// `lc_agent_name` and the run name are its name in the `task` tool. Agents
+/// described here already have them.
+pub(crate) fn named_graph(
+    agent: &Agent,
+    name: &str,
+) -> langgraph::Graph<langchain::agents::AgentState> {
+    agent
+        .graph()
+        .with_config(RunConfig::default().with_metadata("lc_agent_name", name).with_run_name(name))
+}
+
+/// Runs a subagent's graph as this node's call `name` on a task of its own,
+/// so its polls start on a fresh stack instead of nesting inside the main
+/// agent's (each level of agents would otherwise add to the depth). It is
+/// cancelled when the call is.
+pub(crate) async fn run_subagent(
+    context: &langgraph::Context,
+    graph: &langgraph::Graph<langchain::agents::AgentState>,
+    name: &str,
+    input: <langchain::agents::AgentState as langgraph::State>::Update,
+    config: &RunConfig,
+) -> Result<langchain::agents::AgentState> {
+    /// Aborts the subagent's task when the `task` call is dropped.
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let context = context.clone();
+    let graph = graph.clone();
+    let name = name.to_owned();
+    let config = config.clone();
+    let handle =
+        tokio::spawn(
+            async move { context.invoke_with_config(&graph, &name, input, &config).await },
+        );
+    let _guard = AbortOnDrop(handle.abort_handle());
+    handle.await.map_err(|error| Error::Tool(format!("subagent run failed: {error}")))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -740,10 +980,7 @@ mod tests {
             messages: vec![Message::Ai(langchain::AiMessage::new("text"))],
             ..AgentState::default()
         };
-        state.data.insert(
-            "structured_response".into(),
-            json!({"name": "Answer", "value": {"city": "Zürich", "n": [1, 2]}}),
-        );
+        state.data.insert("structured_response".into(), json!({"city": "Zürich", "n": [1, 2]}));
         // `json.dumps`: `", "` and `": "`, and what is not ASCII escaped.
         assert_eq!(task_result(&state), r#"{"city": "Z\u00fcrich", "n": [1, 2]}"#);
 

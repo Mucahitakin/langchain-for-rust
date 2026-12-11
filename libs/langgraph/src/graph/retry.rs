@@ -161,7 +161,7 @@ impl From<langchain_core::utils::RetryPolicy> for RetryPolicy {
 ///
 /// | Error | Python counterpart | Retried |
 /// |---|---|---|
-/// | [`Error::InvalidInput`], [`Error::Config`], [`Error::Parse`] | `ValueError` | no |
+/// | [`Error::InvalidInput`], [`Error::Value`], [`Error::Config`], [`Error::Parse`] | `ValueError` | no |
 /// | [`Error::Template`] | `KeyError` (`LookupError`) | no |
 /// | [`Error::LimitExceeded`] | `GraphRecursionError` (`RuntimeError`) | no |
 /// | [`Error::Provider`] (any status) | a provider SDK exception such as `openai.RateLimitError` | yes |
@@ -176,7 +176,10 @@ pub fn default_retry_on(error: &Error) -> bool {
         | Error::Parse(_)
         | Error::Template(_)
         | Error::LimitExceeded(_)
+        // Python's `ValueError` and `RuntimeError`.
+        | Error::Value(_)
         | Error::Interrupted
+        | Error::Drained(_)
         | Error::Handoff => false,
         // Python's chat models raise SDK exceptions (`openai.RateLimitError`,
         // `anthropic.APIStatusError`, ...), which are plain `Exception`s and so

@@ -106,7 +106,7 @@ async fn a_plain_tool_reads_the_run_and_updates_the_state() {
 }
 
 #[tokio::test]
-async fn a_tool_can_add_messages_and_end_the_run() {
+async fn a_tool_s_goto_end_adds_its_messages_and_the_model_goes_on() {
     let finish = FnTool::with_runtime("finish", "Ends.", |_: NoArgs, _: ToolRuntime| async {
         Ok(ToolCommand::new("finished").with_messages(vec![Message::human("noted")])?.goto("end"))
     })
@@ -115,10 +115,12 @@ async fn a_tool_can_add_messages_and_end_the_run() {
     let agent = create_agent(model.clone()).tool(finish).build().unwrap();
     let outcome = agent.run("go").await.unwrap();
 
+    // As in Python, where a node's `Command(goto=END)` writes nothing, the
+    // edge after the tools leads back to the model.
     assert_eq!(outcome.finish, Finish::Completed);
-    assert_eq!(model.requests().len(), 1);
+    assert_eq!(model.requests().len(), 2);
     let texts: Vec<String> = outcome.messages().iter().map(Message::text).collect();
-    assert_eq!(texts, ["go", "", "finished", "noted"]);
+    assert_eq!(texts, ["go", "", "finished", "noted", "never"]);
     // The jump is not kept for the next run.
     assert!(outcome.state.data.get("jump_to").is_none_or(Value::is_null));
 }
@@ -186,6 +188,10 @@ async fn interrupts_before_and_after_steps() {
     assert_eq!((paused.finish, paused.messages().len()), (Finish::Interrupted, 2));
     // As in Python, where the model leads straight to the tools, continuing
     // past the pause after the model does not pause again before the tools.
+    // Python pauses after the model's last reply too (`interrupt_after`
+    // fires whether or not anything follows).
+    let again = agent.resume(Input::Continue, &thread).await.unwrap();
+    assert_eq!((again.finish, again.messages().len()), (Finish::Interrupted, 4));
     let done = agent.resume(Input::Continue, &thread).await.unwrap();
     assert_eq!((done.finish, done.messages().len()), (Finish::Completed, 4));
     assert_eq!(done.text(), "done");

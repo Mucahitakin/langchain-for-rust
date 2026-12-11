@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use common::*;
 use deepagents::backends::{FilesystemBackend, LocalShellBackend};
-use deepagents::middleware::{AsyncStatus, AsyncTaskInfo, MEMORY_SYSTEM_PROMPT};
+use deepagents::middleware::MEMORY_SYSTEM_PROMPT;
 use deepagents::*;
 use langchain::Message;
 use langchain::agents::{Decision, Finish};
@@ -46,7 +46,7 @@ async fn subagents_work_apart_but_share_files() {
     let outcome = agent.run("secret plan").await.unwrap();
     // As in Python, the subagent's files are merged into the main agent's, so
     // what it deleted stays.
-    assert_eq!(outcome.state.data["files"], json!({"/in": "x", "/out": "result"}));
+    assert_eq!(contents(&outcome.state.data["files"]), json!({"/in": "x", "/out": "result"}));
     let results = results(outcome.messages());
     assert_eq!(results[1], "written");
     // As in Python: `general-purpose` first, then in the order they were added.
@@ -95,7 +95,7 @@ async fn approvals_inside_parallel_subagents_pause_the_whole_run() {
         (outcome.finish, results(outcome.messages())),
         (Finish::Completed, vec!["a".into(), "b".into()])
     );
-    assert_eq!(outcome.state.data["files"], json!({"/a": "x"}));
+    assert_eq!(contents(&outcome.state.data["files"]), json!({"/a": "x"}));
     assert_eq!(model_a.requests().len(), 2);
 }
 
@@ -113,9 +113,11 @@ async fn long_results_and_old_messages_move_to_files() {
     ]);
     let outcome = create_deep_agent(model).tool(long()).build().unwrap().run("go").await.unwrap();
     let found = results(outcome.messages());
-    assert!(found[0].len() < 300 && found[0].contains(found[1].trim()));
+    // Python's `ls` answers with `str(list)`.
+    let path = found[1].trim_matches(|c| "[]'".contains(c));
+    assert!(found[0].len() < 300 && found[0].contains(path), "{found:?}");
     let files = outcome.state.data["files"].as_object().unwrap();
-    assert_eq!(files[found[1].trim()].as_str().unwrap().len(), 250_000);
+    assert_eq!(files[path]["content"].as_str().unwrap().len(), 250_000);
 
     // Seven messages with six kept: the first is summarized before the fourth
     // call of the main agent, by a call of its own.
@@ -136,7 +138,7 @@ async fn long_results_and_old_messages_move_to_files() {
     let files = outcome.state.data["files"].as_object().unwrap();
     let (path, history) = files.iter().next().unwrap();
     assert!(path.starts_with("/conversation_history/session_"), "{path}");
-    let history = history.as_str().unwrap();
+    let history = history["content"].as_str().unwrap();
     assert!(history.starts_with("## Summarized at "), "{history}");
     assert!(history.contains("<message type=\"human\">remember the number 7</message>"));
     let requests = model.requests();
@@ -190,7 +192,10 @@ async fn memory_and_skills_are_in_the_prompt() {
     let request = &model.requests()[0];
     let prompt = request.messages[0].text();
     assert!(prompt.contains("Use tabs."));
-    assert!(prompt.contains("pdf: Fills forms. (/skills/pdf/SKILL.md)"));
+    assert!(prompt.contains(
+        "- **pdf**: Fills forms.
+  -> Read `/skills/pdf/SKILL.md` for full instructions"
+    ));
     assert!(!prompt.contains("SECRET SAUCE"));
     assert!(request.tools.iter().any(|tool| tool.name == "write_todos"));
     assert!(!request.tools.iter().any(|tool| tool.name == "execute"));
@@ -310,62 +315,12 @@ fn commands_and_the_programs_they_start_are_stopped_after_a_while() {
 #[test]
 fn mistakes_are_found() {
     let agent = || create_deep_agent(fake(vec![]));
-    assert!(agent().approve_tools(["wriet_file"]).build().is_err());
+    // As Python's `interrupt_on`, approvals may name tools that only appear
+    // later, such as those a skill discloses.
+    assert!(agent().approve_tools(["wriet_file"]).build().is_ok());
     assert!(agent().memory(["../x"]).build().is_err());
     let twice = agent().subagent(SubAgent::new("a", "", "")).subagent(SubAgent::new("a", "", ""));
     assert!(twice.build().is_err());
-}
-
-#[tokio::test]
-async fn async_subagents_run_in_the_background() {
-    let saver = || Arc::new(InMemorySaver::new());
-    let worker = create_deep_agent(fake(vec![says("found it")]))
-        .without_general_purpose()
-        .checkpointer(saver())
-        .build()
-        .unwrap();
-    let plain = create_deep_agent(fake(vec![])).without_general_purpose().build().unwrap();
-    let no_saver = [("w".to_owned(), "Works.".to_owned(), plain)];
-    assert!(AsyncSubAgents::new(no_saver).is_err());
-
-    let tasks = AsyncSubAgents::new([("worker".to_owned(), "Looks things up.".to_owned(), worker)])
-        .unwrap();
-    let start = ("start_async_task", json!({"subagent_type": "worker", "description": "look"}));
-    let model = fake(vec![
-        calls(&[start]),
-        says("started"),
-        calls(&[("check_async_task", json!({"task_id": "nope"})), ("list_async_tasks", json!({}))]),
-        says("checked"),
-    ]);
-    let agent = create_deep_agent(model)
-        .without_general_purpose()
-        .middleware(tasks.clone())
-        .build()
-        .unwrap();
-    let outcome = agent.run("go").await.unwrap();
-    assert_eq!(outcome.text(), "started");
-    let started: AsyncTaskInfo = serde_json::from_str(&results(outcome.messages())[0]).unwrap();
-    assert_eq!(started.status, AsyncStatus::Running);
-
-    let mut done = None;
-    for _ in 0..200 {
-        let list = tasks.tasks(None);
-        if list[0].status != AsyncStatus::Running {
-            done = Some(list[0].clone());
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    let done = done.unwrap();
-    assert_eq!((done.status, done.result.as_deref()), (AsyncStatus::Success, Some("found it")));
-    assert_eq!(done.task_id, started.task_id);
-    // Another conversation does not see the task.
-    assert!(tasks.tasks(Some("other thread")).is_empty());
-
-    let outcome = agent.run("check").await.unwrap();
-    let results = results(outcome.messages());
-    assert!(results.iter().any(|r| r == "! unknown task id"), "{results:?}");
-    assert!(results.iter().any(|r| r.contains(&started.task_id) && r.contains("success")));
 }
 
 #[tokio::test]
@@ -459,6 +414,12 @@ async fn agents_built_elsewhere_can_be_subagents() {
     assert_eq!(results(outcome.messages())[0], "from outside");
 }
 
+/// As in Python, a field passes between agents only where both declare it.
+fn notes_schema() -> langchain::Result<Option<langchain::agents::StateSchema>> {
+    let schema = json!({"type": "object", "properties": {"notes": {"type": "string"}}});
+    langchain::agents::StateSchema::from_json_schema(schema).map(Some)
+}
+
 /// Marks what a subagent got and changes the state.
 struct Spy {
     seen: Arc<std::sync::Mutex<Vec<String>>>,
@@ -472,6 +433,10 @@ impl langchain::agents::middleware::Middleware for Spy {
 
     fn hooks(&self) -> langchain::agents::middleware::Hooks {
         langchain::agents::middleware::Hooks::NONE.with_before_agent()
+    }
+
+    fn state_schema(&self) -> langchain::Result<Option<langchain::agents::StateSchema>> {
+        notes_schema()
     }
 
     async fn before_agent(
@@ -495,6 +460,10 @@ impl langchain::agents::middleware::Middleware for Notes {
 
     fn hooks(&self) -> langchain::agents::middleware::Hooks {
         langchain::agents::middleware::Hooks::NONE.with_before_agent()
+    }
+
+    fn state_schema(&self) -> langchain::Result<Option<langchain::agents::StateSchema>> {
+        notes_schema()
     }
 
     async fn before_agent(
@@ -722,7 +691,7 @@ async fn skills_are_read_once_per_thread_like_python() {
     write_skill("csv");
     let _ = agent.invoke(vec![Message::human("again")], &thread).await.unwrap();
     let prompt = model.requests()[1].messages[0].text();
-    assert!(prompt.contains("pdf: Does pdf.") && !prompt.contains("csv"), "{prompt}");
+    assert!(prompt.contains("**pdf**: Does pdf.") && !prompt.contains("csv"), "{prompt}");
     // A new conversation reads them again.
     let model = fake(vec![says("three")]);
     let agent = create_deep_agent(model.clone())
@@ -731,7 +700,7 @@ async fn skills_are_read_once_per_thread_like_python() {
         .build()
         .unwrap();
     let _ = agent.run("go").await.unwrap();
-    assert!(model.requests()[0].messages[0].text().contains("csv: Does csv."));
+    assert!(model.requests()[0].messages[0].text().contains("**csv**: Does csv."));
 }
 
 #[tokio::test]

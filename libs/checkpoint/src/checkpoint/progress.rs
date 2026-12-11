@@ -21,10 +21,10 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use super::base::{
-    ERROR, INTERRUPT, NO_WRITES, NULL_TASK_ID, PendingWrite, RESUME, SCHEDULED, TASKS, Task,
-    TaskProgress,
+    CHECKPOINT_VERSION, ERROR, ERROR_SOURCE_NODE, INTERRUPT, NO_WRITES, NULL_TASK_ID, PendingWrite,
+    RESUME, SCHEDULED, TASKS, Task, TaskProgress,
 };
-use super::id::hashed_id;
+use super::id::{task_id, uuid5};
 
 /// Prefix of the channels that schedule a node.
 pub const BRANCH_PREFIX: &str = "branch:to:";
@@ -74,21 +74,128 @@ pub fn pull_path(node: &str) -> String {
     format!("~{PULL}, {node}")
 }
 
-/// Python's `task_path_str((PUSH, index))`.
+/// Python's `task_path_str` of the path of the run sent at `index`,
+/// `(PUSH, index, False)`.
 pub fn push_path(index: usize) -> String {
-    format!("~{PUSH}, {index:010}")
+    format!("~{PUSH}, {index:010}, 0000000000")
+}
+
+/// Python's `task_path_str` of a task path given as JSON: a list is `~`
+/// and its items joined with `, `, an integer is written with ten digits,
+/// as is a boolean (Python's `True` is the integer 1), and a string is
+/// itself.
+pub fn task_path_str(path: &Value) -> String {
+    match path {
+        Value::Array(items) => {
+            format!("~{}", items.iter().map(task_path_str).collect::<Vec<_>>().join(", "))
+        }
+        Value::Bool(flag) => format!("{:010}", u8::from(*flag)),
+        Value::Number(number) => match number.as_i64() {
+            Some(n) if n < 0 => format!("-{:09}", n.unsigned_abs()),
+            Some(n) => format!("{n:010}"),
+            None => number.to_string(),
+        },
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Python's `checkpoint_ns` of a task of `node` in a graph whose namespace
+/// is `parent_ns`: `parent_ns|node`, or `node` at the top.
+pub fn task_namespace(parent_ns: &str, node: &str) -> String {
+    if parent_ns.is_empty() { node.to_owned() } else { format!("{parent_ns}|{node}") }
+}
+
+/// The channels that schedule `node` in a graph without joins into it,
+/// Python's `PregelNode.triggers` of a state graph: [`START`] for the input
+/// task, `branch:to:{node}` for the others. A node that joins edges also has
+/// the join channels into it.
+pub fn default_triggers(node: &str) -> Vec<String> {
+    if node == START { vec![START.to_owned()] } else { vec![format!("{BRANCH_PREFIX}{node}")] }
 }
 
 /// The identifier of the task of `node` scheduled by checkpoint
-/// `checkpoint_id` (its step `step`) in namespace `ns`, the same every time
-/// it is computed.
-pub fn pull_task_id(checkpoint_id: &str, ns: &str, step: i64, node: &str) -> String {
-    hashed_id(&[checkpoint_id, ns, &step.to_string(), PULL, node])
+/// `checkpoint_id` (format version `version`) of a graph in namespace `ns`,
+/// running in step `step`, triggered by `triggers`: Python's
+/// `task_id_func(checkpoint_id_bytes, checkpoint_ns, str(step), name, PULL,
+/// *sorted(triggers))`, the same every time it is computed.
+pub fn pull_task_id_with(
+    version: u32,
+    checkpoint_id: &str,
+    ns: &str,
+    step: i64,
+    node: &str,
+    triggers: &[String],
+) -> String {
+    let mut triggers: Vec<&str> = triggers.iter().map(String::as_str).collect();
+    triggers.sort_unstable();
+    let task_ns = task_namespace(ns, node);
+    let step = step.to_string();
+    let mut parts = vec![task_ns.as_str(), step.as_str(), node, PULL];
+    parts.extend(triggers);
+    task_id(version, checkpoint_id, &parts)
 }
 
-/// The identifier of run `index` with its own argument.
+/// [`pull_task_id_with`] for the latest checkpoint format and the
+/// [`default_triggers`] of `node`.
+pub fn pull_task_id(checkpoint_id: &str, ns: &str, step: i64, node: &str) -> String {
+    pull_task_id_with(CHECKPOINT_VERSION, checkpoint_id, ns, step, node, &default_triggers(node))
+}
+
+/// The identifier of the run of `node` with its own argument at `index`
+/// among the runs sent: Python's `task_id_func(checkpoint_id_bytes,
+/// checkpoint_ns, str(step), packet.node, PUSH, str(idx))`.
+pub fn push_task_id_with(
+    version: u32,
+    checkpoint_id: &str,
+    ns: &str,
+    step: i64,
+    node: &str,
+    index: usize,
+) -> String {
+    let task_ns = task_namespace(ns, node);
+    let parts = [task_ns.as_str(), &step.to_string(), node, PUSH, &index.to_string()];
+    task_id(version, checkpoint_id, &parts)
+}
+
+/// [`push_task_id_with`] for the latest checkpoint format.
 pub fn push_task_id(checkpoint_id: &str, ns: &str, step: i64, node: &str, index: usize) -> String {
-    hashed_id(&[checkpoint_id, ns, &step.to_string(), PUSH, node, &index.to_string()])
+    push_task_id_with(CHECKPOINT_VERSION, checkpoint_id, ns, step, node, index)
+}
+
+/// The identifier of the task of error handler `handler` that handles the
+/// failure of task `failed_id`, Python's `_schedule_error_handler`:
+/// `task_id_func(checkpoint_id_bytes, checkpoint_ns, str(step), handler,
+/// PUSH, "node_error_handler", failed_task.id)`.
+pub fn error_handler_task_id(
+    version: u32,
+    checkpoint_id: &str,
+    ns: &str,
+    step: i64,
+    handler: &str,
+    failed_id: &str,
+) -> String {
+    let task_ns = task_namespace(ns, handler);
+    let parts =
+        [task_ns.as_str(), &step.to_string(), handler, PUSH, "node_error_handler", failed_id];
+    task_id(version, checkpoint_id, &parts)
+}
+
+/// The identifier of update `index` of an `update_state` superstep that
+/// has no scheduled task to reuse, Python's `_update_task_id`:
+/// `uuid5(UUID(checkpoint_id), "__interrupt__")` for the first,
+/// `"__interrupt__:{index}"` for the others.
+pub fn update_task_id(checkpoint_id: &str, index: usize) -> String {
+    match index {
+        0 => uuid5(checkpoint_id, INTERRUPT),
+        index => uuid5(checkpoint_id, &format!("{INTERRUPT}:{index}")),
+    }
+}
+
+/// Python's `task_path_str((INTERRUPT, index))`: the path of the writes of
+/// update `index` of an `update_state` superstep.
+pub fn update_task_path(index: usize) -> String {
+    format!("~{INTERRUPT}, {index:010}")
 }
 
 /// The path of each task, in the order [`scheduled_tasks`] gives them.
@@ -129,16 +236,41 @@ pub fn sort_tasks(tasks: &mut Vec<Task>) {
     });
 }
 
-/// Gives tasks in the order of [`sort_tasks`] their identifiers.
+/// Gives tasks in the order of [`sort_tasks`] their identifiers, as
+/// [`assign_task_ids_with`] does with the latest checkpoint format and the
+/// [`default_triggers`] of each node.
 pub fn assign_task_ids(tasks: &mut [Task], checkpoint_id: &str, ns: &str, step: i64) {
+    assign_task_ids_with(tasks, CHECKPOINT_VERSION, checkpoint_id, ns, step, &default_triggers);
+}
+
+/// Gives tasks in the order of [`sort_tasks`] their identifiers, as Python's
+/// `prepare_next_tasks` does for the tasks of step `step` scheduled by
+/// checkpoint `checkpoint_id` (format version `version`) of a graph in
+/// namespace `ns`: [`pull_task_id_with`] with `triggers(node)` for nodes
+/// without an argument, [`push_task_id_with`] for runs with one.
+pub fn assign_task_ids_with(
+    tasks: &mut [Task],
+    version: u32,
+    checkpoint_id: &str,
+    ns: &str,
+    step: i64,
+    triggers: &dyn Fn(&str) -> Vec<String>,
+) {
     let mut pushes = 0;
     for task in tasks {
         task.id = match task.arg {
             Some(_) if task.node != START => {
                 pushes += 1;
-                push_task_id(checkpoint_id, ns, step, &task.node, pushes - 1)
+                push_task_id_with(version, checkpoint_id, ns, step, &task.node, pushes - 1)
             }
-            _ => pull_task_id(checkpoint_id, ns, step, &task.node),
+            _ => pull_task_id_with(
+                version,
+                checkpoint_id,
+                ns,
+                step,
+                &task.node,
+                &triggers(&task.node),
+            ),
         };
     }
 }
@@ -155,7 +287,13 @@ pub fn schedule_channels(values: &mut Map<String, Value>, tasks: &[Task]) {
             (None, node) => {
                 values.insert(format!("{BRANCH_PREFIX}{node}"), Value::Null);
             }
-            (Some(arg), node) => sends.push(json!({"node": node, "arg": arg})),
+            (Some(arg), node) => {
+                let mut send = json!({"node": node, "arg": arg});
+                if let (Some(timeout), Value::Object(map)) = (&task.timeout, &mut send) {
+                    map.insert("timeout".to_owned(), timeout.clone());
+                }
+                sends.push(send);
+            }
         }
     }
     if !sends.is_empty() {
@@ -163,8 +301,9 @@ pub fn schedule_channels(values: &mut Map<String, Value>, tasks: &[Task]) {
     }
 }
 
-/// The tasks scheduled by `values`, with their identifiers, in the order of
-/// [`sort_tasks`].
+/// The tasks scheduled by `values`, in the order of [`sort_tasks`], with
+/// the identifiers of [`assign_task_ids`] for step `step`, the step they run
+/// in (one after the checkpoint's).
 pub fn scheduled_tasks(
     values: &Map<String, Value>,
     checkpoint_id: &str,
@@ -173,20 +312,18 @@ pub fn scheduled_tasks(
 ) -> Vec<Task> {
     let mut tasks = Vec::new();
     if let Some(input) = values.get(START) {
-        tasks.push(Task { id: String::new(), node: START.into(), arg: Some(input.clone()) });
+        tasks.push(Task::new(START, Some(input.clone())));
     }
     let mut pulls: Vec<&str> =
         values.keys().filter_map(|key| key.strip_prefix(BRANCH_PREFIX)).collect();
     pulls.sort_unstable();
-    tasks.extend(pulls.into_iter().map(|node| Task {
-        id: String::new(),
-        node: node.into(),
-        arg: None,
-    }));
+    tasks.extend(pulls.into_iter().map(|node| Task::new(node, None)));
     for send in values.get(TASKS).and_then(Value::as_array).into_iter().flatten() {
         let node = send.get("node").and_then(Value::as_str).unwrap_or_default();
         let arg = send.get("arg").cloned().unwrap_or(Value::Null);
-        tasks.push(Task { id: String::new(), node: node.into(), arg: Some(arg) });
+        let mut task = Task::new(node, Some(arg));
+        task.timeout = send.get("timeout").cloned().filter(|timeout| !timeout.is_null());
+        tasks.push(task);
     }
     assign_task_ids(&mut tasks, checkpoint_id, ns, step);
     tasks
@@ -232,7 +369,7 @@ pub fn result_from_writes<'a>(
     let mut goto = Vec::new();
     for (channel, value) in writes {
         match channel {
-            ERROR | INTERRUPT | RESUME | SCHEDULED => continue,
+            ERROR | ERROR_SOURCE_NODE | INTERRUPT | RESUME | SCHEDULED => continue,
             NO_WRITES => {}
             ROOT => root = Some(value.clone()),
             TASKS => goto.push(json!({ "Send": value })),
@@ -284,6 +421,9 @@ pub fn read_progress(writes: &[PendingWrite]) -> BTreeMap<String, TaskProgress> 
                             other => Some(other.to_string()),
                         };
                     }
+                    ERROR_SOURCE_NODE => {
+                        progress.error_source = value.as_str().map(str::to_owned);
+                    }
                     _ => {}
                 }
             }
@@ -304,6 +444,17 @@ pub fn null_resume(writes: &[PendingWrite]) -> Option<Value> {
         .map(|(.., value)| value.clone())
 }
 
+/// The writes of [`NULL_TASK_ID`] other than the answer, Python's input
+/// writes of a `Command(update=..., goto=...)`: each as a result
+/// `{"update": ..., "goto": [...]}`, in the order they were written.
+pub fn null_results(writes: &[PendingWrite]) -> Vec<Value> {
+    writes
+        .iter()
+        .filter(|(task, channel, _)| task == NULL_TASK_ID && channel != RESUME)
+        .filter_map(|(_, channel, value)| result_from_writes([(channel.as_str(), value)]))
+        .collect()
+}
+
 fn list(value: &Value) -> Vec<Value> {
     match value {
         Value::Array(items) => items.clone(),
@@ -320,11 +471,20 @@ pub fn progress_writes(before: &TaskProgress, after: &TaskProgress) -> Vec<(Stri
         writes.push((RESUME.to_owned(), Value::Array(after.answers.clone())));
     }
     if after.interrupts != before.interrupts {
-        let interrupts = after.interrupts.iter().filter_map(|i| serde_json::to_value(i).ok());
+        // Saved as Python saves them, without the node, which Python's
+        // `Interrupt` does not have: loading names it from the task.
+        let interrupts = after.interrupts.iter().filter_map(|i| {
+            let mut i = i.clone();
+            i.node.clear();
+            serde_json::to_value(i).ok()
+        });
         writes.push((INTERRUPT.to_owned(), Value::Array(interrupts.collect())));
     }
     if after.error != before.error {
         writes.push((ERROR.to_owned(), after.error.clone().map_or(Value::Null, Value::String)));
+    }
+    if let (None, Some(source)) = (&before.error_source, &after.error_source) {
+        writes.push((ERROR_SOURCE_NODE.to_owned(), Value::String(source.clone())));
     }
     if let (None, Some(result)) = (&before.result, &after.result) {
         writes.extend(result_writes(result));
@@ -339,7 +499,7 @@ mod tests {
     use super::*;
 
     fn task(node: &str, arg: Option<Value>) -> Task {
-        Task { id: String::new(), node: node.into(), arg }
+        Task::new(node, arg)
     }
 
     #[test]
@@ -360,10 +520,36 @@ mod tests {
         assert_eq!(scheduled_tasks(&values, "c", "", 3), tasks);
         assert_eq!(state_from_channels(&values), json!({"x": 1}));
         assert_ne!(scheduled_tasks(&values, "d", "", 3)[0].id, tasks[0].id);
-        assert_eq!(task_paths(&tasks)[2], "~__pregel_push, 0000000000");
+        assert_eq!(task_paths(&tasks)[2], "~__pregel_push, 0000000000, 0000000000");
+        // Python's `task_path_str` of a call's path,
+        // `(PUSH, (PULL, "workflow"), 1, True)`.
+        assert_eq!(
+            task_path_str(&json!([PUSH, [PULL, "workflow"], 1, true])),
+            "~__pregel_push, ~__pregel_pull, workflow, 0000000001, 0000000001"
+        );
         assert_eq!(task_paths(&tasks)[0], "~__pregel_pull, a");
         let root = state_channels(json!([1]));
         assert_eq!(state_from_channels(&root), json!([1]));
+    }
+
+    #[test]
+    fn task_ids_match_python() {
+        let cid = "1ef4f797-8335-6428-8001-8a1503f9b875";
+        assert_eq!(pull_task_id(cid, "", 1, "agent"), "18ef54b0-c614-1eb7-8463-b0f715f6bf73");
+        assert_eq!(pull_task_id(cid, "", 0, START), "e2fd1b65-4c42-4edf-52f7-e843aed2be6d");
+        let triggers = ["join:a+b:c".to_owned(), "branch:to:c".to_owned()];
+        assert_eq!(
+            pull_task_id_with(4, cid, "parent:abc", 3, "c", &triggers),
+            "0da9780a-b9ad-ff5b-d0d6-b49bc2b755e5"
+        );
+        assert_eq!(push_task_id(cid, "", 2, "tool", 1), "ab89aa42-d6f5-f1c0-4c12-cf2639e9e096");
+        assert_eq!(
+            error_handler_task_id(4, cid, "", 2, "fix", "15393d0f-aedb-782b-b4ef-f192a226585d"),
+            "db6abc6d-8f64-07bc-ab6d-05d415afa809"
+        );
+        assert_eq!(update_task_id(cid, 0), "7ec02035-2be8-5bc7-84a2-4181df242df5");
+        assert_eq!(update_task_id(cid, 1), "c64bd812-eed8-5ec3-a2ac-a7dbe12be2db");
+        assert_eq!(update_task_path(2), "~__interrupt__, 0000000002");
     }
 
     #[test]
@@ -375,6 +561,7 @@ mod tests {
             interrupts: vec![],
             result: Some(result.clone()),
             error: Some("boom".into()),
+            error_source: Some("n".into()),
         };
         let writes = progress_writes(&TaskProgress::default(), &after);
         let pending: Vec<PendingWrite> =

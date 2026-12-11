@@ -5,20 +5,21 @@ use langchain_core::language_models::invoke_chat_model;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use futures::future::BoxFuture;
 use langchain_core::output_parsers::JsonOutputParser;
 use langchain_core::utils::OutputSchema;
 use langchain_core::{AiMessage, ChatModel, ChatRequest, Error, Message, Result};
 use langgraph::{CheckpointSaver, Command, Context, END, Goto, START, StateGraph};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+use super::nodes::finalize;
 use serde_json::{Value, json};
 
 use super::multi_agent::{team_agent, unique};
 use super::{Agent, AgentState, AgentUpdate, Counters, Finish};
 
 /// Data key with the classifications of the latest run.
-const ROUTER_KEY: &str = "router";
+pub(crate) const ROUTER_KEY: &str = "router";
 /// Data key with the answers of the agents of the latest run, by position.
 const RESULTS_KEY: &str = "router_results";
 const CLASSIFY: &str = "classify";
@@ -124,11 +125,15 @@ struct Classifications {
     classifications: Vec<Classification>,
 }
 
-/// Argument of an agent node.
+/// Input of an agent node, which a send gives it: the argument of a send is
+/// the node's whole input, so it carries the earlier conversation when the
+/// agents see it.
 #[derive(Serialize, Deserialize)]
 struct Task {
     index: usize,
     query: String,
+    #[serde(default)]
+    earlier: Vec<Message>,
 }
 
 /// Settings shared by the nodes.
@@ -318,6 +323,8 @@ impl Router {
         if self.agents.is_empty() {
             return Err(Error::Config("a router needs an agent".into()));
         }
+        // The agents run in parallel, each adding its result.
+        crate::agents::register_reducer(RESULTS_KEY, crate::agents::state::merge_objects);
         let mut names = vec![CLASSIFY.to_owned(), SYNTHESIZE.to_owned()];
         names.extend(self.agents.iter().map(|(name, _, _)| name.clone()));
         unique(&names)?;
@@ -335,34 +342,33 @@ impl Router {
         let mut graph = StateGraph::new()
             .add_node(CLASSIFY, move |state: Arc<AgentState>, _: Context| {
                 let shared = Arc::clone(&classify);
-                async move { shared.classify(&state).await }
+                async move { Ok(finalize(shared.classify(&state).await?)) }
             })
             .add_node(SYNTHESIZE, move |state: Arc<AgentState>, context: Context| {
                 let shared = Arc::clone(&synthesize);
-                async move { shared.synthesize(&state, &context).await }
+                async move {
+                    let update = shared.synthesize(&state, &context).await?;
+                    Ok(finalize(Command::update(update)))
+                }
             })
             .add_edge(START, CLASSIFY)
             .add_edge(SYNTHESIZE, END);
         for (name, _, agent) in self.agents {
-            let node = node(name.clone(), agent, self.history.clone());
-            graph = graph.add_node(name.clone(), node).add_edge(&name, SYNTHESIZE);
+            let (own, agent, history) =
+                (Arc::new(name.clone()), Arc::new(agent), Arc::new(self.history.clone()));
+            let node = move |task: Task, context: Context| {
+                let (name, agent, history) =
+                    (Arc::clone(&own), Arc::clone(&agent), Arc::clone(&history));
+                async move {
+                    let command = run_agent(&name, &agent, &history, task, context).await?;
+                    // It writes only to a key with a reducer.
+                    Ok(finalize(command))
+                }
+            };
+            graph = graph.add_node_with_input(name.clone(), node).add_edge(&name, SYNTHESIZE);
         }
         team_agent(graph, self.checkpointer)
     }
-}
-
-type Node = Box<
-    dyn Fn(Arc<AgentState>, Context) -> BoxFuture<'static, Result<Command<AgentUpdate>>>
-        + Send
-        + Sync,
->;
-
-fn node(name: String, agent: Agent, history: History) -> Node {
-    let (name, agent, history) = (Arc::new(name), Arc::new(agent), Arc::new(history));
-    Box::new(move |state, context| {
-        let (name, agent, history) = (Arc::clone(&name), Arc::clone(&agent), Arc::clone(&history));
-        Box::pin(async move { run_agent(&name, &agent, &history, &state, context).await })
-    })
 }
 
 /// The router's conversation before the latest user message.
@@ -376,15 +382,14 @@ async fn run_agent(
     name: &str,
     agent: &Agent,
     history: &History,
-    state: &AgentState,
+    task: Task,
     context: Context,
 ) -> Result<Command<AgentUpdate>> {
-    let task: Task = context.arg()?;
     let mut messages = match history {
         History::Off => Vec::new(),
-        History::All => earlier(&state.messages).to_vec(),
+        History::All => task.earlier,
         History::Select(select) => {
-            select(earlier(&state.messages), &Classification::new(name, task.query.clone()))
+            select(&task.earlier, &Classification::new(name, task.query.clone()))
         }
     };
     messages.push(Message::human(task.query.clone()));
@@ -394,7 +399,7 @@ async fn run_agent(
         agent: name.to_owned(),
         query: task.query,
         answer: done.last_reply().map(AiMessage::text).unwrap_or_default(),
-        finish: done.finish.unwrap_or(Finish::Stopped),
+        finish: done.finished(),
     };
     let result = serde_json::to_value(result).map_err(|e| Error::Parse(e.to_string()))?;
     // Results of parallel agents are merged field by field.
@@ -449,13 +454,20 @@ impl Shared {
         let gotos = classifications
             .iter()
             .enumerate()
-            .map(|(index, c)| Goto::send(&c.agent, Task { index, query: c.query.clone() }))
+            .map(|(index, c)| {
+                let before = match self.history {
+                    History::Off => Vec::new(),
+                    History::All | History::Select(_) => earlier.to_vec(),
+                };
+                Goto::send(&c.agent, Task { index, query: c.query.clone(), earlier: before })
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut update = AgentUpdate { work, ..AgentUpdate::default() };
         update
             .replace_data
             .insert(ROUTER_KEY.into(), json!({ "classifications": classifications }));
-        update.replace_data.insert(RESULTS_KEY.into(), json!({}));
+        // The results of an earlier question are dropped.
+        update.overwrite.insert(RESULTS_KEY.into(), json!({}));
         let command = Command::update(update);
         Ok(if gotos.is_empty() { command.then(SYNTHESIZE) } else { command.then(gotos) })
     }

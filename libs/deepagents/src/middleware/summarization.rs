@@ -2,6 +2,8 @@
 //! Agents' `SummarizationMiddleware`.
 
 use std::fmt::Write;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -9,8 +11,10 @@ use async_trait::async_trait;
 use base64::Engine;
 use langchain::agents::middleware::{ExtendedModelResponse, Middleware, ModelRequest, NextModel};
 use langchain::agents::{AgentState, AgentUpdate, StateSchema};
+use langchain::language_models::invoke_chat_model;
 use langchain::messages::{ApproximateTokenOptions, count_tokens_approximately_with};
 use langchain::tools::ToolDefinition;
+use langchain::utils::{Jitter, RetryPolicy, default_retry_on};
 use langchain::{AiMessage, ChatModel, ChatRequest, ContentBlock, Error, Message, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -90,15 +94,64 @@ Messages to summarize:
 {messages}
 </messages>"#;
 
-/// An amount of conversation, Python's `ContextSize`.
+pub use langchain::agents::middleware::{ContextSize, TriggerClause};
+
+/// Counts the tokens of messages and of the tool definitions offered with
+/// them, Python's `token_counter` given to Deep Agents' summarization. A
+/// counter that does not count tools ignores the second argument; for the
+/// counts Python makes without tools, it is empty.
+pub type SummaryTokenCounter = Arc<dyn Fn(&[Message], &[ToolDefinition]) -> usize + Send + Sync>;
+
+/// Writes the summary of messages instead of the model, Python's
+/// `summarizer` given as a function or runnable: it gets the messages to
+/// summarize and the summary prompt is not used. The text is trimmed.
+pub type SummarizeFn =
+    Arc<dyn Fn(Vec<Message>) -> Pin<Box<dyn Future<Output = Result<String>> + Send>> + Send + Sync>;
+
+/// What writes summaries instead of the middleware's model.
+#[derive(Clone)]
+enum Summarizer {
+    /// A chat model, prompted with the summary prompt.
+    Model(Arc<dyn ChatModel>),
+    /// A function of the messages.
+    Function(SummarizeFn),
+}
+
+/// Python's `SummarizationDefaults`, what
+/// [`summarization_defaults`] picks for a model.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ContextSize {
-    /// A share of the model's `max_input_tokens`; nothing without it.
-    Fraction(f64),
-    /// Estimated tokens.
-    Tokens(usize),
-    /// Messages.
-    Messages(usize),
+pub struct SummarizationDefaults {
+    /// When to summarize.
+    pub trigger: ContextSize,
+    /// How much of the newest conversation stays as it is.
+    pub keep: ContextSize,
+    /// When old `write_file` and `edit_file` arguments are shortened.
+    pub truncate_trigger: ContextSize,
+    /// How much of the newest conversation keeps them.
+    pub truncate_keep: ContextSize,
+}
+
+/// Python's `compute_summarization_defaults`: for a model whose
+/// [profile](ChatModel::profile) has `max_input_tokens`, summarize at 85% of
+/// it keeping 10%, and shorten arguments from the same; otherwise summarize
+/// at 170,000 tokens keeping 6 messages, and shorten arguments from 20
+/// messages keeping 20.
+pub fn summarization_defaults(model: &dyn ChatModel) -> SummarizationDefaults {
+    defaults(profile_window(model).is_some())
+}
+
+fn defaults(has_window: bool) -> SummarizationDefaults {
+    if has_window {
+        let (trigger, keep) = (ContextSize::Fraction(0.85), ContextSize::Fraction(0.10));
+        SummarizationDefaults { trigger, keep, truncate_trigger: trigger, truncate_keep: keep }
+    } else {
+        SummarizationDefaults {
+            trigger: ContextSize::Tokens(170_000),
+            keep: ContextSize::Messages(6),
+            truncate_trigger: ContextSize::Messages(20),
+            truncate_keep: ContextSize::Messages(20),
+        }
+    }
 }
 
 /// The last summary, Python's `SummarizationEvent`.
@@ -118,6 +171,24 @@ pub struct SummarizationEvent {
     /// Number of messages in the state when the summary was made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_index: Option<usize>,
+}
+
+/// A forced compaction planned by [`Summarization::plan_forced_compaction`],
+/// Python's `_ForcedCompactionPlan` with its pending archive.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForcedCompaction {
+    /// The summary.
+    pub summary: String,
+    /// The absolute index in the state where the summary's cut is.
+    pub state_cutoff: usize,
+    /// Id of the message at `state_cutoff`.
+    pub cutoff_message_id: Option<String>,
+    /// The messages to append to the history file.
+    pub archive_messages: Vec<Message>,
+    /// The id naming the history file.
+    pub session_id: String,
+    /// Whether `session_id` is new.
+    pub created: bool,
 }
 
 /// Summarizes old messages once the conversation is long, like Python Deep
@@ -155,21 +226,24 @@ pub struct Summarization {
     model: Arc<dyn ChatModel>,
     backend: Arc<dyn Backend>,
     max_input_tokens: Option<usize>,
-    trigger: Option<ContextSize>,
+    /// Python's `_trigger_clauses`: all thresholds of a clause, any clause.
+    triggers: Vec<TriggerClause>,
     keep: ContextSize,
     truncate_trigger: Option<ContextSize>,
     truncate_keep: ContextSize,
     max_arg_length: usize,
     truncation_text: String,
     summary_prompt: String,
-    counter: TokenCounter,
+    trim_tokens_to_summarize: Option<usize>,
+    summarizer: Option<Summarizer>,
+    summary_model: Option<Arc<dyn ChatModel>>,
+    counter: Counter,
 }
 
 impl Summarization {
-    /// Uses Python's defaults for a model whose profile has `max_input_tokens`,
-    /// or that has none: summarize at 85% of the window keeping 10%, or at
-    /// 170,000 tokens keeping 6 messages; shorten arguments from the same 85%
-    /// keeping 10%, or from 20 messages keeping 20.
+    /// Python's `create_summarization_middleware(model, backend)`: the
+    /// settings of [`summarization_defaults`], no trimming of the history
+    /// to summarize, and [`DEFAULT_SUMMARY_PROMPT`].
     ///
     /// `max_input_tokens` stands for the window of `model`; without it, the
     /// one of [`ChatModel::profile`] is used, as Python's
@@ -180,29 +254,22 @@ impl Summarization {
         max_input_tokens: Option<usize>,
     ) -> Self {
         let max_input_tokens = max_input_tokens.or_else(|| profile_window(&*model));
-        let counter = TokenCounter::for_model(&*model);
-        let (trigger, keep, truncate_trigger, truncate_keep) = if max_input_tokens.is_some() {
-            let (trigger, keep) = (ContextSize::Fraction(0.85), ContextSize::Fraction(0.10));
-            (trigger, keep, trigger, keep)
-        } else {
-            (
-                ContextSize::Tokens(170_000),
-                ContextSize::Messages(6),
-                ContextSize::Messages(20),
-                ContextSize::Messages(20),
-            )
-        };
+        let counter = Counter::Approximate(TokenCounter::for_model(&*model));
+        let defaults = defaults(max_input_tokens.is_some());
         Self {
             model,
             backend,
             max_input_tokens,
-            trigger: Some(trigger),
-            keep,
-            truncate_trigger: Some(truncate_trigger),
-            truncate_keep,
+            triggers: vec![defaults.trigger.into()],
+            keep: defaults.keep,
+            truncate_trigger: Some(defaults.truncate_trigger),
+            truncate_keep: defaults.truncate_keep,
             max_arg_length: 2000,
             truncation_text: "...(argument truncated)".into(),
             summary_prompt: DEFAULT_SUMMARY_PROMPT.into(),
+            trim_tokens_to_summarize: None,
+            summarizer: None,
+            summary_model: None,
             counter,
         }
     }
@@ -210,7 +277,85 @@ impl Summarization {
     /// Sets when to summarize; `None` never does.
     #[must_use]
     pub fn with_trigger(mut self, trigger: Option<ContextSize>) -> Self {
-        self.trigger = trigger;
+        self.triggers = trigger.into_iter().map(TriggerClause::from).collect();
+        self
+    }
+
+    /// Sets when to summarize, Python's `trigger` given as a list: when all
+    /// thresholds of any clause are reached. No clauses never summarize.
+    #[must_use]
+    pub fn with_triggers(
+        mut self,
+        clauses: impl IntoIterator<Item = impl Into<TriggerClause>>,
+    ) -> Self {
+        self.triggers = clauses.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets how long old `write_file` and `edit_file` arguments may be before
+    /// they are shortened (2,000 characters), and the text put after their
+    /// first 20 characters (`...(argument truncated)`), Python's
+    /// `max_length` and `truncation_text` of `truncate_args_settings`.
+    #[must_use]
+    pub fn with_truncation(mut self, max_length: usize, text: impl Into<String>) -> Self {
+        self.max_arg_length = max_length;
+        self.truncation_text = text.into();
+        self
+    }
+
+    /// Sets the budget, in tokens, of the older history sent to be
+    /// summarized, Python's `trim_tokens_to_summarize`: only its most recent
+    /// messages within the budget are summarized. `None`, the default of
+    /// Python's factory, summarizes all of it; Python's
+    /// `SummarizationMiddleware` constructor defaults to 4,000.
+    #[must_use]
+    pub fn with_trim_tokens_to_summarize(mut self, tokens: Option<usize>) -> Self {
+        self.trim_tokens_to_summarize = tokens;
+        self
+    }
+
+    /// Writes summaries with another chat model, Python's `summarizer` given
+    /// a model. It is prompted with the summary prompt; this middleware's
+    /// model still gives the window and counts tokens.
+    #[must_use]
+    pub fn with_summarizer(mut self, model: Arc<dyn ChatModel>) -> Self {
+        self.summarizer = Some(Summarizer::Model(model));
+        self
+    }
+
+    /// Replaces the runnable summaries are asked of, Python's
+    /// `_lc_helper._summary_model` slot (by default the summary model under
+    /// `with_retry`): `model` is called once per request, owning its retries.
+    #[must_use]
+    pub fn with_summary_model(mut self, model: Arc<dyn ChatModel>) -> Self {
+        self.summary_model = Some(model);
+        self
+    }
+
+    /// Writes summaries with a function of the messages, Python's
+    /// `summarizer` given a function or runnable; the summary prompt is not
+    /// used.
+    #[must_use]
+    pub fn with_summarizer_fn<F, Fut>(mut self, summarize: F) -> Self
+    where
+        F: Fn(Vec<Message>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<String>> + Send + 'static,
+    {
+        let summarize: SummarizeFn = Arc::new(move |messages| Box::pin(summarize(messages)));
+        self.summarizer = Some(Summarizer::Function(summarize));
+        self
+    }
+
+    /// Counts tokens with `counter` instead of LangChain's approximation,
+    /// Python's `token_counter`. It gets the system message and the messages
+    /// of a request with its tool definitions, and is used without scaling
+    /// by reported usage.
+    #[must_use]
+    pub fn with_token_counter(
+        mut self,
+        counter: impl Fn(&[Message], &[ToolDefinition]) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        self.counter = Counter::Custom(Arc::new(counter));
         self
     }
 
@@ -248,7 +393,8 @@ impl Summarization {
         system: Option<&Message>,
         tools: &[ToolDefinition],
     ) -> usize {
-        self.counter.count(system.into_iter().chain(messages), tools, true)
+        let counted: Vec<Message> = system.into_iter().chain(messages).cloned().collect();
+        self.counter.full(&counted, tools)
     }
 
     /// The window of the model called, Python's `request.model.profile`. A
@@ -386,22 +532,46 @@ impl Summarization {
         }
     }
 
-    /// Python's `_should_summarize`: a token or fraction trigger is also met
-    /// when the last reply reports at least as many tokens.
+    /// Python's `_should_summarize`: whether all thresholds of any trigger
+    /// clause are reached; a token or fraction threshold is also reached when
+    /// the last reply reports at least as many tokens.
     fn should_summarize(&self, messages: &[Message], total: usize) -> bool {
-        match self.trigger {
-            None => false,
-            Some(ContextSize::Messages(count)) => messages.len() >= count,
-            Some(size) => self.threshold(size).is_some_and(|threshold| {
-                total >= threshold || self.reported_tokens_reach(messages, threshold)
-            }),
-        }
+        self.triggers.iter().any(|clause| {
+            if clause.messages.is_some_and(|count| messages.len() < count) {
+                return false;
+            }
+            if let Some(tokens) = clause.tokens
+                && total < tokens
+                && !self.reported_tokens_reach(messages, tokens)
+            {
+                return false;
+            }
+            if let Some(share) = clause.fraction {
+                let Some(threshold) = self.threshold(ContextSize::Fraction(share)) else {
+                    return false;
+                };
+                if total < threshold && !self.reported_tokens_reach(messages, threshold) {
+                    return false;
+                }
+            }
+            true
+        })
+    }
+
+    /// The trigger clauses, Python's `_trigger_clauses`.
+    pub(crate) fn trigger_clauses(&self) -> &[TriggerClause] {
+        &self.triggers
+    }
+
+    /// The window of this middleware's model, Python's `_get_profile_limits`.
+    pub(crate) fn window(&self) -> Option<usize> {
+        self.max_input_tokens
     }
 
     /// Python's `_should_summarize_based_on_reported_tokens`: the total tokens
     /// the last reply reports reach `threshold`, and the reply came from the
     /// provider of this middleware's model.
-    fn reported_tokens_reach(&self, messages: &[Message], threshold: usize) -> bool {
+    pub(crate) fn reported_tokens_reach(&self, messages: &[Message], threshold: usize) -> bool {
         let Some(reply) = messages.iter().rev().find_map(|message| match message {
             Message::Ai(reply) => Some(reply),
             _ => None,
@@ -419,11 +589,11 @@ impl Summarization {
     }
 
     /// Python's `_determine_cutoff_index`.
-    fn cutoff(&self, messages: &[Message]) -> usize {
+    pub(crate) fn cutoff(&self, messages: &[Message]) -> usize {
         match self.keep {
             ContextSize::Messages(count) => safe_cutoff(messages, count),
             size => match self.threshold(size) {
-                Some(target) => token_cutoff(messages, target, self.counter),
+                Some(target) => token_cutoff(messages, target.max(1), &self.counter),
                 None => safe_cutoff(messages, 20),
             },
         }
@@ -445,10 +615,11 @@ impl Summarization {
             size => match self.threshold(size) {
                 None => messages.len().saturating_sub(20),
                 Some(target) => {
+                    let target = target.max(1);
                     let mut kept = 0;
                     let mut cutoff = 0;
                     for (index, message) in messages.iter().enumerate().rev() {
-                        let tokens = self.counter.count([message], &[], false);
+                        let tokens = self.counter.partial(std::slice::from_ref(message));
                         if kept + tokens > target {
                             cutoff = index + 1;
                             break;
@@ -485,7 +656,7 @@ impl Summarization {
     /// Appends the replaced messages to the history file below the backend's
     /// artifacts root, Python's `_offload_to_backend`. Returns the path, or
     /// `None` if it failed.
-    async fn offload(
+    pub(crate) async fn offload(
         &self,
         messages: &[Message],
         session: &str,
@@ -510,50 +681,154 @@ impl Summarization {
         }
     }
 
-    /// Python's `_create_summary`: when the summary prompt is too long for
-    /// the model, it is sent once more with the middle of the conversation
-    /// cut out (Python's `_overflow_retry_prompt`).
-    async fn summarize(&self, messages: &[Message]) -> Result<(String, AgentUpdate)> {
+    /// Python's `_create_summary`: the history, trimmed to
+    /// [`trim_tokens_to_summarize`](Self::with_trim_tokens_to_summarize),
+    /// summarized by the summarizer or the model with the summary prompt.
+    /// When the summary prompt is too long for the model, it is sent once
+    /// more with the middle of the conversation cut out (Python's
+    /// `_overflow_retry_prompt`).
+    pub(crate) async fn summarize(&self, messages: &[Message]) -> Result<(String, AgentUpdate)> {
         if messages.is_empty() {
             return Ok(("No previous conversation history.".into(), AgentUpdate::default()));
         }
-        // Deep Agents' factory sets no `trim_tokens_to_summarize`.
-        let formatted = buffer_xml(messages);
+        let trimmed = match self.trim_tokens_to_summarize {
+            Some(max) => trim_last(messages, max, &|m: &[Message]| self.counter.scaled(m)),
+            None => messages.to_vec(),
+        };
+        if trimmed.is_empty() {
+            return Ok((
+                "Previous conversation was too long to summarize.".into(),
+                AgentUpdate::default(),
+            ));
+        }
+        let model = match &self.summarizer {
+            Some(Summarizer::Function(summarize)) => {
+                // Python's `_check_summary`.
+                let summary = summarize(trimmed).await?;
+                return Ok((summary.trim().to_owned(), AgentUpdate::default()));
+            }
+            Some(Summarizer::Model(model)) => model,
+            None => &self.model,
+        };
+        let formatted = buffer_xml(&trimmed);
         let prompt = python_format(&self.summary_prompt, "{messages}", &formatted)?;
         let mut update = AgentUpdate::default();
-        let reply = match self.ask(prompt.trim_end(), &mut update).await {
+        let slot = self.summary_model.as_deref();
+        let reply = match ask(&**model, slot, prompt.trim_end(), &mut update).await {
             Ok(reply) => reply,
             Err(error) if error.is_context_overflow() => {
                 let Some(retry) = self.overflow_retry_prompt(&formatted)? else {
                     return Err(error);
                 };
-                self.ask(&retry, &mut update).await?
+                ask(&**model, slot, &retry, &mut update).await?
             }
             Err(error) => return Err(error),
         };
         Ok((reply.text().trim().to_owned(), update))
     }
 
-    /// One call of the model with the summary prompt, counted in `update`.
-    async fn ask(&self, prompt: &str, update: &mut AgentUpdate) -> Result<AiMessage> {
-        let request = ChatRequest::new(vec![Message::human(prompt)]);
-        let reply = self.model.generate(&request).await?;
-        update.work.model_calls += 1;
-        if let Some(usage) = &reply.usage {
-            update.work.usage.accumulate(usage);
+    /// The messages the model gets for `state`: the last summary followed
+    /// by the newer messages, Python's `_apply_event_to_messages` over the
+    /// anchored event.
+    pub fn effective_messages(state: &AgentState) -> Vec<Message> {
+        apply_event(&state.messages, Self::event(state).as_ref())
+    }
+
+    /// Where the last summary of `state` cut its messages (`0` without
+    /// one), Python's `_event_cutoff` of the anchored event.
+    pub fn event_cutoff(state: &AgentState) -> usize {
+        Self::event(state).map_or(0, |event| resolve_cutoff(&state.messages, &event))
+    }
+
+    /// Python's `CLICompactionMiddleware._aplan_forced_compaction_update`:
+    /// summarizes what a forced compaction of `state` replaces, without
+    /// writing its archive; with `handoff`, every message. `None` when
+    /// nothing can be compacted, including when only the previous summary
+    /// would be summarized again.
+    ///
+    /// # Errors
+    ///
+    /// When `state` has no messages, or the summary fails.
+    pub async fn plan_forced_compaction(
+        &self,
+        state: &AgentState,
+        handoff: bool,
+    ) -> Result<Option<ForcedCompaction>> {
+        let messages = &state.messages;
+        if messages.is_empty() {
+            return Err(Error::InvalidInput(
+                "Offload compaction requires checkpointed conversation messages.".into(),
+            ));
         }
-        Ok(reply)
+        let event = Self::event(state);
+        let effective = apply_event(messages, event.as_ref());
+        let cutoff = if handoff { effective.len() } else { self.cutoff(&effective) };
+        if cutoff == 0 {
+            return Ok(None);
+        }
+        let state_cutoff = state_cutoff(event.as_ref(), cutoff, messages);
+        if state_cutoff <= Self::event_cutoff(state) {
+            return Ok(None);
+        }
+        let to_summarize = effective[..cutoff].to_vec();
+        let (summary, _) = self.summarize(&to_summarize).await?;
+        let (session_id, created) = if handoff {
+            (langchain::utils::uuid4().replace('-', ""), true)
+        } else {
+            resolve_session_id(state)
+        };
+        Ok(Some(ForcedCompaction {
+            summary,
+            state_cutoff,
+            cutoff_message_id: messages.get(state_cutoff).and_then(Message::id).map(str::to_owned),
+            archive_messages: if handoff { messages.clone() } else { to_summarize },
+            session_id,
+            created,
+        }))
+    }
+
+    /// Appends `messages` to the history file of `session` below the
+    /// backend's artifacts root (`created`: the file is new), Python's
+    /// `_aoffload_to_backend`. Returns the path, or `None` if it failed.
+    pub async fn write_history(
+        &self,
+        messages: &[Message],
+        session: &str,
+        created: bool,
+        run: Run<'_>,
+    ) -> (Option<String>, AgentUpdate) {
+        self.offload(messages, session, created, run).await
+    }
+
+    /// The summary event of a forced compaction whose archive is at
+    /// `file_path`, Python's `_forced_compaction_update`.
+    pub fn forced_compaction_event(
+        plan: &ForcedCompaction,
+        file_path: Option<String>,
+    ) -> SummarizationEvent {
+        SummarizationEvent {
+            cutoff_index: plan.state_cutoff,
+            cutoff_message_id: plan.cutoff_message_id.clone(),
+            summary_message: summary_message(&plan.summary, file_path.as_deref()),
+            file_path,
+            created_at_index: None,
+        }
     }
 
     /// LangChain's `_overflow_retry_prompt`: the summary prompt with only the
     /// start (a quarter) and the end of the formatted conversation, within
-    /// half of its tokens and 40% of the model's window when that is known.
-    /// `None` if nothing fits.
+    /// half of its tokens and 40% of the summary model's window when that is
+    /// known. `None` if nothing fits.
     fn overflow_retry_prompt(&self, formatted: &str) -> Result<Option<String>> {
-        let tokens = self.counter.count(&[Message::human(formatted)], &[], false);
+        let tokens = self.counter.partial(&[Message::human(formatted)]);
         let mut budget = tokens / 2;
-        if let Some(window) = self.max_input_tokens {
-            budget = budget.min(window * 2 / 5);
+        let window = match &self.summarizer {
+            Some(Summarizer::Model(model)) => profile_window(&**model),
+            _ => self.max_input_tokens,
+        };
+        if let Some(window) = window {
+            // 40% rather than half absorbs up to 1.25x usage-metadata scaling.
+            budget = budget.min(window.saturating_mul(2) / 5);
         }
         let chars: Vec<char> = formatted.chars().collect();
         let keep = chars.len().saturating_mul(budget) / tokens.max(1);
@@ -615,6 +890,172 @@ impl Summarization {
         }
         (messages.iter().map(|message| rewrite_data_urls(message, &paths)).collect(), update)
     }
+}
+
+/// One call of the summary model with the summary prompt, counted in
+/// `update`: Python's `model.with_retry(retry_if_exception_type=default_retry_on)`,
+/// three attempts in all, waiting as tenacity's
+/// `wait_exponential_jitter(initial=1, exp_base=2, jitter=1)` does.
+/// With `slot` (Python's replaced `_summary_model`), one call of it instead.
+async fn ask(
+    model: &dyn ChatModel,
+    slot: Option<&dyn ChatModel>,
+    prompt: &str,
+    update: &mut AgentUpdate,
+) -> Result<AiMessage> {
+    let request = ChatRequest::new(vec![Message::human(prompt)]);
+    if let Some(slot) = slot {
+        let reply = invoke_chat_model(slot, &request).await?;
+        update.work.model_calls += 1;
+        if let Some(usage) = &reply.usage {
+            update.work.usage.accumulate(usage);
+        }
+        return Ok(reply);
+    }
+    let policy = RetryPolicy::agent_middleware()
+        .with_max_retries(2)
+        .with_base_delay(std::time::Duration::from_secs(1))
+        .with_backoff_factor(2.0)
+        .with_max_delay(std::time::Duration::MAX)
+        .with_jitter(Jitter::Additive(std::time::Duration::from_secs(1)));
+    let reply = policy.run_if(default_retry_on, || invoke_chat_model(model, &request)).await?;
+    update.work.model_calls += 1;
+    if let Some(usage) = &reply.usage {
+        update.work.usage.accumulate(usage);
+    }
+    Ok(reply)
+}
+
+/// LangChain's `trim_messages(messages, max_tokens=..., token_counter=...,
+/// start_on="human", strategy="last", allow_partial=True,
+/// include_system=True)`, as its summarization middleware trims the history
+/// to summarize.
+fn trim_last(
+    messages: &[Message],
+    max_tokens: usize,
+    count: &dyn Fn(&[Message]) -> usize,
+) -> Vec<Message> {
+    let (system, rest) = match messages.split_first() {
+        Some((first @ Message::System { .. }, rest)) => (Some(first.clone()), rest),
+        _ => (None, messages),
+    };
+    let remaining = match &system {
+        Some(system) => max_tokens.saturating_sub(count(std::slice::from_ref(system))),
+        None => max_tokens,
+    };
+    let mut reversed: Vec<Message> = rest.iter().rev().cloned().collect();
+    let is_human = |message: &Message| matches!(message, Message::Human { .. });
+    let mut result = if count(&reversed) <= remaining {
+        while reversed.last().is_some_and(|m| !is_human(m)) {
+            reversed.pop();
+        }
+        reversed
+    } else {
+        let (mut left, mut right) = (0, reversed.len());
+        for _ in 0..usize::BITS - reversed.len().leading_zeros() {
+            if left >= right {
+                break;
+            }
+            let mid = (left + right).div_ceil(2);
+            if count(&reversed[..mid]) <= remaining {
+                left = mid;
+            } else {
+                right = mid - 1;
+            }
+        }
+        let mut index = left;
+        if index < reversed.len()
+            && let Some(partial) =
+                last_lines(&reversed[..index], &reversed[index], remaining, count)
+        {
+            reversed.truncate(index);
+            reversed.push(partial);
+            index += 1;
+        }
+        while index > 0 && !is_human(&reversed[index - 1]) {
+            index -= 1;
+        }
+        reversed.truncate(index);
+        reversed
+    };
+    result.reverse();
+    if let Some(system) = system {
+        result.insert(0, system);
+    }
+    result
+}
+
+/// The message cut to as many of its last lines as fit after `before`, if
+/// any do: LangChain's partial message with `partial_strategy="last"`.
+fn last_lines(
+    before: &[Message],
+    message: &Message,
+    max_tokens: usize,
+    count: &dyn Fn(&[Message]) -> usize,
+) -> Option<Message> {
+    let first_text = |blocks: &[ContentBlock]| {
+        blocks.iter().find_map(|block| match block {
+            ContentBlock::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+    };
+    let text = match message {
+        Message::System { content, .. } => content.clone(),
+        Message::Human { content, .. } => first_text(content)?,
+        Message::Ai(reply) => first_text(&reply.content)?,
+        Message::Tool(result) => first_text(&result.blocks())?,
+        Message::Remove(_) => return None,
+    };
+    if text.is_empty() {
+        return None;
+    }
+    // Python's default text splitter: lines, each with its line break.
+    let mut splits: Vec<String> = Vec::new();
+    let mut lines = text.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        splits.push(if lines.peek().is_some() { format!("{line}\n") } else { line.to_owned() });
+    }
+    splits.reverse();
+    let base = count(before);
+    let with = |taken: usize| {
+        let mut kept: Vec<&str> = splits[..taken].iter().map(String::as_str).collect();
+        kept.reverse();
+        replace_text(message, kept.concat())
+    };
+    let (mut left, mut right) = (0, splits.len());
+    for _ in 0..usize::BITS - splits.len().leading_zeros() {
+        if left >= right {
+            break;
+        }
+        let mid = (left + right).div_ceil(2);
+        if base + count(std::slice::from_ref(&with(mid))) <= max_tokens {
+            left = mid;
+        } else {
+            right = mid - 1;
+        }
+    }
+    (left > 0).then(|| with(left))
+}
+
+/// The message with `text` as its text, keeping the tool calls of a reply.
+fn replace_text(message: &Message, text: String) -> Message {
+    let mut message = message.clone();
+    match &mut message {
+        Message::System { content, .. } => *content = text,
+        Message::Human { content, .. } => *content = vec![ContentBlock::text(text)],
+        Message::Ai(reply) => {
+            let calls = reply.content.iter().filter(|b| matches!(b, ContentBlock::ToolCall(_)));
+            let mut content = vec![ContentBlock::text(text)];
+            content.extend(calls.cloned());
+            reply.content = content;
+        }
+        Message::Tool(result) => {
+            result.content_blocks.clear();
+            result.content = text;
+        }
+        Message::Remove(_) => {}
+    }
+    message
 }
 
 /// Python's `_OFFLOAD_FAILED_PLACEHOLDER`.
@@ -797,7 +1238,7 @@ fn is_summary_message(message: &Message) -> bool {
 
 /// Python's `_build_new_messages_with_path`, marked as the summary with
 /// `add_notification_metadata(..., source="summarization")`.
-fn summary_message(summary: &str, file_path: Option<&str>) -> Message {
+pub(crate) fn summary_message(summary: &str, file_path: Option<&str>) -> Message {
     let message = Message::human(match file_path {
         Some(path) => format!(
             "You are in the middle of a conversation that has been summarized.\n\nThe full \
@@ -807,6 +1248,29 @@ fn summary_message(summary: &str, file_path: Option<&str>) -> Message {
         None => format!("Here is a summary of the conversation to date:\n\n{summary}"),
     });
     add_notification_metadata(message, "summarization", None)
+}
+
+/// Python's `_resolve_session_id`: the id naming the history file kept in
+/// the state, or a new one (`session_<uuid4 hex>`), and whether it is new.
+pub(crate) fn resolve_session_id(state: &AgentState) -> (String, bool) {
+    let existing = state.data.get(SUMMARIZATION_SESSION_ID_KEY).and_then(Value::as_str);
+    match existing.filter(|id| !id.is_empty()) {
+        Some(id) => (id.to_owned(), false),
+        None => (format!("session_{}", langchain::utils::uuid4().replace('-', "")), true),
+    }
+}
+
+/// Python's `_compute_state_cutoff`: the index in the state of a cut made
+/// in the messages the model got, which begin with the previous summary.
+pub(crate) fn state_cutoff(
+    previous: Option<&SummarizationEvent>,
+    cutoff: usize,
+    messages: &[Message],
+) -> usize {
+    match previous {
+        None => cutoff,
+        Some(event) => (resolve_cutoff(messages, event) + cutoff).saturating_sub(1),
+    }
 }
 
 /// Python's `_resolve_cutoff_index`: the index of the event's cut, found by
@@ -848,20 +1312,47 @@ pub(crate) fn apply_event(
 }
 
 /// Leaves out Claude's reasoning, which is bound to the conversation before
-/// it; Python's `_drop_bound_reasoning`.
+/// it; Python's `_drop_bound_reasoning` with `_bound_reasoning_types`.
+///
+/// Only Claude binds reasoning: replies from `anthropic`, and from Bedrock
+/// (`bedrock`, `bedrock_converse`) when the model name names Claude or
+/// Anthropic, lose all reasoning; replies of other providers keep theirs.
+/// Replies without a `model_provider` lose the native reasoning blocks
+/// (`thinking`, `redacted_thinking`, `reasoning_content`), which in Rust are
+/// [`ContentBlock::Reasoning`] blocks and raw blocks of those types, but not
+/// raw standard `reasoning` blocks.
 fn drop_bound_reasoning(message: &Message) -> Message {
+    const NATIVE: [&str; 3] = ["thinking", "redacted_thinking", "reasoning_content"];
+    let Message::Ai(reply) = message else { return message.clone() };
+    let provider = reply.response_metadata.get("model_provider").and_then(Value::as_str);
+    let all = match provider {
+        None => false,
+        Some("anthropic") => true,
+        Some("bedrock" | "bedrock_converse") => {
+            let model = reply.response_metadata.get("model_name");
+            let model = match model {
+                Some(Value::String(name)) => name.to_lowercase(),
+                Some(other) => other.to_string().to_lowercase(),
+                None => String::new(),
+            };
+            model.contains("claude") || model.contains("anthropic")
+        }
+        Some(_) => return message.clone(),
+    };
+    if provider.is_some() && !all {
+        return message.clone();
+    }
+    let bound = |data: &Value| {
+        data.get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| NATIVE.contains(&kind) || (all && kind == "reasoning"))
+    };
     let mut message = message.clone();
     if let Message::Ai(reply) = &mut message {
-        let bound = |data: &Value| {
-            matches!(
-                data.get("type").and_then(Value::as_str),
-                Some("thinking" | "redacted_thinking" | "reasoning_content" | "reasoning")
-            )
-        };
         reply.content.retain(|block| match block {
             ContentBlock::Reasoning(_) => false,
             ContentBlock::NonStandard { value, .. } => !bound(value),
-            ContentBlock::Provider { provider, data } if provider == "anthropic" => !bound(data),
+            ContentBlock::Provider { data, .. } => !bound(data),
             _ => true,
         });
     }
@@ -900,11 +1391,12 @@ fn safe_cutoff_point(messages: &[Message], cutoff: usize) -> usize {
     index
 }
 
-/// Python's `_find_token_based_cutoff`, counting without scaling as its
-/// `_partial_token_counter` does.
-fn token_cutoff(messages: &[Message], target: usize, counter: TokenCounter) -> usize {
-    let estimate = |messages: &[Message]| counter.count(messages, &[], false);
-    if messages.is_empty() || estimate(messages) <= target {
+/// Python's `_find_token_based_cutoff`: the whole conversation is counted
+/// with its `token_counter`, the parts searched for the cut without scaling,
+/// as its `_partial_token_counter` does.
+fn token_cutoff(messages: &[Message], target: usize, counter: &Counter) -> usize {
+    let estimate = |messages: &[Message]| counter.partial(messages);
+    if messages.is_empty() || counter.scaled(messages) <= target {
         return 0;
     }
     let (mut left, mut right) = (0, messages.len());
@@ -1145,6 +1637,41 @@ impl TokenCounter {
     }
 }
 
+/// How [`Summarization`] counts tokens: LangChain's approximation, or a
+/// counter given with [`Summarization::with_token_counter`].
+#[derive(Clone)]
+enum Counter {
+    Approximate(TokenCounter),
+    Custom(SummaryTokenCounter),
+}
+
+impl Counter {
+    /// Python's `_count_tokens`: messages and tools, scaled by reported
+    /// usage.
+    fn full(&self, messages: &[Message], tools: &[ToolDefinition]) -> usize {
+        match self {
+            Self::Approximate(counter) => counter.count(messages, tools, true),
+            Self::Custom(counter) => counter(messages, tools),
+        }
+    }
+
+    /// Python's `token_counter(messages)`: scaled, without tools.
+    fn scaled(&self, messages: &[Message]) -> usize {
+        match self {
+            Self::Approximate(counter) => counter.count(messages, &[], true),
+            Self::Custom(counter) => counter(messages, &[]),
+        }
+    }
+
+    /// Python's `_partial_token_counter`: without scaling or tools.
+    fn partial(&self, messages: &[Message]) -> usize {
+        match self {
+            Self::Approximate(counter) => counter.count(messages, &[], false),
+            Self::Custom(counter) => counter(messages, &[]),
+        }
+    }
+}
+
 /// LangChain's `_LS_PROVIDER_ALIASES`.
 const PROVIDER_ALIASES: [(&str, &[&str]); 3] = [
     ("amazon_bedrock", &["bedrock", "bedrock_converse"]),
@@ -1276,11 +1803,7 @@ impl Middleware for Summarization {
             return Ok(ExtendedModelResponse::new(reply, update));
         }
         let (old, preserved) = messages.split_at(cutoff);
-        let existing = request.state.data.get(SUMMARIZATION_SESSION_ID_KEY).and_then(Value::as_str);
-        let (session, created) = match existing.filter(|id| !id.is_empty()) {
-            Some(id) => (id.to_owned(), false),
-            None => (format!("session_{:032x}", fastrand::u128(..)), true),
-        };
+        let (session, created) = resolve_session_id(&request.state);
         let state = Arc::clone(&request.state);
         let run = Run { state: &state, context: &request.context };
         // Media is written once, so that the history file and the summary
@@ -1291,11 +1814,7 @@ impl Middleware for Summarization {
         let (summary, work) = self.summarize(&old).await?;
         update.merge(work);
         let state_messages = &request.state.messages;
-        // Python's `_compute_state_cutoff`.
-        let cutoff_index = match &previous {
-            None => cutoff,
-            Some(event) => resolve_cutoff(state_messages, event) + cutoff - 1,
-        };
+        let cutoff_index = state_cutoff(previous.as_ref(), cutoff, state_messages);
         let summary_message = summary_message(&summary, file_path.as_deref());
         let mut modified = Vec::with_capacity(preserved.len() + 1);
         modified.push(summary_message.clone());
@@ -1387,14 +1906,14 @@ mod tests {
         let backend: Arc<dyn Backend> = Arc::new(crate::backends::StateBackend);
         let profiled = Summarization::new(Arc::clone(&model), Arc::clone(&backend), None);
         assert_eq!(profiled.max_input_tokens, Some(100_000));
-        assert_eq!(profiled.trigger, Some(ContextSize::Fraction(0.85)));
+        assert_eq!(profiled.triggers, vec![TriggerClause::from(ContextSize::Fraction(0.85))]);
         assert_eq!(profiled.keep, ContextSize::Fraction(0.10));
         assert_eq!(profiled.threshold(ContextSize::Fraction(0.85)), Some(85_000));
         // A given window overrides the profile.
         let given = Summarization::new(model, Arc::clone(&backend), Some(10));
         assert_eq!(given.max_input_tokens, Some(10));
         let plain = Summarization::new(fake, backend, None);
-        assert_eq!(plain.trigger, Some(ContextSize::Tokens(170_000)));
+        assert_eq!(plain.triggers, vec![TriggerClause::from(ContextSize::Tokens(170_000))]);
         assert_eq!(plain.keep, ContextSize::Messages(6));
     }
 

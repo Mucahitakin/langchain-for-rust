@@ -26,6 +26,9 @@ use serde_json::{Map, Value};
 
 /// Write channel of a task's error. Python `ERROR`.
 pub const ERROR: &str = "__error__";
+/// Write channel naming the node whose error went to its error handler.
+/// Python `ERROR_SOURCE_NODE`.
+pub const ERROR_SOURCE_NODE: &str = "__error_source_node__";
 /// Write channel of a scheduled task. Python `SCHEDULED`.
 pub const SCHEDULED: &str = "__scheduled__";
 /// Write channel of a task's open interrupts. Python `INTERRUPT`.
@@ -36,6 +39,9 @@ pub const RESUME: &str = "__resume__";
 /// the answer of a `Command(resume=...)` not addressed to an interrupt.
 /// Python `NULL_TASK_ID`.
 pub const NULL_TASK_ID: &str = "00000000-0000-0000-0000-000000000000";
+/// Write channel of the result of a task of the functional API. Python
+/// `RETURN`.
+pub const RETURN: &str = "__return__";
 /// Channel of the runs with their own argument (`Send`). Python `TASKS`.
 pub const TASKS: &str = "__pregel_tasks";
 /// Written by a task that finished without writing anything. Python
@@ -175,6 +181,18 @@ pub struct Task {
     /// Argument for this run only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arg: Option<Value>,
+    /// Time limits of this run only, Python's `Send(timeout=...)`, as
+    /// `{"run_timeout": seconds, "idle_timeout": seconds, "refresh_on": ...}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<Value>,
+}
+
+impl Task {
+    /// A task of `node`, without an argument; its identifier is given when
+    /// it is scheduled.
+    pub fn new(node: impl Into<String>, arg: Option<Value>) -> Self {
+        Self { id: String::new(), node: node.into(), arg, timeout: None }
+    }
 }
 
 /// A question that paused the graph.
@@ -182,7 +200,9 @@ pub struct Task {
 pub struct Interrupt {
     /// Pass this back together with the answer.
     pub id: String,
-    /// Node that asked.
+    /// Node that asked. Python's interrupts do not name it; read from
+    /// them, it is the node of the task that stored them.
+    #[serde(default)]
     pub node: String,
     /// What it asked.
     pub value: Value,
@@ -208,6 +228,11 @@ pub struct TaskProgress {
     /// Last failure (the `__error__` write).
     #[serde(default)]
     pub error: Option<String>,
+    /// The node whose failure went to its error handler (the
+    /// `__error_source_node__` write): the task is done, and its handler
+    /// runs instead of it.
+    #[serde(default)]
+    pub error_source: Option<String>,
 }
 
 /// Versions of channels. Python `ChannelVersions`; numbers written by other
@@ -398,6 +423,20 @@ impl CheckpointTuple {
     }
 }
 
+/// What one channel contributed along the ancestors of a checkpoint, Python
+/// `DeltaChannelHistory` (beta there): the result of
+/// [`CheckpointSaver::get_delta_channel_history`] for one channel.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DeltaChannelHistory {
+    /// The writes to the channel stored on the ancestors, oldest first; on
+    /// each ancestor in the order its pending writes are read. Writes stored
+    /// on the checkpoint itself belong to its next step and are left out.
+    pub writes: Vec<PendingWrite>,
+    /// The value stored for the channel at the nearest ancestor that has
+    /// one; `None` if no ancestor has one, which means "start empty".
+    pub seed: Option<Value>,
+}
+
 /// What [`CheckpointSaver::list`] returns. Python's `list` arguments
 /// `filter`, `before` and `limit`.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -481,6 +520,61 @@ pub trait CheckpointSaver: Send + Sync {
     /// A checkpoint without the rest. Python `get`.
     async fn get(&self, config: &CheckpointConfig) -> Result<Option<Checkpoint>> {
         Ok(self.get_tuple(config).await?.map(|tuple| tuple.checkpoint))
+    }
+
+    /// For each of `channels`, its writes stored on the ancestors of the
+    /// checkpoint of `config` and the nearest value stored for it. Python
+    /// `get_delta_channel_history` (beta there), which a `DeltaChannel`
+    /// rebuilds its value from.
+    ///
+    /// Walks the parent chain (not the list of checkpoints, so that only
+    /// the ancestors of a fork count), once for all channels: each ancestor
+    /// adds its pending writes to a channel, and the walk stops for a channel
+    /// at the first ancestor whose `channel_values` has it. Savers with
+    /// direct access to their storage may do it faster, with the same result.
+    async fn get_delta_channel_history(
+        &self,
+        config: &CheckpointConfig,
+        channels: &[String],
+    ) -> Result<BTreeMap<String, DeltaChannelHistory>> {
+        if channels.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut collected: BTreeMap<&str, Vec<PendingWrite>> =
+            channels.iter().map(|channel| (channel.as_str(), Vec::new())).collect();
+        let mut seeds: BTreeMap<&str, Value> = BTreeMap::new();
+        let mut remaining: Vec<&str> = channels.iter().map(String::as_str).collect();
+        let mut cursor = self.get_tuple(config).await?.and_then(|target| target.parent_config);
+        while let Some(at) = cursor.take() {
+            if remaining.is_empty() {
+                break;
+            }
+            let Some(tuple) = self.get_tuple(&at).await? else { break };
+            for write in tuple.pending_writes.iter().rev() {
+                if remaining.contains(&write.1.as_str())
+                    && let Some(writes) = collected.get_mut(write.1.as_str())
+                {
+                    writes.push(write.clone());
+                }
+            }
+            remaining.retain(|channel| match tuple.checkpoint.channel_values.get(*channel) {
+                Some(value) => {
+                    seeds.insert(channel, value.clone());
+                    false
+                }
+                None => true,
+            });
+            cursor = tuple.parent_config;
+        }
+        Ok(channels
+            .iter()
+            .map(|channel| {
+                let mut writes = collected.remove(channel.as_str()).unwrap_or_default();
+                writes.reverse();
+                let seed = seeds.remove(channel.as_str());
+                (channel.clone(), DeltaChannelHistory { writes, seed })
+            })
+            .collect())
     }
 
     /// The version that follows `current`. Python's in-memory, SQLite and

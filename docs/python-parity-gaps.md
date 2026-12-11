@@ -28,6 +28,24 @@ Etiketler: **YOK** = hiç yok, **KISMI** = var ama Python'dan farklı davranıyo
   ve toplu mod), agent `Runnable`/`with_config`, `wrap_tool_call` olan middleware için araç düğümü,
   `jump_to` geçici değer, Python araç sırası (middleware araçları, kullanıcı araçları, structured),
   özetlemede bildirilen token tetikleyicisi ve ölçekli sayaç, Python `count_tokens_approximately`.
+- **Faz E — tamamlandı.** Python kanal modeli (anahtar başına reducer, `LastValue` eşzamanlı yazma
+  hatası, `Topic`, `EphemeralValue`, `AnyValue`, `UntrackedValue`, `DeltaChannel`), düşük seviye
+  Pregel API'si, `input_schema`/`output_schema`, derlenmiş alt graf düğümleri, `Command` girdisi,
+  zaman aşımı politikaları, `update_state` düğüm çıkarımı, `get_graph()` çizimi ve JSON şemaları.
+  Sürüm numaraları Python gibi küresel en büyük sürümden ilerler; `versions_seen` yalnız tetikleyici
+  kanalları kaydeder, Send ile çalışan düğüm hiçbir şey kaydetmez.
+- **Faz F — tamamlandı.** v3 `stream_events` projeksiyonları, `checkpoints`/`tasks` modları, `messages`
+  metadata'sı ve `nostream`, tuple ad alanları.
+- **Faz G — tamamlandı.** `EncryptedSerializer`, `copy_thread`/`delete_for_runs`/`prune` bakım işleri,
+  Python checkpoint biçimi: alt graf `checkpoint_ns`, fonksiyonel `@task` PUSH write olarak, xxh3
+  interrupt ve görev id'leri, mesaj/`Send`/`Interrupt`/`Command` msgpack ext tipleri, katı resume
+  (`RunConfig::with_strict_resume`).
+- **Faz H — tamamlandı.** `dcode` CLI (`libs/deepagents-cli`: headless ve tam ekran arayüz, hook'lar,
+  onay modları, maliyet takibi, thread sahiplik kilitleri, `/mcp`, `/plugins`, `/auth`, `/offload`,
+  prompt önbelleği uyarıları, model yeniden deneme) ve ACP sunucusu (`libs/deepagents-acp`); builder,
+  alt agent'lar, skills, profiller, `compact_conversation`; QuickJS kod yorumlayıcısı Python'un
+  quickjs-rs wasm'ı ve QFGS anlık görüntü biçimiyle; video kare örnekleme; Modal, Vercel, AgentCore,
+  Databricks, OpenShell sandbox'ları.
 - **Bağımsız inceleme turu (2026-12) — tamamlandı.** Beş alanın (core, langchain, langgraph,
   deepagents, sağlayıcılar) diff'i Python kaynağıyla satır satır karşılaştırıldı; ~80 bulgu düzeltildi.
   Önemlileri: önbellek anahtarları sıralı JSON ile hesaplanır; `RunConfig::merge` etiketleri Python gibi
@@ -44,8 +62,9 @@ Etiketler: **YOK** = hiç yok, **KISMI** = var ama Python'dan farklı davranıyo
   - `init_chat_model("huggingface:…")` uzak endpoint kullanır (Python yerel pipeline çalıştırır).
   - Birden çok şemalı AutoStrategy `anyOf` birleşimi kullanır (Python `Union`'da hata verir).
   - `token_count_method="model"` için sayaç verilmezse yapılandırma hatası (hiçbir model token sayamaz).
-  - Saklanan checkpoint namespace'i Rust biçimindedir (`|tid:name`); Python checkpoint'leriyle
-    birlikte çalışma Faz G işidir. Metadata ve `ExecutionInfo` Python biçimindedir.
+  - Bu sürümden önce Rust'ın kaydettiği checkpoint'ler okunamaz (1.0 öncesi biçim değişikliği).
+  - CLI: Python kodu yükleyen eklenti/`class_path` özellikleri, LangSmith bağlantıları ve ChatGPT
+    aboneliği (Codex) girişi yok; Unix'e özgü dosya izni kodu Windows'ta test edilmedi.
   - Toplu `with_retry` her girdiyi ayrı dener (Python başarısızları birlikte yeniden çalıştırır).
   - Azure `base_url` reddedilir; watsonx CPD girişi yok.
 - **Faz A/B sırasında bulunan farklar — çözüldü:** araç hataları Python gibi çalışmayı durdurur

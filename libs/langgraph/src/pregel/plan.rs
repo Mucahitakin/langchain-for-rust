@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use langchain_core::{Error, Result};
+use langchain_core::Result;
 use langgraph_checkpoint::Task;
 use langgraph_checkpoint::checkpoint::progress::sort_tasks;
 
@@ -14,32 +14,22 @@ pub(super) type Joins = BTreeMap<String, BTreeSet<String>>;
 /// Collects the tasks of the next step in a fixed order.
 pub(super) struct Planner<'a, S: State> {
     graph: &'a Inner<S>,
-    state: &'a S,
     tasks: Vec<Task>,
     scheduled: HashSet<String>,
 }
 
 impl<'a, S: State> Planner<'a, S> {
-    pub fn new(graph: &'a Inner<S>, state: &'a S) -> Self {
-        Self { graph, state, tasks: Vec::new(), scheduled: HashSet::new() }
+    pub fn new(graph: &'a Inner<S>) -> Self {
+        Self { graph, tasks: Vec::new(), scheduled: HashSet::new() }
     }
 
-    /// Follows the edges of a node that has run.
+    /// Follows the fixed edges and joins of a node that has run. Its
+    /// conditional edges ran with its task (see `branches`) and are part of
+    /// its command.
     pub fn leave(&mut self, node: &str, joins: &mut Joins) -> Result<()> {
         for edge in self.graph.edges.get(node).into_iter().flatten() {
-            match edge {
-                Edge::Direct(to) => self.schedule(Goto::Node(to.clone()))?,
-                Edge::Conditional { route, targets } => {
-                    for goto in route(self.state).0 {
-                        let (Goto::Node(to) | Goto::Send { node: to, .. }) = &goto;
-                        if !targets.contains(to) {
-                            return Err(Error::InvalidInput(format!(
-                                "the route after `{node}` chose undeclared target `{to}`"
-                            )));
-                        }
-                        self.schedule(goto)?;
-                    }
-                }
+            if let Edge::Direct(to) = edge {
+                self.schedule(Goto::Node(to.clone()))?;
             }
         }
         for join in self.graph.joins.iter().filter(|join| join.from.contains(node)) {
@@ -58,16 +48,24 @@ impl<'a, S: State> Planner<'a, S> {
     }
 
     fn schedule(&mut self, goto: Goto) -> Result<()> {
-        let (node, arg) = match goto {
-            Goto::Node(node) => (node, None),
-            Goto::Send { node, arg } => (node, Some(arg)),
+        let (node, arg, timeout) = match goto {
+            Goto::Node(node) => (node, None, None),
+            Goto::Send { node, arg, timeout } => (node, Some(arg), timeout),
         };
         if node == END {
             return Ok(());
         }
-        self.graph.node(&node)?;
+        if !self.graph.nodes.contains_key(&node) {
+            // Python writes to the channel of an unknown node, or sends to
+            // it, with a warning and no effect.
+            tracing::warn!(node = %node, "ignoring a route to unknown node");
+            return Ok(());
+        }
         if arg.is_some() || self.scheduled.insert(node.clone()) {
-            self.tasks.push(Task { id: new_id(), node, arg });
+            let mut task = Task::new(node, arg);
+            task.id = new_id();
+            task.timeout = timeout.and_then(|timeout| serde_json::to_value(timeout).ok());
+            self.tasks.push(task);
         }
         Ok(())
     }

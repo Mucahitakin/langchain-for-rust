@@ -7,7 +7,7 @@ use std::sync::Arc;
 use langchain_core::tools::{Tool, ToolLimits};
 use langchain_core::utils::OutputSchema;
 use langchain_core::{ChatModel, Error, Message, Result};
-use langgraph::{CheckpointSaver, CompileOptions, Store, StreamTransformerFactory};
+use langgraph::{Cache, CheckpointSaver, CompileOptions, Store, StreamTransformerFactory};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -63,6 +63,11 @@ pub struct AgentBuilder {
     name: Option<String>,
     options: CompileOptions,
     transformers: Vec<StreamTransformerFactory>,
+    /// Metadata of every run, laid over the agent's own.
+    metadata: serde_json::Map<String, serde_json::Value>,
+    debug: bool,
+    /// The snapshot frequency of `messages` kept in a `DeltaChannel`.
+    delta_messages: Option<usize>,
 }
 
 impl AgentBuilder {
@@ -82,6 +87,9 @@ impl AgentBuilder {
             name: None,
             options: CompileOptions::default(),
             transformers: Vec::new(),
+            metadata: serde_json::Map::new(),
+            debug: false,
+            delta_messages: None,
         }
     }
 
@@ -249,6 +257,18 @@ impl AgentBuilder {
         self
     }
 
+    /// Keeps the conversation in a
+    /// [`DeltaChannel`](langgraph::channels::DeltaChannel) with LangGraph's
+    /// `_messages_delta_reducer`, which saves the whole conversation only
+    /// every `snapshot_frequency` updates and otherwise only the new
+    /// messages: Python's `messages` of `deepagents.graph.DeepAgentState`
+    /// (`snapshot_frequency=50`), passed as the `state_schema` of
+    /// `create_agent`. [`build`](Self::build) fails for 0.
+    pub fn delta_messages(mut self, snapshot_frequency: usize) -> Self {
+        self.delta_messages = Some(snapshot_frequency);
+        self
+    }
+
     /// Saves conversations.
     pub fn checkpointer(mut self, saver: Arc<dyn CheckpointSaver>) -> Self {
         self.options.checkpointer = Some(saver);
@@ -316,6 +336,29 @@ impl AgentBuilder {
     /// (set before `wrap_model_call` middleware sees the reply, as in Python).
     pub fn name(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// Keeps the results of steps with a cache policy, LangChain's `cache`,
+    /// passed to `compile`. The agent's own steps have none, as in Python.
+    pub fn cache(mut self, cache: Arc<dyn Cache>) -> Self {
+        self.options.cache = Some(cache);
+        self
+    }
+
+    /// Prints the updates and values of every run as it goes, LangChain's
+    /// `debug=True`; see [`Agent::invoke`](super::Agent::invoke).
+    pub fn debug(mut self, debug: bool) -> Self {
+        self.debug = debug;
+        self
+    }
+
+    /// Adds metadata to every run, as Python's `.with_config({"metadata":
+    /// ...})` on the agent does: laid over the agent's own
+    /// (`ls_integration`, and `lc_agent_name` when it has a
+    /// [`name`](Self::name)), and under that of the run's config.
+    pub fn metadata(mut self, key: impl Into<String>, value: impl Into<serde_json::Value>) -> Self {
+        self.metadata.insert(key.into(), value.into());
         self
     }
 
@@ -444,12 +487,27 @@ impl AgentBuilder {
             name: self.name.clone(),
             layout,
         };
-        let graph = nodes::build(parts, options)?;
+        let defaults = super::agent::default_config(self.name.as_deref(), self.metadata);
+        // Python's `graph.with_config(config)` of `create_agent`: also when
+        // the graph runs inside another, such as a subagent, it has its
+        // metadata and, when named, its run name.
+        let mut bound = defaults.clone();
+        if let Some(name) = &self.name {
+            bound = bound.with_run_name(name.clone());
+        }
+        if self.delta_messages == Some(0) {
+            // Python's `ValueError` of `DeltaChannel`.
+            return Err(Error::Value("snapshot_frequency must be a positive int, got 0".into()));
+        }
+        let channels = super::state::agent_channels(&state_schema, self.delta_messages);
+        let graph = nodes::build(parts, options, channels)?.with_config(bound);
         Ok(Agent {
             graph,
             max_parallel_tools: self.limits.max_parallel_tools,
             visibility: Arc::new(super::agent::Visibility::new(&state_schema)),
             state_schema: Arc::new(state_schema),
+            defaults: Arc::new(defaults),
+            debug: self.debug,
             name: self.name,
         })
     }

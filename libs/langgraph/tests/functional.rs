@@ -262,7 +262,9 @@ async fn streams_custom_events_updates_and_values() {
                     EventKind::State(value) => ("values", value),
                     other => panic!("unexpected event {other:?}"),
                 };
-                assert_eq!(event.namespace.is_empty(), event.node != "shout");
+                // Python: a task is one of the entrypoint's graph, so its
+                // events have the entrypoint's namespace.
+                assert!(event.namespace.is_empty());
                 seen.push((kind.into(), event.node, value));
             }
             StreamItem::Output(done) => output = Some(done),
@@ -333,7 +335,8 @@ async fn result_type() -> Result<()> {
 #[tokio::test]
 async fn tasks_see_pythons_checkpoint_namespace() {
     // A `@task` runs as a task of the graph that calls it: Python's
-    // `langgraph_checkpoint_ns` of it is `name:task_id`.
+    // `langgraph_checkpoint_ns` of it is `caller|name:task_id`, the caller's
+    // being `workflow:task_id` (`prepare_push_task_functional`).
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
     let probe = Task::new("probe", move |_: (), ctx: Context| {
@@ -356,6 +359,6 @@ async fn tasks_see_pythons_checkpoint_namespace() {
     let entry_ns = output.state.unwrap();
     assert!(entry_ns.starts_with("workflow:") && !entry_ns.contains('|'), "{entry_ns}");
     let (ns, task_id, from_context) = seen.lock().unwrap()[0].clone();
-    assert_eq!(ns, format!("probe:{task_id}"));
+    assert_eq!(ns, format!("{entry_ns}|probe:{task_id}"));
     assert_eq!(from_context, ns);
 }

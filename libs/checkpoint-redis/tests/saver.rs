@@ -13,6 +13,46 @@ use serde_json::json;
 
 include!("../../checkpoint/tests/common/saver_checks.rs");
 include!("../../checkpoint/tests/common/cache_checks.rs");
+include!("../../checkpoint/tests/common/maintenance_checks.rs");
+
+#[tokio::test]
+async fn copies_deletes_runs_and_prunes() {
+    let Some(url) = common::url() else { return };
+    let saver = RedisSaver::connect(&url).await.unwrap();
+    let prefix = common::unique("maint").replace(':', "");
+    check_copy_thread(&saver, &prefix).await;
+    check_delete_for_runs(&saver, &prefix).await;
+    // Python `RedisSaver.prune` keeps parents and does not check for
+    // DeltaChannels.
+    check_prune(&saver, &prefix, false).await;
+}
+
+#[tokio::test]
+async fn shallow_saver_copies_and_deletes_runs() {
+    use serde_json::json;
+    let Some(url) = common::url() else { return };
+    let saver = ShallowRedisSaver::connect(&url).await.unwrap();
+    let prefix = common::unique("shallow-maint").replace(':', "");
+    let (src, dst) = (format!("{prefix}src"), format!("{prefix}dst"));
+    let first = with_run(&saver, &src, "run-a", "", None).await;
+    let latest = with_run(&saver, &src, "run-b", "", Some(&first)).await;
+    let _ = with_run(&saver, &src, "run-a", "child:1", None).await;
+    saver.put_writes(&latest, &[("ch".into(), json!(1))], "task", "~p").await.unwrap();
+    saver.copy_thread(&src, &dst).await.unwrap();
+    let copied = saver.get_tuple(&CheckpointConfig::new(dst.as_str())).await.unwrap().unwrap();
+    assert_eq!(copied.checkpoint.id, latest.checkpoint_id.clone().unwrap());
+    assert_eq!(copied.pending_writes, [("task".into(), "ch".into(), json!(1))]);
+    assert_eq!(listed(&saver, &dst, "child:1").await.len(), 1);
+    saver.delete_for_runs(&["run-a".into()]).await.unwrap();
+    assert!(listed(&saver, &src, "child:1").await.is_empty());
+    assert_eq!(run_ids(&listed(&saver, &src, "").await), ["run-b"]);
+    saver.delete_for_runs(&["run-b".into()]).await.unwrap();
+    assert!(listed(&saver, &src, "").await.is_empty());
+    for thread in [src, dst] {
+        saver.delete_thread(&thread).await.unwrap();
+    }
+    assert!(common::keys_containing(&url, &prefix).await.is_empty());
+}
 
 /// Runs a raw command on the test server.
 async fn raw<T: redis::FromRedisValue>(url: &langchain_core::SecretString, cmd: &redis::Cmd) -> T {

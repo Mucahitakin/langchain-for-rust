@@ -35,6 +35,9 @@ pub enum Durability {
     Exit,
 }
 
+/// A task identifier and path with the writes stored under them.
+pub(crate) type WriteGroup = (String, String, Vec<(String, Value)>);
+
 /// One write to the checkpointer: Python's `put` or `put_writes`.
 pub(crate) enum Write {
     /// `config.checkpoint_id` is the parent.
@@ -51,6 +54,15 @@ pub(crate) enum Write {
         task_path: String,
         writes: Vec<(String, Value)>,
     },
+    /// The writes of a run with [`Durability::Exit`] to delta channels its
+    /// last checkpoint does not snapshot, Python's `_put_exit_delta_writes`:
+    /// stored on `anchor`, by task identifier and path, after `stub`, an
+    /// empty checkpoint made for them when the run started none.
+    Exit {
+        stub: Option<(CheckpointConfig, Box<Checkpoint>, CheckpointMetadata)>,
+        anchor: CheckpointConfig,
+        groups: Vec<WriteGroup>,
+    },
 }
 
 impl Write {
@@ -61,6 +73,15 @@ impl Write {
             }
             Self::Writes { config, task_id, task_path, writes } => {
                 saver.put_writes(config, writes, task_id, task_path).await
+            }
+            Self::Exit { stub, anchor, groups } => {
+                if let Some((config, checkpoint, metadata)) = stub {
+                    saver.put(config, checkpoint, metadata, &ChannelVersions::new()).await?;
+                }
+                for (task_id, task_path, writes) in groups {
+                    saver.put_writes(anchor, writes, task_id, task_path).await?;
+                }
+                Ok(())
             }
         }
     }
@@ -95,6 +116,14 @@ impl Queue {
     /// Keeps only the newest checkpoint of each graph: the older one was
     /// never written, so the newer one takes its place in the history.
     fn buffer(&mut self, mut write: Write) {
+        // Only the anchored writes of the last checkpoint are stored.
+        if let Write::Exit { anchor, .. } = &write {
+            self.writes.retain(
+                |queued| !matches!(queued, Write::Exit { anchor: other, .. } if same_graph(other, anchor)),
+            );
+            self.writes.push_back(write);
+            return;
+        }
         if let Write::Checkpoint { config, checkpoint, new_versions, .. } = &mut write {
             let older = self.writes.iter().position(|queued| {
                 matches!(queued, Write::Checkpoint { config: other, .. } if same_graph(other, config))
@@ -121,6 +150,20 @@ impl Queue {
                 });
             }
         }
+        // The last checkpoint follows the empty one its writes are anchored on.
+        if let Write::Checkpoint { config, .. } = &mut write {
+            let stub = self.writes.iter().find_map(|queued| match queued {
+                Write::Exit { stub: Some((_, stub, _)), anchor, .. }
+                    if same_graph(anchor, config) =>
+                {
+                    Some(stub.id.clone())
+                }
+                _ => None,
+            });
+            if stub.is_some() {
+                config.checkpoint_id = stub;
+            }
+        }
         self.writes.push_back(write);
     }
 }
@@ -144,6 +187,11 @@ impl Writer {
             wake: Notify::new(),
             written: watch::Sender::new(0),
         }
+    }
+
+    /// When it writes.
+    pub fn mode(&self) -> Durability {
+        self.mode
     }
 
     fn lock(&self) -> MutexGuard<'_, Queue> {

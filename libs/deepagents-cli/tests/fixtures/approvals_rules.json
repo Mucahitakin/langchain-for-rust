@@ -1,0 +1,7679 @@
+{
+"sanitize": [
+[
+"",
+"The action was not authorized by the user request."
+],
+[
+"   ",
+"The action was not authorized by the user request."
+],
+[
+"plain reason",
+"plain reason"
+],
+[
+"line1\nline2\ttab  spaces",
+"line1 line2 tab spaces"
+],
+[
+"\u001b[31mred\u001b[0m text",
+"red text"
+],
+[
+"\u001b]0;title\u0007after",
+"after"
+],
+[
+"\u001b]8;;http://x\u001b\\link\u001b]8;;\u001b\\ end",
+"end"
+],
+[
+"\u001b]no terminator",
+"]no terminator"
+],
+[
+"\u001b[12;34",
+"[12;34"
+],
+[
+"ctl\u0000\u0001\u001c\u001dz",
+"ctlz"
+],
+[
+"API_KEY=abc123 rest",
+"API_KEY=[redacted] rest"
+],
+[
+"my_api_key = 'secret', more",
+"my_api_key=[redacted], more"
+],
+[
+"token=abc",
+"token=abc"
+],
+[
+"MY_TOKEN=",
+"MY_TOKEN="
+],
+[
+"X_SECRET =  v;w",
+"X_SECRET=[redacted];w"
+],
+[
+"aPASSWORD=1,2",
+"aPASSWORD=[redacted],2"
+],
+[
+"éAPI_KEY=zz",
+"éAPI_KEY=zz"
+],
+[
+"_API_KEY=zz",
+"_API_KEY=zz"
+],
+[
+"1API_KEY=zz",
+"1API_KEY=zz"
+],
+[
+"DB_CREDENTIALS=x y",
+"DB_CREDENTIALS=[redacted] y"
+],
+[
+"keyKEY=1",
+"keyKEY=[redacted]"
+],
+[
+"AKEY=1 BKEY=2",
+"AKEY=[redacted] BKEY=[redacted]"
+],
+[
+"ſECRET_KEY=1",
+"ſECRET_KEY=[redacted]"
+],
+[
+"AKEY =　x",
+"AKEY=[redacted]"
+],
+[
+"a.API_TOKEN=x",
+"a.API_TOKEN=[redacted]"
+],
+[
+"AUTH_TOKENS=x\u001cY",
+"AUTH_TOKENS=[redacted]"
+],
+[
+"see https://user:pw@Example.COM:0443/path?a=1&b=&c=2#frag ok",
+"see https://***@example.com:443/path?a=%5Bredacted%5D&c=%5Bredacted%5D ok"
+],
+[
+"http://[::1]:80/x",
+"http://::1:80/x"
+],
+[
+"http://[::1/x",
+"[redacted URL]"
+],
+[
+"http://exa mple",
+"http://exa mple"
+],
+[
+"HTTPS://host/p?q=a+b&r%20s=1&%zz=1&%E2%82%AC=1&%ff=2",
+"https://host/p?q=%5Bredacted%5D&r+s=%5Bredacted%5D&%25zz=%5Bredacted%5D&%E2%82%AC=%5Bredacted%5D&%EF%BF%BD=%5Bredacted%5D"
+],
+[
+"http://host:99999/",
+"[redacted URL]"
+],
+[
+"http://host:abc/",
+"[redacted URL]"
+],
+[
+"http://host:/x",
+"http://host/x"
+],
+[
+"https://[v1.fe]/",
+"https://v1.fe/"
+],
+[
+"https://[1.2.3.4]/",
+"[redacted URL]"
+],
+[
+"http://℀.com/",
+"[redacted URL]"
+],
+[
+"http://h/?=1&&x",
+"http://h/?=%5Bredacted%5D"
+],
+[
+"url http://a.b\"quote",
+"url http://a.b\"quote"
+],
+[
+"http://user@/x",
+"http://***@/x"
+],
+[
+"http://x?k=v<b>",
+"http://x?k=%5Bredacted%5D<b>"
+],
+[
+"httpſ://x",
+"httpſ://x"
+],
+[
+"http://[fe80::1%25eth0]/",
+"http://fe80::1%25eth0/"
+],
+[
+"http://[::ffff:1.2.3.4]/",
+"http://::ffff:1.2.3.4/"
+],
+[
+"http://[1:2:3:4:5:6:7:8:9]/",
+"[redacted URL]"
+],
+[
+"known sekret-value-123 here",
+"known [redacted] [redacted]"
+],
+[
+"\u001b]x\u001b\\y\u0007z",
+"z"
+],
+[
+"\u001b[?25hok",
+"ok"
+],
+[
+"\u001b(Bkeep",
+"(Bkeep"
+],
+[
+"x=API_KEY=1",
+"x=API_KEY=[redacted]"
+],
+[
+"İKEY=1",
+"İKEY=[redacted]"
+],
+[
+"áAPI_KEY=1",
+"áAPI_KEY=[redacted]"
+],
+[
+"½API_KEY=1",
+"½API_KEY=1"
+],
+[
+"ⅠAPI_KEY=1",
+"ⅠAPI_KEY=1"
+],
+[
+"AKEY=v",
+"AKEY=[redacted]"
+],
+[
+"KEY=1",
+"KEY=1"
+],
+[
+"XKEY=,",
+"XKEY=,"
+],
+[
+"XKEY= ;",
+"XKEY= ;"
+],
+[
+"XKEY==v",
+"XKEY=[redacted]"
+],
+[
+"see http://a.b/c,d; and https://x.y/?token=t&key=k.",
+"see http://a.b/c,d; and https://x.y/?token=%5Bredacted%5D&key=%5Bredacted%5D"
+],
+[
+"HtTp://Host/Path",
+"http://host/Path"
+],
+[
+"http://",
+"http://"
+],
+[
+"http:// x",
+"http:// x"
+],
+[
+"ahttp://x",
+"ahttp://x"
+],
+[
+"split me",
+"split me"
+],
+[
+"TOKEN_A=1\nPASSWORD_B=2",
+"TOKEN_A=1 PASSWORD_B=2"
+],
+[
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+],
+[
+"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa éééé",
+"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa é"
+]
+],
+"redact_remote": [
+[
+"https://u:p@h/x?y=1#z",
+"https://***@h/x?y=%5Bredacted%5D"
+],
+[
+"HTTP://H",
+"http://h"
+],
+[
+"Https://[bad",
+"[redacted URL]"
+],
+[
+"git@github.com:x\u0000y",
+"git@github.com:xy"
+],
+[
+"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+],
+[
+"ftp://x?y=1",
+"ftp://x?y=1"
+],
+[
+"",
+""
+],
+[
+"   ",
+"   "
+],
+[
+"plain reason",
+"plain reason"
+],
+[
+"line1\nline2\ttab  spaces",
+"line1\nline2\ttab  spaces"
+],
+[
+"\u001b[31mred\u001b[0m text",
+"[31mred[0m text"
+],
+[
+"\u001b]0;title\u0007after",
+"]0;titleafter"
+],
+[
+"\u001b]8;;http://x\u001b\\link\u001b]8;;\u001b\\ end",
+"]8;;http://x\\link]8;;\\ end"
+],
+[
+"\u001b]no terminator",
+"]no terminator"
+],
+[
+"\u001b[12;34",
+"[12;34"
+],
+[
+"ctl\u0000\u0001\u001c\u001dz",
+"ctlz"
+],
+[
+"API_KEY=abc123 rest",
+"API_KEY=abc123 rest"
+],
+[
+"my_api_key = 'secret', more",
+"my_api_key = 'secret', more"
+],
+[
+"token=abc",
+"token=abc"
+],
+[
+"MY_TOKEN=",
+"MY_TOKEN="
+],
+[
+"X_SECRET =  v;w",
+"X_SECRET =  v;w"
+],
+[
+"aPASSWORD=1,2",
+"aPASSWORD=1,2"
+],
+[
+"éAPI_KEY=zz",
+"éAPI_KEY=zz"
+],
+[
+"_API_KEY=zz",
+"_API_KEY=zz"
+],
+[
+"1API_KEY=zz",
+"1API_KEY=zz"
+],
+[
+"DB_CREDENTIALS=x y",
+"DB_CREDENTIALS=x y"
+],
+[
+"keyKEY=1",
+"keyKEY=1"
+],
+[
+"AKEY=1 BKEY=2",
+"AKEY=1 BKEY=2"
+],
+[
+"ſECRET_KEY=1",
+"ſECRET_KEY=1"
+],
+[
+"AKEY =　x",
+"AKEY =　x"
+],
+[
+"a.API_TOKEN=x",
+"a.API_TOKEN=x"
+],
+[
+"AUTH_TOKENS=x\u001cY",
+"AUTH_TOKENS=xY"
+],
+[
+"see https://user:pw@Example.COM:0443/path?a=1&b=&c=2#frag ok",
+"see https://user:pw@Example.COM:0443/path?a=1&b=&c=2#frag ok"
+],
+[
+"http://[::1]:80/x",
+"http://::1:80/x"
+],
+[
+"http://[::1/x",
+"[redacted URL]"
+],
+[
+"http://exa mple",
+"http://exa mple"
+],
+[
+"HTTPS://host/p?q=a+b&r%20s=1&%zz=1&%E2%82%AC=1&%ff=2",
+"https://host/p?q=%5Bredacted%5D&r+s=%5Bredacted%5D&%25zz=%5Bredacted%5D&%E2%82%AC=%5Bredacted%5D&%EF%BF%BD=%5Bredacted%5D"
+],
+[
+"http://host:99999/",
+"[redacted URL]"
+],
+[
+"http://host:abc/",
+"[redacted URL]"
+],
+[
+"http://host:/x",
+"http://host/x"
+],
+[
+"https://[v1.fe]/",
+"https://v1.fe/"
+],
+[
+"https://[1.2.3.4]/",
+"[redacted URL]"
+],
+[
+"http://℀.com/",
+"[redacted URL]"
+],
+[
+"http://h/?=1&&x",
+"http://h/?=%5Bredacted%5D"
+],
+[
+"url http://a.b\"quote",
+"url http://a.b\"quote"
+],
+[
+"http://user@/x",
+"http://***@/x"
+],
+[
+"http://x?k=v<b>",
+"http://x?k=%5Bredacted%5D"
+],
+[
+"httpſ://x",
+"httpſ://x"
+],
+[
+"http://[fe80::1%25eth0]/",
+"http://fe80::1%25eth0/"
+],
+[
+"http://[::ffff:1.2.3.4]/",
+"http://::ffff:1.2.3.4/"
+],
+[
+"http://[1:2:3:4:5:6:7:8:9]/",
+"[redacted URL]"
+],
+[
+"known sekret-value-123 here",
+"known sekret-value-123 here"
+],
+[
+"\u001b]x\u001b\\y\u0007z",
+"]x\\yz"
+],
+[
+"\u001b[?25hok",
+"[?25hok"
+],
+[
+"\u001b(Bkeep",
+"(Bkeep"
+],
+[
+"x=API_KEY=1",
+"x=API_KEY=1"
+],
+[
+"İKEY=1",
+"İKEY=1"
+],
+[
+"áAPI_KEY=1",
+"áAPI_KEY=1"
+],
+[
+"½API_KEY=1",
+"½API_KEY=1"
+],
+[
+"ⅠAPI_KEY=1",
+"ⅠAPI_KEY=1"
+],
+[
+"AKEY=v",
+"AKEY=v"
+],
+[
+"KEY=1",
+"KEY=1"
+],
+[
+"XKEY=,",
+"XKEY=,"
+],
+[
+"XKEY= ;",
+"XKEY= ;"
+],
+[
+"XKEY==v",
+"XKEY==v"
+],
+[
+"see http://a.b/c,d; and https://x.y/?token=t&key=k.",
+"see http://a.b/c,d; and https://x.y/?token=t&key=k."
+],
+[
+"HtTp://Host/Path",
+"http://host/Path"
+],
+[
+"http://",
+"http://"
+],
+[
+"http:// x",
+"http:// x"
+],
+[
+"ahttp://x",
+"ahttp://x"
+],
+[
+"split me",
+"split me"
+],
+[
+"TOKEN_A=1\nPASSWORD_B=2",
+"TOKEN_A=1\nPASSWORD_B=2"
+],
+[
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+],
+[
+"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa éééé",
+"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa éééé"
+]
+],
+"redact_url": [
+[
+"http://x\u001b\\link\u001b]8;;\u001b\\",
+"[redacted URL]"
+],
+[
+"https://user:pw@Example.COM:0443/path?a=1&b=&c=2#frag",
+"https://***@example.com:443/path?a=%5Bredacted%5D&c=%5Bredacted%5D"
+],
+[
+"http://[::1]:80/x",
+"http://::1:80/x"
+],
+[
+"http://[::1/x",
+"[redacted URL]"
+],
+[
+"http://exa",
+"http://exa"
+],
+[
+"HTTPS://host/p?q=a+b&r%20s=1&%zz=1&%E2%82%AC=1&%ff=2",
+"https://host/p?q=%5Bredacted%5D&r+s=%5Bredacted%5D&%25zz=%5Bredacted%5D&%E2%82%AC=%5Bredacted%5D&%EF%BF%BD=%5Bredacted%5D"
+],
+[
+"http://host:99999/",
+"[redacted URL]"
+],
+[
+"http://host:abc/",
+"[redacted URL]"
+],
+[
+"http://host:/x",
+"http://host/x"
+],
+[
+"https://[v1.fe]/",
+"https://v1.fe/"
+],
+[
+"https://[1.2.3.4]/",
+"[redacted URL]"
+],
+[
+"http://℀.com/",
+"[redacted URL]"
+],
+[
+"http://h/?=1&&x",
+"http://h/?=%5Bredacted%5D"
+],
+[
+"http://a.b",
+"http://a.b"
+],
+[
+"http://user@/x",
+"http://***@/x"
+],
+[
+"http://x?k=v",
+"http://x?k=%5Bredacted%5D"
+],
+[
+"httpſ://x",
+"httpſ://x"
+],
+[
+"http://[fe80::1%25eth0]/",
+"http://fe80::1%25eth0/"
+],
+[
+"http://[::ffff:1.2.3.4]/",
+"http://::ffff:1.2.3.4/"
+],
+[
+"http://[1:2:3:4:5:6:7:8:9]/",
+"[redacted URL]"
+],
+[
+"http://a.b/c,d;",
+"http://a.b/c,d;"
+],
+[
+"https://x.y/?token=t&key=k.",
+"https://x.y/?token=%5Bredacted%5D&key=%5Bredacted%5D"
+],
+[
+"HtTp://Host/Path",
+"http://host/Path"
+],
+[
+"http://x",
+"http://x"
+],
+[
+"http://a@b@c/",
+"http://***@c/"
+],
+[
+"http://[::1]x/",
+"[redacted URL]"
+],
+[
+"http://x:0/",
+"http://x:0/"
+],
+[
+"http://[0:0:0:0:0:0:0:0]/",
+"http://0:0:0:0:0:0:0:0/"
+],
+[
+"http://[::]/",
+"http://::/"
+],
+[
+"http://[1::2::3]/",
+"[redacted URL]"
+],
+[
+"http://[:1::]/",
+"[redacted URL]"
+],
+[
+"http://[12345::]/",
+"[redacted URL]"
+],
+[
+"http://[1:2:3:4:5:6:7::]/",
+"http://1:2:3:4:5:6:7::/"
+],
+[
+"http://[1:2:3:4:5:6:1.2.3.4]/",
+"http://1:2:3:4:5:6:1.2.3.4/"
+],
+[
+"http://[1:2:3:4:5:6:7:1.2.3.4]/",
+"[redacted URL]"
+],
+[
+"http://[::1.2.3.04]/",
+"[redacted URL]"
+],
+[
+"http://[v.x]/",
+"[redacted URL]"
+],
+[
+"http://[vg.x]/",
+"[redacted URL]"
+],
+[
+"http://[V1.]/",
+"[redacted URL]"
+],
+[
+"http://h?a=%C3%A9+x&b=%",
+"http://h?a=%5Bredacted%5D&b=%5Bredacted%5D"
+]
+],
+"secret_key": [
+[
+"key",
+true
+],
+[
+"KEY",
+true
+],
+[
+"monkey",
+true
+],
+[
+"toKen",
+true
+],
+[
+"Authorization",
+true
+],
+[
+"auth",
+false
+],
+[
+"credentials",
+true
+],
+[
+"paſsword",
+true
+],
+[
+"Key",
+true
+],
+[
+"İ",
+false
+],
+[
+"xx",
+false
+],
+[
+"content",
+false
+]
+],
+"summarize": [
+[
+"content",
+"héllo",
+{
+"character_count": 5,
+"content_omitted": true
+}
+],
+[
+"CONTENT",
+"x",
+{
+"character_count": 1,
+"content_omitted": true
+}
+],
+[
+"content",
+{
+"a": 1
+},
+{
+"a": 1
+}
+],
+[
+"new_str",
+"",
+{
+"character_count": 0,
+"content_omitted": true
+}
+],
+[
+"x",
+"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+],
+[
+"api_key",
+"v",
+"[redacted credential value]"
+],
+[
+"x",
+{
+"a": {
+"b": {
+"c": {
+"d": 1
+}
+}
+}
+},
+{
+"a": {
+"b": {
+"c": {
+"d": "[nested value omitted]"
+}
+}
+}
+}
+],
+[
+"x",
+[
+0,
+1,
+2,
+3,
+4,
+5,
+6,
+7,
+8,
+9,
+10,
+11,
+12,
+13,
+14,
+15,
+16,
+17,
+18,
+19,
+20,
+21,
+22,
+23,
+24,
+25,
+26,
+27,
+28,
+29,
+30,
+31,
+32,
+33,
+34,
+35,
+36,
+37,
+38,
+39,
+40,
+41,
+42,
+43,
+44,
+45,
+46,
+47,
+48,
+49,
+50,
+51,
+52,
+53,
+54,
+55,
+56,
+57,
+58,
+59
+],
+[
+0,
+1,
+2,
+3,
+4,
+5,
+6,
+7,
+8,
+9,
+10,
+11,
+12,
+13,
+14,
+15,
+16,
+17,
+18,
+19,
+20,
+21,
+22,
+23,
+24,
+25,
+26,
+27,
+28,
+29,
+30,
+31,
+32,
+33,
+34,
+35,
+36,
+37,
+38,
+39,
+40,
+41,
+42,
+43,
+44,
+45,
+46,
+47,
+48,
+49
+]
+],
+[
+"x",
+{
+"0": 0,
+"1": 1,
+"2": 2,
+"3": 3,
+"4": 4,
+"5": 5,
+"6": 6,
+"7": 7,
+"8": 8,
+"9": 9,
+"10": 10,
+"11": 11,
+"12": 12,
+"13": 13,
+"14": 14,
+"15": 15,
+"16": 16,
+"17": 17,
+"18": 18,
+"19": 19,
+"20": 20,
+"21": 21,
+"22": 22,
+"23": 23,
+"24": 24,
+"25": 25,
+"26": 26,
+"27": 27,
+"28": 28,
+"29": 29,
+"30": 30,
+"31": 31,
+"32": 32,
+"33": 33,
+"34": 34,
+"35": 35,
+"36": 36,
+"37": 37,
+"38": 38,
+"39": 39,
+"40": 40,
+"41": 41,
+"42": 42,
+"43": 43,
+"44": 44,
+"45": 45,
+"46": 46,
+"47": 47,
+"48": 48,
+"49": 49,
+"50": 50,
+"51": 51,
+"52": 52,
+"53": 53,
+"54": 54
+},
+{
+"0": 0,
+"1": 1,
+"2": 2,
+"3": 3,
+"4": 4,
+"5": 5,
+"6": 6,
+"7": 7,
+"8": 8,
+"9": 9,
+"10": 10,
+"11": 11,
+"12": 12,
+"13": 13,
+"14": 14,
+"15": 15,
+"16": 16,
+"17": 17,
+"18": 18,
+"19": 19,
+"20": 20,
+"21": 21,
+"22": 22,
+"23": 23,
+"24": 24,
+"25": 25,
+"26": 26,
+"27": 27,
+"28": 28,
+"29": 29,
+"30": 30,
+"31": 31,
+"32": 32,
+"33": 33,
+"34": 34,
+"35": 35,
+"36": 36,
+"37": 37,
+"38": 38,
+"39": 39,
+"40": 40,
+"41": 41,
+"42": 42,
+"43": 43,
+"44": 44,
+"45": 45,
+"46": 46,
+"47": 47,
+"48": 48,
+"49": 49
+}
+],
+[
+"x",
+null,
+null
+],
+[
+"x",
+true,
+true
+],
+[
+"x",
+1.5,
+1.5
+],
+[
+"x",
+[
+{
+"token": 1
+},
+"s"
+],
+[
+{
+"token": "[redacted credential value]"
+},
+"s"
+]
+],
+[
+"tokens",
+[
+"a"
+],
+"[redacted credential value]"
+],
+[
+"x",
+{
+"old_string": "abc",
+"nested": [
+[
+[
+[
+1
+]
+]
+]
+]
+},
+{
+"old_string": {
+"character_count": 3,
+"content_omitted": true
+},
+"nested": [
+[
+[
+"[nested value omitted]"
+]
+]
+]
+}
+]
+],
+"mcp": [
+[
+null,
+false,
+false
+],
+[
+{},
+false,
+false
+],
+[
+{
+"readOnlyHint": true
+},
+true,
+false
+],
+[
+{
+"readOnlyHint": true,
+"destructiveHint": true
+},
+false,
+false
+],
+[
+{
+"readOnlyHint": true,
+"destructiveHint": null
+},
+true,
+false
+],
+[
+{
+"readOnlyHint": 1
+},
+false,
+false
+],
+[
+{
+"readOnlyHint": true,
+"openWorldHint": "x"
+},
+false,
+false
+],
+[
+{
+"readOnlyHint": false
+},
+false,
+false
+],
+[
+{
+"readOnlyHint": true,
+"idempotentHint": false
+},
+true,
+false
+],
+[
+{
+"_deepagents_code_mcp": true
+},
+false,
+true
+],
+[
+{
+"_deepagents_code_mcp": 1
+},
+false,
+false
+],
+[
+{
+"_deepagents_code_mcp": true,
+"readOnlyHint": true
+},
+true,
+true
+]
+],
+"shlex": [
+[
+"a b",
+[
+"a",
+"b"
+]
+],
+[
+"a 'b c' \"d e\"",
+[
+"a",
+"b c",
+"d e"
+]
+],
+[
+"a\\ b",
+[
+"a b"
+]
+],
+[
+"'a'\"b\"c",
+[
+"abc"
+]
+],
+[
+"\"a\\\"b\"",
+[
+"a\"b"
+]
+],
+[
+"\"a\\nb\"",
+[
+"a\\nb"
+]
+],
+[
+"'a\\b'",
+[
+"a\\b"
+]
+],
+[
+"a \"\"",
+[
+"a",
+""
+]
+],
+[
+"''",
+[
+""
+]
+],
+[
+"a'",
+"ERR:No closing quotation"
+],
+[
+"a\\",
+"ERR:No escaped character"
+],
+[
+"\"a\\",
+"ERR:No escaped character"
+],
+[
+"x\u001cy",
+[
+"x\u001cy"
+]
+],
+[
+"a　b",
+[
+"a　b"
+]
+],
+[
+" lead trail ",
+[
+"lead",
+"trail"
+]
+],
+[
+"\"\\\\\"",
+[
+"\\"
+]
+],
+[
+"a#b",
+[
+"a#b"
+]
+],
+[
+"\"\\$x\"",
+[
+"\\$x"
+]
+]
+],
+"git_option": [
+[
+"diff",
+"--cached",
+"allowed"
+],
+[
+"diff",
+"--stat",
+"allowed"
+],
+[
+"diff",
+"--stat=5",
+"allowed"
+],
+[
+"diff",
+"-p",
+"allowed"
+],
+[
+"diff",
+"-p=x",
+"denied"
+],
+[
+"diff",
+"--format",
+"denied"
+],
+[
+"diff",
+"--format=%H",
+"denied"
+],
+[
+"diff",
+"-n",
+"denied"
+],
+[
+"diff",
+"-5",
+"denied"
+],
+[
+"diff",
+"-٣",
+"denied"
+],
+[
+"diff",
+"-",
+"denied"
+],
+[
+"diff",
+"--diff-filter=AM",
+"allowed"
+],
+[
+"diff",
+"--output",
+"denied"
+],
+[
+"diff",
+"--output=x",
+"denied"
+],
+[
+"diff",
+"--ext-diff",
+"denied"
+],
+[
+"diff",
+"-z",
+"denied"
+],
+[
+"diff",
+"--exclude",
+"denied"
+],
+[
+"diff",
+"-x",
+"denied"
+],
+[
+"diff",
+"--date",
+"denied"
+],
+[
+"diff",
+"--oneline",
+"denied"
+],
+[
+"diff",
+"--all",
+"denied"
+],
+[
+"diff",
+"-S",
+"denied"
+],
+[
+"diff",
+"--short",
+"denied"
+],
+[
+"diff",
+"-q",
+"denied"
+],
+[
+"diff",
+"--x=1=2",
+"denied"
+],
+[
+"log",
+"--cached",
+"allowed"
+],
+[
+"log",
+"--stat",
+"allowed"
+],
+[
+"log",
+"--stat=5",
+"allowed"
+],
+[
+"log",
+"-p",
+"allowed"
+],
+[
+"log",
+"-p=x",
+"denied"
+],
+[
+"log",
+"--format",
+"value"
+],
+[
+"log",
+"--format=%H",
+"allowed"
+],
+[
+"log",
+"-n",
+"value"
+],
+[
+"log",
+"-5",
+"allowed"
+],
+[
+"log",
+"-٣",
+"allowed"
+],
+[
+"log",
+"-",
+"denied"
+],
+[
+"log",
+"--diff-filter=AM",
+"allowed"
+],
+[
+"log",
+"--output",
+"denied"
+],
+[
+"log",
+"--output=x",
+"denied"
+],
+[
+"log",
+"--ext-diff",
+"denied"
+],
+[
+"log",
+"-z",
+"denied"
+],
+[
+"log",
+"--exclude",
+"denied"
+],
+[
+"log",
+"-x",
+"denied"
+],
+[
+"log",
+"--date",
+"value"
+],
+[
+"log",
+"--oneline",
+"allowed"
+],
+[
+"log",
+"--all",
+"allowed"
+],
+[
+"log",
+"-S",
+"value"
+],
+[
+"log",
+"--short",
+"denied"
+],
+[
+"log",
+"-q",
+"denied"
+],
+[
+"log",
+"--x=1=2",
+"denied"
+],
+[
+"ls-files",
+"--cached",
+"allowed"
+],
+[
+"ls-files",
+"--stat",
+"denied"
+],
+[
+"ls-files",
+"--stat=5",
+"denied"
+],
+[
+"ls-files",
+"-p",
+"denied"
+],
+[
+"ls-files",
+"-p=x",
+"denied"
+],
+[
+"ls-files",
+"--format",
+"denied"
+],
+[
+"ls-files",
+"--format=%H",
+"denied"
+],
+[
+"ls-files",
+"-n",
+"denied"
+],
+[
+"ls-files",
+"-5",
+"denied"
+],
+[
+"ls-files",
+"-٣",
+"denied"
+],
+[
+"ls-files",
+"-",
+"denied"
+],
+[
+"ls-files",
+"--diff-filter=AM",
+"denied"
+],
+[
+"ls-files",
+"--output",
+"denied"
+],
+[
+"ls-files",
+"--output=x",
+"denied"
+],
+[
+"ls-files",
+"--ext-diff",
+"denied"
+],
+[
+"ls-files",
+"-z",
+"allowed"
+],
+[
+"ls-files",
+"--exclude",
+"value"
+],
+[
+"ls-files",
+"-x",
+"value"
+],
+[
+"ls-files",
+"--date",
+"denied"
+],
+[
+"ls-files",
+"--oneline",
+"denied"
+],
+[
+"ls-files",
+"--all",
+"denied"
+],
+[
+"ls-files",
+"-S",
+"denied"
+],
+[
+"ls-files",
+"--short",
+"denied"
+],
+[
+"ls-files",
+"-q",
+"denied"
+],
+[
+"ls-files",
+"--x=1=2",
+"denied"
+],
+[
+"rev-parse",
+"--cached",
+"denied"
+],
+[
+"rev-parse",
+"--stat",
+"denied"
+],
+[
+"rev-parse",
+"--stat=5",
+"denied"
+],
+[
+"rev-parse",
+"-p",
+"denied"
+],
+[
+"rev-parse",
+"-p=x",
+"denied"
+],
+[
+"rev-parse",
+"--format",
+"denied"
+],
+[
+"rev-parse",
+"--format=%H",
+"denied"
+],
+[
+"rev-parse",
+"-n",
+"denied"
+],
+[
+"rev-parse",
+"-5",
+"denied"
+],
+[
+"rev-parse",
+"-٣",
+"denied"
+],
+[
+"rev-parse",
+"-",
+"denied"
+],
+[
+"rev-parse",
+"--diff-filter=AM",
+"denied"
+],
+[
+"rev-parse",
+"--output",
+"denied"
+],
+[
+"rev-parse",
+"--output=x",
+"denied"
+],
+[
+"rev-parse",
+"--ext-diff",
+"denied"
+],
+[
+"rev-parse",
+"-z",
+"denied"
+],
+[
+"rev-parse",
+"--exclude",
+"denied"
+],
+[
+"rev-parse",
+"-x",
+"denied"
+],
+[
+"rev-parse",
+"--date",
+"denied"
+],
+[
+"rev-parse",
+"--oneline",
+"denied"
+],
+[
+"rev-parse",
+"--all",
+"denied"
+],
+[
+"rev-parse",
+"-S",
+"denied"
+],
+[
+"rev-parse",
+"--short",
+"allowed"
+],
+[
+"rev-parse",
+"-q",
+"allowed"
+],
+[
+"rev-parse",
+"--x=1=2",
+"denied"
+],
+[
+"show",
+"--cached",
+"allowed"
+],
+[
+"show",
+"--stat",
+"allowed"
+],
+[
+"show",
+"--stat=5",
+"allowed"
+],
+[
+"show",
+"-p",
+"allowed"
+],
+[
+"show",
+"-p=x",
+"denied"
+],
+[
+"show",
+"--format",
+"value"
+],
+[
+"show",
+"--format=%H",
+"allowed"
+],
+[
+"show",
+"-n",
+"denied"
+],
+[
+"show",
+"-5",
+"denied"
+],
+[
+"show",
+"-٣",
+"denied"
+],
+[
+"show",
+"-",
+"denied"
+],
+[
+"show",
+"--diff-filter=AM",
+"denied"
+],
+[
+"show",
+"--output",
+"denied"
+],
+[
+"show",
+"--output=x",
+"denied"
+],
+[
+"show",
+"--ext-diff",
+"denied"
+],
+[
+"show",
+"-z",
+"denied"
+],
+[
+"show",
+"--exclude",
+"denied"
+],
+[
+"show",
+"-x",
+"denied"
+],
+[
+"show",
+"--date",
+"value"
+],
+[
+"show",
+"--oneline",
+"allowed"
+],
+[
+"show",
+"--all",
+"denied"
+],
+[
+"show",
+"-S",
+"denied"
+],
+[
+"show",
+"--short",
+"denied"
+],
+[
+"show",
+"-q",
+"denied"
+],
+[
+"show",
+"--x=1=2",
+"denied"
+],
+[
+"status",
+"--cached",
+"denied"
+],
+[
+"status",
+"--stat",
+"denied"
+],
+[
+"status",
+"--stat=5",
+"denied"
+],
+[
+"status",
+"-p",
+"denied"
+],
+[
+"status",
+"-p=x",
+"denied"
+],
+[
+"status",
+"--format",
+"denied"
+],
+[
+"status",
+"--format=%H",
+"denied"
+],
+[
+"status",
+"-n",
+"denied"
+],
+[
+"status",
+"-5",
+"denied"
+],
+[
+"status",
+"-٣",
+"denied"
+],
+[
+"status",
+"-",
+"denied"
+],
+[
+"status",
+"--diff-filter=AM",
+"denied"
+],
+[
+"status",
+"--output",
+"denied"
+],
+[
+"status",
+"--output=x",
+"denied"
+],
+[
+"status",
+"--ext-diff",
+"denied"
+],
+[
+"status",
+"-z",
+"allowed"
+],
+[
+"status",
+"--exclude",
+"denied"
+],
+[
+"status",
+"-x",
+"denied"
+],
+[
+"status",
+"--date",
+"denied"
+],
+[
+"status",
+"--oneline",
+"denied"
+],
+[
+"status",
+"--all",
+"denied"
+],
+[
+"status",
+"-S",
+"denied"
+],
+[
+"status",
+"--short",
+"allowed"
+],
+[
+"status",
+"-q",
+"denied"
+],
+[
+"status",
+"--x=1=2",
+"denied"
+]
+],
+"git_args": [
+[
+"log",
+[
+"-n",
+"5"
+],
+true
+],
+[
+"log",
+[
+"-n"
+],
+false
+],
+[
+"log",
+[
+"-n",
+"-5"
+],
+false
+],
+[
+"log",
+[
+"--author",
+"x",
+"HEAD"
+],
+true
+],
+[
+"diff",
+[
+"--",
+"--output"
+],
+true
+],
+[
+"diff",
+[
+"--output=x"
+],
+false
+],
+[
+"diff",
+[
+"HEAD~1",
+"--stat"
+],
+true
+],
+[
+"status",
+[],
+true
+],
+[
+"show",
+[
+"--format",
+"%H",
+"HEAD"
+],
+true
+],
+[
+"ls-files",
+[
+"-x",
+"*.py"
+],
+true
+]
+],
+"fixed": [
+[
+"git status",
+true
+],
+[
+"git status --short",
+true
+],
+[
+"git diff --stat",
+true
+],
+[
+"git diff --output=x",
+false
+],
+[
+"git log -n 5 --oneline",
+true
+],
+[
+"git log -n",
+false
+],
+[
+"git log -5",
+true
+],
+[
+"git log --format=%H",
+true
+],
+[
+"git push",
+false
+],
+[
+"git",
+false
+],
+[
+"  ",
+false
+],
+[
+"",
+false
+],
+[
+"git status; rm -rf /",
+false
+],
+[
+"git status && ls",
+false
+],
+[
+"git log | head",
+false
+],
+[
+"git diff > out",
+false
+],
+[
+"git diff $(x)",
+false
+],
+[
+"git diff ${x}",
+false
+],
+[
+"git diff `x`",
+false
+],
+[
+"git status\n",
+false
+],
+[
+"git show HEAD:file",
+true
+],
+[
+"git diff -- /etc/passwd",
+false
+],
+[
+"git diff /etc/passwd",
+false
+],
+[
+"git diff ../outside",
+false
+],
+[
+"git diff sub/../inside.txt",
+true
+],
+[
+"git diff ..\\outside",
+true
+],
+[
+"git diff ~/x",
+false
+],
+[
+"git diff --x=/etc",
+false
+],
+[
+"git diff a=/etc/passwd",
+false
+],
+[
+"git diff 'unclosed",
+false
+],
+[
+"git log --author 'A B'",
+true
+],
+[
+"ls -la",
+false
+],
+[
+"cat README.md",
+false
+],
+[
+"cat a\tb",
+false
+],
+[
+"cat $HOME",
+false
+],
+[
+"cat a & b",
+false
+],
+[
+"grep x file",
+false
+],
+[
+"ls\u001c",
+false
+],
+[
+"\u001c",
+false
+],
+[
+"rm -rf x",
+false
+],
+[
+"python x.py",
+false
+],
+[
+"./script.sh",
+false
+],
+[
+"cat 'a",
+false
+],
+[
+"git diff ٣",
+true
+],
+[
+"git rev-parse --show-toplevel",
+true
+],
+[
+"git diff C:\\Windows",
+true
+],
+[
+"git diff \\\\server\\share",
+true
+],
+[
+"git status -z",
+true
+],
+[
+"git ls-files --others --exclude-standard",
+true
+],
+[
+"Git status",
+false
+],
+[
+null,
+false
+],
+[
+5,
+false
+]
+],
+"narrow": [
+[
+"git status",
+[],
+false
+],
+[
+"git status",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git status",
+[
+"all"
+],
+false
+],
+[
+"git status",
+[
+"*"
+],
+false
+],
+[
+"git status",
+[
+"ls*"
+],
+false
+],
+[
+"git status",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git status",
+[
+" Bash "
+],
+false
+],
+[
+"git status",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git status",
+[
+"python"
+],
+false
+],
+[
+"git status",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git status",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git status --short",
+[],
+false
+],
+[
+"git status --short",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git status --short",
+[
+"all"
+],
+false
+],
+[
+"git status --short",
+[
+"*"
+],
+false
+],
+[
+"git status --short",
+[
+"ls*"
+],
+false
+],
+[
+"git status --short",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git status --short",
+[
+" Bash "
+],
+false
+],
+[
+"git status --short",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git status --short",
+[
+"python"
+],
+false
+],
+[
+"git status --short",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git status --short",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff --stat",
+[],
+false
+],
+[
+"git diff --stat",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff --stat",
+[
+"all"
+],
+false
+],
+[
+"git diff --stat",
+[
+"*"
+],
+false
+],
+[
+"git diff --stat",
+[
+"ls*"
+],
+false
+],
+[
+"git diff --stat",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff --stat",
+[
+" Bash "
+],
+false
+],
+[
+"git diff --stat",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff --stat",
+[
+"python"
+],
+false
+],
+[
+"git diff --stat",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff --stat",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff --output=x",
+[],
+false
+],
+[
+"git diff --output=x",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff --output=x",
+[
+"all"
+],
+false
+],
+[
+"git diff --output=x",
+[
+"*"
+],
+false
+],
+[
+"git diff --output=x",
+[
+"ls*"
+],
+false
+],
+[
+"git diff --output=x",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff --output=x",
+[
+" Bash "
+],
+false
+],
+[
+"git diff --output=x",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff --output=x",
+[
+"python"
+],
+false
+],
+[
+"git diff --output=x",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff --output=x",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git log -n 5 --oneline",
+[],
+false
+],
+[
+"git log -n 5 --oneline",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git log -n 5 --oneline",
+[
+"all"
+],
+false
+],
+[
+"git log -n 5 --oneline",
+[
+"*"
+],
+false
+],
+[
+"git log -n 5 --oneline",
+[
+"ls*"
+],
+false
+],
+[
+"git log -n 5 --oneline",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git log -n 5 --oneline",
+[
+" Bash "
+],
+false
+],
+[
+"git log -n 5 --oneline",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git log -n 5 --oneline",
+[
+"python"
+],
+false
+],
+[
+"git log -n 5 --oneline",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git log -n 5 --oneline",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git log -n",
+[],
+false
+],
+[
+"git log -n",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git log -n",
+[
+"all"
+],
+false
+],
+[
+"git log -n",
+[
+"*"
+],
+false
+],
+[
+"git log -n",
+[
+"ls*"
+],
+false
+],
+[
+"git log -n",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git log -n",
+[
+" Bash "
+],
+false
+],
+[
+"git log -n",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git log -n",
+[
+"python"
+],
+false
+],
+[
+"git log -n",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git log -n",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git log -5",
+[],
+false
+],
+[
+"git log -5",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git log -5",
+[
+"all"
+],
+false
+],
+[
+"git log -5",
+[
+"*"
+],
+false
+],
+[
+"git log -5",
+[
+"ls*"
+],
+false
+],
+[
+"git log -5",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git log -5",
+[
+" Bash "
+],
+false
+],
+[
+"git log -5",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git log -5",
+[
+"python"
+],
+false
+],
+[
+"git log -5",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git log -5",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git log --format=%H",
+[],
+false
+],
+[
+"git log --format=%H",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git log --format=%H",
+[
+"all"
+],
+false
+],
+[
+"git log --format=%H",
+[
+"*"
+],
+false
+],
+[
+"git log --format=%H",
+[
+"ls*"
+],
+false
+],
+[
+"git log --format=%H",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git log --format=%H",
+[
+" Bash "
+],
+false
+],
+[
+"git log --format=%H",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git log --format=%H",
+[
+"python"
+],
+false
+],
+[
+"git log --format=%H",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git log --format=%H",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git push",
+[],
+false
+],
+[
+"git push",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git push",
+[
+"all"
+],
+false
+],
+[
+"git push",
+[
+"*"
+],
+false
+],
+[
+"git push",
+[
+"ls*"
+],
+false
+],
+[
+"git push",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git push",
+[
+" Bash "
+],
+false
+],
+[
+"git push",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git push",
+[
+"python"
+],
+false
+],
+[
+"git push",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git push",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git",
+[],
+false
+],
+[
+"git",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git",
+[
+"all"
+],
+false
+],
+[
+"git",
+[
+"*"
+],
+false
+],
+[
+"git",
+[
+"ls*"
+],
+false
+],
+[
+"git",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git",
+[
+" Bash "
+],
+false
+],
+[
+"git",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git",
+[
+"python"
+],
+false
+],
+[
+"git",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"  ",
+[],
+false
+],
+[
+"  ",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"  ",
+[
+"all"
+],
+false
+],
+[
+"  ",
+[
+"*"
+],
+false
+],
+[
+"  ",
+[
+"ls*"
+],
+false
+],
+[
+"  ",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"  ",
+[
+" Bash "
+],
+false
+],
+[
+"  ",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"  ",
+[
+"python"
+],
+false
+],
+[
+"  ",
+[
+"ls\u001c"
+],
+false
+],
+[
+"  ",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"",
+[],
+false
+],
+[
+"",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"",
+[
+"all"
+],
+false
+],
+[
+"",
+[
+"*"
+],
+false
+],
+[
+"",
+[
+"ls*"
+],
+false
+],
+[
+"",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"",
+[
+" Bash "
+],
+false
+],
+[
+"",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"",
+[
+"python"
+],
+false
+],
+[
+"",
+[
+"ls\u001c"
+],
+false
+],
+[
+"",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git status; rm -rf /",
+[],
+false
+],
+[
+"git status; rm -rf /",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git status; rm -rf /",
+[
+"all"
+],
+false
+],
+[
+"git status; rm -rf /",
+[
+"*"
+],
+false
+],
+[
+"git status; rm -rf /",
+[
+"ls*"
+],
+false
+],
+[
+"git status; rm -rf /",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git status; rm -rf /",
+[
+" Bash "
+],
+false
+],
+[
+"git status; rm -rf /",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git status; rm -rf /",
+[
+"python"
+],
+false
+],
+[
+"git status; rm -rf /",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git status; rm -rf /",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git status && ls",
+[],
+false
+],
+[
+"git status && ls",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git status && ls",
+[
+"all"
+],
+false
+],
+[
+"git status && ls",
+[
+"*"
+],
+false
+],
+[
+"git status && ls",
+[
+"ls*"
+],
+false
+],
+[
+"git status && ls",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git status && ls",
+[
+" Bash "
+],
+false
+],
+[
+"git status && ls",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git status && ls",
+[
+"python"
+],
+false
+],
+[
+"git status && ls",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git status && ls",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git log | head",
+[],
+false
+],
+[
+"git log | head",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git log | head",
+[
+"all"
+],
+false
+],
+[
+"git log | head",
+[
+"*"
+],
+false
+],
+[
+"git log | head",
+[
+"ls*"
+],
+false
+],
+[
+"git log | head",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git log | head",
+[
+" Bash "
+],
+false
+],
+[
+"git log | head",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git log | head",
+[
+"python"
+],
+false
+],
+[
+"git log | head",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git log | head",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff > out",
+[],
+false
+],
+[
+"git diff > out",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff > out",
+[
+"all"
+],
+false
+],
+[
+"git diff > out",
+[
+"*"
+],
+false
+],
+[
+"git diff > out",
+[
+"ls*"
+],
+false
+],
+[
+"git diff > out",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff > out",
+[
+" Bash "
+],
+false
+],
+[
+"git diff > out",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff > out",
+[
+"python"
+],
+false
+],
+[
+"git diff > out",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff > out",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff $(x)",
+[],
+false
+],
+[
+"git diff $(x)",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff $(x)",
+[
+"all"
+],
+false
+],
+[
+"git diff $(x)",
+[
+"*"
+],
+false
+],
+[
+"git diff $(x)",
+[
+"ls*"
+],
+false
+],
+[
+"git diff $(x)",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff $(x)",
+[
+" Bash "
+],
+false
+],
+[
+"git diff $(x)",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff $(x)",
+[
+"python"
+],
+false
+],
+[
+"git diff $(x)",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff $(x)",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff ${x}",
+[],
+false
+],
+[
+"git diff ${x}",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff ${x}",
+[
+"all"
+],
+false
+],
+[
+"git diff ${x}",
+[
+"*"
+],
+false
+],
+[
+"git diff ${x}",
+[
+"ls*"
+],
+false
+],
+[
+"git diff ${x}",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff ${x}",
+[
+" Bash "
+],
+false
+],
+[
+"git diff ${x}",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff ${x}",
+[
+"python"
+],
+false
+],
+[
+"git diff ${x}",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff ${x}",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff `x`",
+[],
+false
+],
+[
+"git diff `x`",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff `x`",
+[
+"all"
+],
+false
+],
+[
+"git diff `x`",
+[
+"*"
+],
+false
+],
+[
+"git diff `x`",
+[
+"ls*"
+],
+false
+],
+[
+"git diff `x`",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff `x`",
+[
+" Bash "
+],
+false
+],
+[
+"git diff `x`",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff `x`",
+[
+"python"
+],
+false
+],
+[
+"git diff `x`",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff `x`",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git status\n",
+[],
+false
+],
+[
+"git status\n",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git status\n",
+[
+"all"
+],
+false
+],
+[
+"git status\n",
+[
+"*"
+],
+false
+],
+[
+"git status\n",
+[
+"ls*"
+],
+false
+],
+[
+"git status\n",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git status\n",
+[
+" Bash "
+],
+false
+],
+[
+"git status\n",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git status\n",
+[
+"python"
+],
+false
+],
+[
+"git status\n",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git status\n",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git show HEAD:file",
+[],
+false
+],
+[
+"git show HEAD:file",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git show HEAD:file",
+[
+"all"
+],
+false
+],
+[
+"git show HEAD:file",
+[
+"*"
+],
+false
+],
+[
+"git show HEAD:file",
+[
+"ls*"
+],
+false
+],
+[
+"git show HEAD:file",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git show HEAD:file",
+[
+" Bash "
+],
+false
+],
+[
+"git show HEAD:file",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git show HEAD:file",
+[
+"python"
+],
+false
+],
+[
+"git show HEAD:file",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git show HEAD:file",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff -- /etc/passwd",
+[],
+false
+],
+[
+"git diff -- /etc/passwd",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff -- /etc/passwd",
+[
+"all"
+],
+false
+],
+[
+"git diff -- /etc/passwd",
+[
+"*"
+],
+false
+],
+[
+"git diff -- /etc/passwd",
+[
+"ls*"
+],
+false
+],
+[
+"git diff -- /etc/passwd",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff -- /etc/passwd",
+[
+" Bash "
+],
+false
+],
+[
+"git diff -- /etc/passwd",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff -- /etc/passwd",
+[
+"python"
+],
+false
+],
+[
+"git diff -- /etc/passwd",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff -- /etc/passwd",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff /etc/passwd",
+[],
+false
+],
+[
+"git diff /etc/passwd",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff /etc/passwd",
+[
+"all"
+],
+false
+],
+[
+"git diff /etc/passwd",
+[
+"*"
+],
+false
+],
+[
+"git diff /etc/passwd",
+[
+"ls*"
+],
+false
+],
+[
+"git diff /etc/passwd",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff /etc/passwd",
+[
+" Bash "
+],
+false
+],
+[
+"git diff /etc/passwd",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff /etc/passwd",
+[
+"python"
+],
+false
+],
+[
+"git diff /etc/passwd",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff /etc/passwd",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff ../outside",
+[],
+false
+],
+[
+"git diff ../outside",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff ../outside",
+[
+"all"
+],
+false
+],
+[
+"git diff ../outside",
+[
+"*"
+],
+false
+],
+[
+"git diff ../outside",
+[
+"ls*"
+],
+false
+],
+[
+"git diff ../outside",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff ../outside",
+[
+" Bash "
+],
+false
+],
+[
+"git diff ../outside",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff ../outside",
+[
+"python"
+],
+false
+],
+[
+"git diff ../outside",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff ../outside",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff sub/../inside.txt",
+[],
+false
+],
+[
+"git diff sub/../inside.txt",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff sub/../inside.txt",
+[
+"all"
+],
+false
+],
+[
+"git diff sub/../inside.txt",
+[
+"*"
+],
+false
+],
+[
+"git diff sub/../inside.txt",
+[
+"ls*"
+],
+false
+],
+[
+"git diff sub/../inside.txt",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff sub/../inside.txt",
+[
+" Bash "
+],
+false
+],
+[
+"git diff sub/../inside.txt",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff sub/../inside.txt",
+[
+"python"
+],
+false
+],
+[
+"git diff sub/../inside.txt",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff sub/../inside.txt",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff ..\\outside",
+[],
+false
+],
+[
+"git diff ..\\outside",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff ..\\outside",
+[
+"all"
+],
+false
+],
+[
+"git diff ..\\outside",
+[
+"*"
+],
+false
+],
+[
+"git diff ..\\outside",
+[
+"ls*"
+],
+false
+],
+[
+"git diff ..\\outside",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff ..\\outside",
+[
+" Bash "
+],
+false
+],
+[
+"git diff ..\\outside",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff ..\\outside",
+[
+"python"
+],
+false
+],
+[
+"git diff ..\\outside",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff ..\\outside",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff ~/x",
+[],
+false
+],
+[
+"git diff ~/x",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff ~/x",
+[
+"all"
+],
+false
+],
+[
+"git diff ~/x",
+[
+"*"
+],
+false
+],
+[
+"git diff ~/x",
+[
+"ls*"
+],
+false
+],
+[
+"git diff ~/x",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff ~/x",
+[
+" Bash "
+],
+false
+],
+[
+"git diff ~/x",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff ~/x",
+[
+"python"
+],
+false
+],
+[
+"git diff ~/x",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff ~/x",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff --x=/etc",
+[],
+false
+],
+[
+"git diff --x=/etc",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff --x=/etc",
+[
+"all"
+],
+false
+],
+[
+"git diff --x=/etc",
+[
+"*"
+],
+false
+],
+[
+"git diff --x=/etc",
+[
+"ls*"
+],
+false
+],
+[
+"git diff --x=/etc",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff --x=/etc",
+[
+" Bash "
+],
+false
+],
+[
+"git diff --x=/etc",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff --x=/etc",
+[
+"python"
+],
+false
+],
+[
+"git diff --x=/etc",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff --x=/etc",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff a=/etc/passwd",
+[],
+false
+],
+[
+"git diff a=/etc/passwd",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff a=/etc/passwd",
+[
+"all"
+],
+false
+],
+[
+"git diff a=/etc/passwd",
+[
+"*"
+],
+false
+],
+[
+"git diff a=/etc/passwd",
+[
+"ls*"
+],
+false
+],
+[
+"git diff a=/etc/passwd",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff a=/etc/passwd",
+[
+" Bash "
+],
+false
+],
+[
+"git diff a=/etc/passwd",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff a=/etc/passwd",
+[
+"python"
+],
+false
+],
+[
+"git diff a=/etc/passwd",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff a=/etc/passwd",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff 'unclosed",
+[],
+false
+],
+[
+"git diff 'unclosed",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff 'unclosed",
+[
+"all"
+],
+false
+],
+[
+"git diff 'unclosed",
+[
+"*"
+],
+false
+],
+[
+"git diff 'unclosed",
+[
+"ls*"
+],
+false
+],
+[
+"git diff 'unclosed",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff 'unclosed",
+[
+" Bash "
+],
+false
+],
+[
+"git diff 'unclosed",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff 'unclosed",
+[
+"python"
+],
+false
+],
+[
+"git diff 'unclosed",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff 'unclosed",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git log --author 'A B'",
+[],
+false
+],
+[
+"git log --author 'A B'",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git log --author 'A B'",
+[
+"all"
+],
+false
+],
+[
+"git log --author 'A B'",
+[
+"*"
+],
+false
+],
+[
+"git log --author 'A B'",
+[
+"ls*"
+],
+false
+],
+[
+"git log --author 'A B'",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git log --author 'A B'",
+[
+" Bash "
+],
+false
+],
+[
+"git log --author 'A B'",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git log --author 'A B'",
+[
+"python"
+],
+false
+],
+[
+"git log --author 'A B'",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git log --author 'A B'",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"ls -la",
+[],
+false
+],
+[
+"ls -la",
+[
+"ls",
+"cat",
+"grep"
+],
+true
+],
+[
+"ls -la",
+[
+"all"
+],
+false
+],
+[
+"ls -la",
+[
+"*"
+],
+false
+],
+[
+"ls -la",
+[
+"ls*"
+],
+false
+],
+[
+"ls -la",
+[
+"git",
+"ls"
+],
+true
+],
+[
+"ls -la",
+[
+" Bash "
+],
+false
+],
+[
+"ls -la",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"ls -la",
+[
+"python"
+],
+false
+],
+[
+"ls -la",
+[
+"ls\u001c"
+],
+false
+],
+[
+"ls -la",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"cat README.md",
+[],
+false
+],
+[
+"cat README.md",
+[
+"ls",
+"cat",
+"grep"
+],
+true
+],
+[
+"cat README.md",
+[
+"all"
+],
+false
+],
+[
+"cat README.md",
+[
+"*"
+],
+false
+],
+[
+"cat README.md",
+[
+"ls*"
+],
+false
+],
+[
+"cat README.md",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"cat README.md",
+[
+" Bash "
+],
+false
+],
+[
+"cat README.md",
+[
+"cat",
+"rm"
+],
+true
+],
+[
+"cat README.md",
+[
+"python"
+],
+false
+],
+[
+"cat README.md",
+[
+"ls\u001c"
+],
+false
+],
+[
+"cat README.md",
+[
+"c?t",
+"cat"
+],
+true
+],
+[
+"cat a\tb",
+[],
+false
+],
+[
+"cat a\tb",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"cat a\tb",
+[
+"all"
+],
+false
+],
+[
+"cat a\tb",
+[
+"*"
+],
+false
+],
+[
+"cat a\tb",
+[
+"ls*"
+],
+false
+],
+[
+"cat a\tb",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"cat a\tb",
+[
+" Bash "
+],
+false
+],
+[
+"cat a\tb",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"cat a\tb",
+[
+"python"
+],
+false
+],
+[
+"cat a\tb",
+[
+"ls\u001c"
+],
+false
+],
+[
+"cat a\tb",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"cat $HOME",
+[],
+false
+],
+[
+"cat $HOME",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"cat $HOME",
+[
+"all"
+],
+false
+],
+[
+"cat $HOME",
+[
+"*"
+],
+false
+],
+[
+"cat $HOME",
+[
+"ls*"
+],
+false
+],
+[
+"cat $HOME",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"cat $HOME",
+[
+" Bash "
+],
+false
+],
+[
+"cat $HOME",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"cat $HOME",
+[
+"python"
+],
+false
+],
+[
+"cat $HOME",
+[
+"ls\u001c"
+],
+false
+],
+[
+"cat $HOME",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"cat a & b",
+[],
+false
+],
+[
+"cat a & b",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"cat a & b",
+[
+"all"
+],
+false
+],
+[
+"cat a & b",
+[
+"*"
+],
+false
+],
+[
+"cat a & b",
+[
+"ls*"
+],
+false
+],
+[
+"cat a & b",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"cat a & b",
+[
+" Bash "
+],
+false
+],
+[
+"cat a & b",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"cat a & b",
+[
+"python"
+],
+false
+],
+[
+"cat a & b",
+[
+"ls\u001c"
+],
+false
+],
+[
+"cat a & b",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"grep x file",
+[],
+false
+],
+[
+"grep x file",
+[
+"ls",
+"cat",
+"grep"
+],
+true
+],
+[
+"grep x file",
+[
+"all"
+],
+false
+],
+[
+"grep x file",
+[
+"*"
+],
+false
+],
+[
+"grep x file",
+[
+"ls*"
+],
+false
+],
+[
+"grep x file",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"grep x file",
+[
+" Bash "
+],
+false
+],
+[
+"grep x file",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"grep x file",
+[
+"python"
+],
+false
+],
+[
+"grep x file",
+[
+"ls\u001c"
+],
+false
+],
+[
+"grep x file",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"ls\u001c",
+[],
+false
+],
+[
+"ls\u001c",
+[
+"ls",
+"cat",
+"grep"
+],
+true
+],
+[
+"ls\u001c",
+[
+"all"
+],
+false
+],
+[
+"ls\u001c",
+[
+"*"
+],
+false
+],
+[
+"ls\u001c",
+[
+"ls*"
+],
+false
+],
+[
+"ls\u001c",
+[
+"git",
+"ls"
+],
+true
+],
+[
+"ls\u001c",
+[
+" Bash "
+],
+false
+],
+[
+"ls\u001c",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"ls\u001c",
+[
+"python"
+],
+false
+],
+[
+"ls\u001c",
+[
+"ls\u001c"
+],
+false
+],
+[
+"ls\u001c",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"\u001c",
+[],
+false
+],
+[
+"\u001c",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"\u001c",
+[
+"all"
+],
+false
+],
+[
+"\u001c",
+[
+"*"
+],
+false
+],
+[
+"\u001c",
+[
+"ls*"
+],
+false
+],
+[
+"\u001c",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"\u001c",
+[
+" Bash "
+],
+false
+],
+[
+"\u001c",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"\u001c",
+[
+"python"
+],
+false
+],
+[
+"\u001c",
+[
+"ls\u001c"
+],
+false
+],
+[
+"\u001c",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"rm -rf x",
+[],
+false
+],
+[
+"rm -rf x",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"rm -rf x",
+[
+"all"
+],
+false
+],
+[
+"rm -rf x",
+[
+"*"
+],
+false
+],
+[
+"rm -rf x",
+[
+"ls*"
+],
+false
+],
+[
+"rm -rf x",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"rm -rf x",
+[
+" Bash "
+],
+false
+],
+[
+"rm -rf x",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"rm -rf x",
+[
+"python"
+],
+false
+],
+[
+"rm -rf x",
+[
+"ls\u001c"
+],
+false
+],
+[
+"rm -rf x",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"python x.py",
+[],
+false
+],
+[
+"python x.py",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"python x.py",
+[
+"all"
+],
+false
+],
+[
+"python x.py",
+[
+"*"
+],
+false
+],
+[
+"python x.py",
+[
+"ls*"
+],
+false
+],
+[
+"python x.py",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"python x.py",
+[
+" Bash "
+],
+false
+],
+[
+"python x.py",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"python x.py",
+[
+"python"
+],
+false
+],
+[
+"python x.py",
+[
+"ls\u001c"
+],
+false
+],
+[
+"python x.py",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"./script.sh",
+[],
+false
+],
+[
+"./script.sh",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"./script.sh",
+[
+"all"
+],
+false
+],
+[
+"./script.sh",
+[
+"*"
+],
+false
+],
+[
+"./script.sh",
+[
+"ls*"
+],
+false
+],
+[
+"./script.sh",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"./script.sh",
+[
+" Bash "
+],
+false
+],
+[
+"./script.sh",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"./script.sh",
+[
+"python"
+],
+false
+],
+[
+"./script.sh",
+[
+"ls\u001c"
+],
+false
+],
+[
+"./script.sh",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"cat 'a",
+[],
+false
+],
+[
+"cat 'a",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"cat 'a",
+[
+"all"
+],
+false
+],
+[
+"cat 'a",
+[
+"*"
+],
+false
+],
+[
+"cat 'a",
+[
+"ls*"
+],
+false
+],
+[
+"cat 'a",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"cat 'a",
+[
+" Bash "
+],
+false
+],
+[
+"cat 'a",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"cat 'a",
+[
+"python"
+],
+false
+],
+[
+"cat 'a",
+[
+"ls\u001c"
+],
+false
+],
+[
+"cat 'a",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff ٣",
+[],
+false
+],
+[
+"git diff ٣",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff ٣",
+[
+"all"
+],
+false
+],
+[
+"git diff ٣",
+[
+"*"
+],
+false
+],
+[
+"git diff ٣",
+[
+"ls*"
+],
+false
+],
+[
+"git diff ٣",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff ٣",
+[
+" Bash "
+],
+false
+],
+[
+"git diff ٣",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff ٣",
+[
+"python"
+],
+false
+],
+[
+"git diff ٣",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff ٣",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git rev-parse --show-toplevel",
+[],
+false
+],
+[
+"git rev-parse --show-toplevel",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git rev-parse --show-toplevel",
+[
+"all"
+],
+false
+],
+[
+"git rev-parse --show-toplevel",
+[
+"*"
+],
+false
+],
+[
+"git rev-parse --show-toplevel",
+[
+"ls*"
+],
+false
+],
+[
+"git rev-parse --show-toplevel",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git rev-parse --show-toplevel",
+[
+" Bash "
+],
+false
+],
+[
+"git rev-parse --show-toplevel",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git rev-parse --show-toplevel",
+[
+"python"
+],
+false
+],
+[
+"git rev-parse --show-toplevel",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git rev-parse --show-toplevel",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff C:\\Windows",
+[],
+false
+],
+[
+"git diff C:\\Windows",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff C:\\Windows",
+[
+"all"
+],
+false
+],
+[
+"git diff C:\\Windows",
+[
+"*"
+],
+false
+],
+[
+"git diff C:\\Windows",
+[
+"ls*"
+],
+false
+],
+[
+"git diff C:\\Windows",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff C:\\Windows",
+[
+" Bash "
+],
+false
+],
+[
+"git diff C:\\Windows",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff C:\\Windows",
+[
+"python"
+],
+false
+],
+[
+"git diff C:\\Windows",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff C:\\Windows",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git diff \\\\server\\share",
+[],
+false
+],
+[
+"git diff \\\\server\\share",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git diff \\\\server\\share",
+[
+"all"
+],
+false
+],
+[
+"git diff \\\\server\\share",
+[
+"*"
+],
+false
+],
+[
+"git diff \\\\server\\share",
+[
+"ls*"
+],
+false
+],
+[
+"git diff \\\\server\\share",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git diff \\\\server\\share",
+[
+" Bash "
+],
+false
+],
+[
+"git diff \\\\server\\share",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git diff \\\\server\\share",
+[
+"python"
+],
+false
+],
+[
+"git diff \\\\server\\share",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git diff \\\\server\\share",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git status -z",
+[],
+false
+],
+[
+"git status -z",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git status -z",
+[
+"all"
+],
+false
+],
+[
+"git status -z",
+[
+"*"
+],
+false
+],
+[
+"git status -z",
+[
+"ls*"
+],
+false
+],
+[
+"git status -z",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git status -z",
+[
+" Bash "
+],
+false
+],
+[
+"git status -z",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git status -z",
+[
+"python"
+],
+false
+],
+[
+"git status -z",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git status -z",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"git ls-files --others --exclude-standard",
+[],
+false
+],
+[
+"git ls-files --others --exclude-standard",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"git ls-files --others --exclude-standard",
+[
+"all"
+],
+false
+],
+[
+"git ls-files --others --exclude-standard",
+[
+"*"
+],
+false
+],
+[
+"git ls-files --others --exclude-standard",
+[
+"ls*"
+],
+false
+],
+[
+"git ls-files --others --exclude-standard",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"git ls-files --others --exclude-standard",
+[
+" Bash "
+],
+false
+],
+[
+"git ls-files --others --exclude-standard",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"git ls-files --others --exclude-standard",
+[
+"python"
+],
+false
+],
+[
+"git ls-files --others --exclude-standard",
+[
+"ls\u001c"
+],
+false
+],
+[
+"git ls-files --others --exclude-standard",
+[
+"c?t",
+"cat"
+],
+false
+],
+[
+"Git status",
+[],
+false
+],
+[
+"Git status",
+[
+"ls",
+"cat",
+"grep"
+],
+false
+],
+[
+"Git status",
+[
+"all"
+],
+false
+],
+[
+"Git status",
+[
+"*"
+],
+false
+],
+[
+"Git status",
+[
+"ls*"
+],
+false
+],
+[
+"Git status",
+[
+"git",
+"ls"
+],
+false
+],
+[
+"Git status",
+[
+" Bash "
+],
+false
+],
+[
+"Git status",
+[
+"cat",
+"rm"
+],
+false
+],
+[
+"Git status",
+[
+"python"
+],
+false
+],
+[
+"Git status",
+[
+"ls\u001c"
+],
+false
+],
+[
+"Git status",
+[
+"c?t",
+"cat"
+],
+false
+]
+],
+"root_name": "rules-oracle-7_x074j5",
+"resolve": [
+[
+"inside.txt",
+"<ROOT>\\inside.txt"
+],
+[
+"sub/a.py",
+"<ROOT>\\sub\\a.py"
+],
+[
+"sub\\a.py",
+"<ROOT>\\sub\\a.py"
+],
+[
+"./sub//a.py",
+"<ROOT>\\sub\\a.py"
+],
+[
+"sub/../inside.txt",
+"<ROOT>\\inside.txt"
+],
+[
+"nonexistent/deeper/file.txt",
+"<ROOT>\\nonexistent\\deeper\\file.txt"
+],
+[
+"sub/new/x.py",
+"<ROOT>\\sub\\new\\x.py"
+],
+[
+"..",
+"<PARENT>"
+],
+[
+"../x",
+"<PARENT>\\x"
+],
+[
+"../<NAME>/inside.txt",
+"<ROOT>\\inside.txt"
+],
+[
+".",
+"<ROOT>"
+],
+[
+"INSIDE.TXT",
+"<ROOT>\\inside.txt"
+],
+[
+"Sub/A.PY",
+"<ROOT>\\sub\\a.py"
+],
+[
+"a\u0000b",
+"<ROOT>\\a\u0000b"
+],
+[
+"inside.txt/child",
+"<ROOT>\\inside.txt\\child"
+],
+[
+" ",
+"<ROOT>"
+],
+[
+"a ",
+"<ROOT>\\a "
+],
+[
+"*",
+"<ROOT>\\*"
+],
+[
+"sub/*.py",
+"<ROOT>\\sub\\*.py"
+],
+[
+"",
+null
+],
+[
+"~",
+"<HOME>"
+]
+],
+"unresolvable": [
+[
+"inside.txt",
+null
+],
+[
+"sub/a.py",
+null
+],
+[
+"sub\\a.py",
+null
+],
+[
+"./sub//a.py",
+null
+],
+[
+"sub/../inside.txt",
+null
+],
+[
+"nonexistent/deeper/file.txt",
+null
+],
+[
+"sub/new/x.py",
+null
+],
+[
+"..",
+null
+],
+[
+"../x",
+null
+],
+[
+"../<NAME>/inside.txt",
+null
+],
+[
+".",
+null
+],
+[
+"INSIDE.TXT",
+null
+],
+[
+"Sub/A.PY",
+null
+],
+[
+"a\u0000b",
+null
+],
+[
+"inside.txt/child",
+null
+],
+[
+" ",
+null
+],
+[
+"a ",
+null
+],
+[
+"*",
+null
+],
+[
+"sub/*.py",
+null
+],
+[
+"",
+null
+],
+[
+"~",
+null
+]
+],
+"expanduser": [
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "probe"
+},
+"~",
+[
+"ok",
+"C:\\Users\\probe"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "probe"
+},
+"~/x/y",
+[
+"ok",
+"C:\\Users\\probe\\x\\y"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "probe"
+},
+"~probe/x",
+[
+"ok",
+"C:\\Users\\probe\\x"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "probe"
+},
+"~bob",
+[
+"ok",
+"C:\\Users\\bob"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "probe"
+},
+"~bob\\x",
+[
+"ok",
+"C:\\Users\\bob\\x"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "probe"
+},
+"x/~y",
+[
+"ok",
+"x\\~y"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "probe"
+},
+"~:x",
+[
+"ok",
+"~:x"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "probe"
+},
+"/~",
+[
+"ok",
+"\\~"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "probe"
+},
+"C:~x",
+[
+"ok",
+"C:~x"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "other"
+},
+"~",
+[
+"ok",
+"C:\\Users\\probe"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "other"
+},
+"~/x/y",
+[
+"ok",
+"C:\\Users\\probe\\x\\y"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "other"
+},
+"~probe/x",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~probe/x)"
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "other"
+},
+"~bob",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~bob)"
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "other"
+},
+"~bob\\x",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~bob\\x)"
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "other"
+},
+"x/~y",
+[
+"ok",
+"x\\~y"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "other"
+},
+"~:x",
+[
+"ok",
+"~:x"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "other"
+},
+"/~",
+[
+"ok",
+"\\~"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe",
+"USERNAME": "other"
+},
+"C:~x",
+[
+"ok",
+"C:~x"
+],
+null
+],
+[
+{
+"HOMEPATH": "\\Users\\hp",
+"HOMEDRIVE": "D:",
+"USERNAME": "hp"
+},
+"~",
+[
+"ok",
+"D:\\Users\\hp"
+],
+null
+],
+[
+{
+"HOMEPATH": "\\Users\\hp",
+"HOMEDRIVE": "D:",
+"USERNAME": "hp"
+},
+"~/x/y",
+[
+"ok",
+"D:\\Users\\hp\\x\\y"
+],
+null
+],
+[
+{
+"HOMEPATH": "\\Users\\hp",
+"HOMEDRIVE": "D:",
+"USERNAME": "hp"
+},
+"~probe/x",
+[
+"ok",
+"D:\\Users\\probe\\x"
+],
+null
+],
+[
+{
+"HOMEPATH": "\\Users\\hp",
+"HOMEDRIVE": "D:",
+"USERNAME": "hp"
+},
+"~bob",
+[
+"ok",
+"D:\\Users\\bob"
+],
+null
+],
+[
+{
+"HOMEPATH": "\\Users\\hp",
+"HOMEDRIVE": "D:",
+"USERNAME": "hp"
+},
+"~bob\\x",
+[
+"ok",
+"D:\\Users\\bob\\x"
+],
+null
+],
+[
+{
+"HOMEPATH": "\\Users\\hp",
+"HOMEDRIVE": "D:",
+"USERNAME": "hp"
+},
+"x/~y",
+[
+"ok",
+"x\\~y"
+],
+null
+],
+[
+{
+"HOMEPATH": "\\Users\\hp",
+"HOMEDRIVE": "D:",
+"USERNAME": "hp"
+},
+"~:x",
+[
+"ok",
+"~:x"
+],
+null
+],
+[
+{
+"HOMEPATH": "\\Users\\hp",
+"HOMEDRIVE": "D:",
+"USERNAME": "hp"
+},
+"/~",
+[
+"ok",
+"\\~"
+],
+null
+],
+[
+{
+"HOMEPATH": "\\Users\\hp",
+"HOMEDRIVE": "D:",
+"USERNAME": "hp"
+},
+"C:~x",
+[
+"ok",
+"C:~x"
+],
+null
+],
+[
+{},
+"~",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~)"
+],
+[
+{},
+"~/x/y",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~/x/y)"
+],
+[
+{},
+"~probe/x",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~probe/x)"
+],
+[
+{},
+"~bob",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~bob)"
+],
+[
+{},
+"~bob\\x",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~bob\\x)"
+],
+[
+{},
+"x/~y",
+[
+"ok",
+"x\\~y"
+],
+null
+],
+[
+{},
+"~:x",
+[
+"ok",
+"~:x"
+],
+null
+],
+[
+{},
+"/~",
+[
+"ok",
+"\\~"
+],
+null
+],
+[
+{},
+"C:~x",
+[
+"ok",
+"C:~x"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe"
+},
+"~",
+[
+"ok",
+"C:\\Users\\probe"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe"
+},
+"~/x/y",
+[
+"ok",
+"C:\\Users\\probe\\x\\y"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe"
+},
+"~probe/x",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~probe/x)"
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe"
+},
+"~bob",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~bob)"
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe"
+},
+"~bob\\x",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~bob\\x)"
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe"
+},
+"x/~y",
+[
+"ok",
+"x\\~y"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe"
+},
+"~:x",
+[
+"ok",
+"~:x"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe"
+},
+"/~",
+[
+"ok",
+"\\~"
+],
+null
+],
+[
+{
+"USERPROFILE": "C:\\Users\\probe"
+},
+"C:~x",
+[
+"ok",
+"C:~x"
+],
+null
+],
+[
+{
+"USERPROFILE": ""
+},
+"~",
+[
+"ok",
+"."
+],
+null
+],
+[
+{
+"USERPROFILE": ""
+},
+"~/x/y",
+[
+"ok",
+"x\\y"
+],
+null
+],
+[
+{
+"USERPROFILE": ""
+},
+"~probe/x",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~probe/x)"
+],
+[
+{
+"USERPROFILE": ""
+},
+"~bob",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~bob)"
+],
+[
+{
+"USERPROFILE": ""
+},
+"~bob\\x",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~bob\\x)"
+],
+[
+{
+"USERPROFILE": ""
+},
+"x/~y",
+[
+"ok",
+"x\\~y"
+],
+null
+],
+[
+{
+"USERPROFILE": ""
+},
+"~:x",
+[
+"ok",
+"~:x"
+],
+null
+],
+[
+{
+"USERPROFILE": ""
+},
+"/~",
+[
+"ok",
+"\\~"
+],
+null
+],
+[
+{
+"USERPROFILE": ""
+},
+"C:~x",
+[
+"ok",
+"C:~x"
+],
+null
+],
+[
+{
+"HOME": "/home/probe"
+},
+"~",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~)"
+],
+[
+{
+"HOME": "/home/probe"
+},
+"~/x/y",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~/x/y)"
+],
+[
+{
+"HOME": "/home/probe"
+},
+"~probe/x",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~probe/x)"
+],
+[
+{
+"HOME": "/home/probe"
+},
+"~bob",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~bob)"
+],
+[
+{
+"HOME": "/home/probe"
+},
+"~bob\\x",
+[
+"err",
+"RuntimeError: Could not determine home directory."
+],
+"RuntimeError: Could not determine home directory. (path: ~bob\\x)"
+],
+[
+{
+"HOME": "/home/probe"
+},
+"x/~y",
+[
+"ok",
+"x\\~y"
+],
+null
+],
+[
+{
+"HOME": "/home/probe"
+},
+"~:x",
+[
+"ok",
+"~:x"
+],
+null
+],
+[
+{
+"HOME": "/home/probe"
+},
+"/~",
+[
+"ok",
+"\\~"
+],
+null
+],
+[
+{
+"HOME": "/home/probe"
+},
+"C:~x",
+[
+"ok",
+"C:~x"
+],
+null
+]
+],
+"sensitive": [
+[
+"inside.txt",
+false
+],
+[
+".git/config",
+true
+],
+[
+".GitHub/workflows/ci.yml",
+true
+],
+[
+"sub/.env",
+true
+],
+[
+"sub/.ENV",
+true
+],
+[
+"x.sh",
+true
+],
+[
+"x.PS1",
+true
+],
+[
+"Dockerfile",
+true
+],
+[
+"a/hooks/x.py",
+true
+],
+[
+"src/main.rs",
+false
+],
+[
+"conftest.py",
+true
+],
+[
+"x.tar.sh",
+true
+],
+[
+".sh",
+false
+],
+[
+"..sh",
+false
+],
+[
+"a.b.c",
+false
+],
+[
+"AGENTS.md",
+true
+],
+[
+"sub",
+false
+],
+[
+"",
+false
+],
+[
+"<outside>",
+true
+],
+[
+"<root>",
+false
+]
+],
+"within": [
+[
+"x",
+true
+],
+[
+"..",
+false
+],
+[
+"../<NAME>x",
+false
+],
+[
+"sub/..",
+true
+],
+[
+"upper",
+true
+]
+],
+"validate_path": [
+[
+"foo/bar",
+"/foo/bar"
+],
+[
+"/./foo//bar",
+"/foo/bar"
+],
+[
+"../x",
+"ERR:Path traversal not allowed: ../x"
+],
+[
+"a/../b",
+"ERR:Path traversal not allowed: a/../b"
+],
+[
+"~x",
+"ERR:Path traversal not allowed: ~x"
+],
+[
+"C:/x",
+"ERR:Windows absolute paths are not supported: C:/x. Please use virtual paths starting with / (e.g., /workspace/file.txt)"
+],
+[
+"c:x",
+"ERR:Windows absolute paths are not supported: c:x. Please use virtual paths starting with / (e.g., /workspace/file.txt)"
+],
+[
+"\\\\server\\share\\x",
+"//server/share/x"
+],
+[
+"//server/share/x",
+"//server/share/x"
+],
+[
+"//x",
+"//x"
+],
+[
+"///x",
+"///x"
+],
+[
+"a\\b",
+"/a/b"
+],
+[
+"/",
+"/"
+],
+[
+"",
+"/."
+],
+[
+"1:x",
+"/1:x"
+],
+[
+"foo..bar",
+"/foo..bar"
+],
+[
+"/a/./b/.",
+"/a/b"
+]
+],
+"file_tool_path": [
+[
+"/x.py",
+"C:\\x.py"
+],
+[
+"x.py",
+"C:\\x.py"
+],
+[
+"",
+false
+],
+[
+"../x",
+false
+],
+[
+"~/x",
+false
+],
+[
+"C:/x",
+false
+],
+[
+"a\u0000b",
+"C:\\a\u0000b"
+],
+[
+"//server/share/x",
+"\\\\server\\share\\x"
+]
+],
+"root_on_cwd_drive": true,
+"routine": [
+[
+"inside.txt",
+true
+],
+[
+"new.py",
+true
+],
+[
+"src/lib.rs",
+true
+],
+[
+"sub/x.PY",
+true
+],
+[
+"Cargo.toml",
+false
+],
+[
+"package.json",
+false
+],
+[
+".env",
+false
+],
+[
+".git/x.txt",
+false
+],
+[
+"x.sh",
+false
+],
+[
+"x.exe",
+false
+],
+[
+"x",
+false
+],
+[
+"docs/a.md",
+true
+],
+[
+"sub/../y.md",
+false
+],
+[
+"Makefile",
+false
+]
+],
+"routine_raw": [
+[
+"x.py",
+false
+],
+[
+"/x.py",
+false
+],
+[
+"",
+false
+],
+[
+"../x.py",
+false
+],
+[
+"C:/x.py",
+false
+],
+[
+null,
+false
+],
+[
+"<noargs>",
+false
+]
+],
+"deterministic": [
+[
+"compact_conversation",
+{},
+"comp",
+true,
+true
+],
+[
+"compact_conversation",
+{},
+"plain",
+false,
+false
+],
+[
+"compact_conversation",
+{},
+null,
+false,
+false
+],
+[
+"anything",
+{},
+"mcp_ro",
+false,
+true
+],
+[
+"anything",
+{},
+"mcp_rw",
+false,
+false
+],
+[
+"write_file",
+{
+"file_path": "<VROOT>//x.py"
+},
+"mcp_ro",
+false,
+true
+],
+[
+"write_file",
+{
+"file_path": "<VROOT>//x.py"
+},
+"plain",
+false,
+true
+],
+[
+"edit_file",
+{
+"file_path": "<VROOT>//.env"
+},
+null,
+false,
+false
+],
+[
+"execute",
+{
+"command": "git status"
+},
+"plain",
+false,
+true
+],
+[
+"execute",
+{
+"command": "ls -la"
+},
+"plain",
+false,
+true
+],
+[
+"execute",
+{
+"command": 5
+},
+"plain",
+false,
+false
+],
+[
+"read_file",
+{
+"file_path": "x"
+},
+"plain",
+false,
+false
+],
+[
+"delete",
+{
+"file_path": "<VROOT>//x.py"
+},
+"plain",
+false,
+false
+]
+],
+"vroot_example": "/Users/mucah/AppData/Local/Temp/rules-oracle-7_x074j5/x.py",
+"platform": "nt"
+}

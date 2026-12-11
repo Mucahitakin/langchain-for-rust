@@ -13,7 +13,9 @@ use langchain::anthropic::ChatAnthropic;
 use langchain::ollama::ChatOllama;
 use langchain::openai::ChatOpenAi;
 use langchain::{ChatModel, Error, Message, Result};
-use langgraph::{Answers, EventKind, InMemorySaver, RunConfig, StreamItem, StreamMode};
+use langgraph::{
+    Answers, EventKind, InMemorySaver, RunConfig, StreamItem, StreamMessage, StreamMode,
+};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -50,7 +52,9 @@ async fn main() -> Result<()> {
         while let Some(item) = stream.next().await {
             match item? {
                 StreamItem::Event(event) => {
-                    if let EventKind::Message(chunk) = event.kind {
+                    if let EventKind::Message { message: StreamMessage::Chunk(chunk), .. } =
+                        event.kind
+                    {
                         print!("{}", chunk.text());
                         let _ = std::io::stdout().flush();
                     }

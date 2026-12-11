@@ -248,7 +248,14 @@ async fn wrap_functions_and_dynamic_prompts() {
             let update = AgentUpdate::default().with_data("wrapped", json!(true));
             Ok(ExtendedModelResponse::new(reply, update))
         })
-    });
+    })
+    // As in Python, only a declared key is written.
+    .with_state_schema(
+        StateSchema::from_json_schema(
+            json!({"type": "object", "properties": {"wrapped": {"type": "boolean"}}}),
+        )
+        .unwrap(),
+    );
     // Sends calls of `old` to `new`, as Python's `request.override(tool=...)`.
     let redirect = wrap_tool_call(|request, next| {
         Box::pin(async move {
@@ -482,8 +489,8 @@ async fn middleware_that_wraps_tool_calls_gets_a_tools_node_without_tools() {
 #[tokio::test]
 async fn a_jump_to_the_end_from_after_agent_goes_to_the_exit_node() {
     // Python's `end_destination=exit_node`: the first `after_agent` to run.
-    // It runs again, sees the `jump_to` of its previous step once more, and
-    // only then, with `jump_to` cleared, goes to the end.
+    // It runs again and, as its edge reads only its own fresh write
+    // (`local_read(fresh=True)`), then goes to the end.
     let runs = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&runs);
     let hook = after_agent(move |_, _| {
@@ -494,7 +501,7 @@ async fn a_jump_to_the_end_from_after_agent_goes_to_the_exit_node() {
     let agent = create_agent(fake(vec![says("hi")])).middleware(hook).build().unwrap();
     let outcome = agent.run("go").await.unwrap();
     assert_eq!(outcome.finish, Finish::Completed);
-    assert_eq!(runs.load(Ordering::SeqCst), 3);
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -575,4 +582,46 @@ async fn tools_keep_pythons_order() {
         tool_results(&outcome)[0].1,
         "Error: nope is not a valid tool, try one of [zeta, beta, alpha]."
     );
+}
+
+#[tokio::test]
+async fn a_hook_edge_follows_only_its_own_jump() {
+    // Python's `local_read(fresh=True)`: after an `after_model` jump back to
+    // the model, a `before_model` hook that returns nothing does not see that
+    // jump again, so the hooks after it still run.
+    let jumped = Arc::new(AtomicUsize::new(0));
+    let flag = Arc::clone(&jumped);
+    let again = after_model(move |_, _| {
+        let flag = Arc::clone(&flag);
+        async move {
+            if flag.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(Hook { jump: Some(Jump::Model), ..Hook::default() });
+            }
+            Ok(Hook::default())
+        }
+    })
+    .with_can_jump_to([Jump::Model])
+    .with_name("Again");
+    let quiet = before_model(|_, _| async { Ok(Hook::default()) }).with_name("Quiet");
+    let later_runs = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&later_runs);
+    let later = before_model(move |_, _| {
+        let counter = Arc::clone(&counter);
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(Hook::default())
+        }
+    })
+    .with_name("Later");
+    let model = fake(vec![says("first"), says("second")]);
+    let agent = create_agent(model.clone())
+        .middleware(quiet)
+        .middleware(later)
+        .middleware(again)
+        .build()
+        .unwrap();
+    let outcome = agent.run("hi").await.unwrap();
+    assert_eq!((outcome.finish, outcome.text().as_str()), (Finish::Completed, "second"));
+    assert_eq!(model.requests().len(), 2);
+    assert_eq!(later_runs.load(Ordering::SeqCst), 2);
 }

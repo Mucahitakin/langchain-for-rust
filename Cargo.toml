@@ -15,6 +15,8 @@ members = [
     "libs/langgraph",
     "libs/langchain",
     "libs/deepagents",
+    "libs/deepagents-acp",
+    "libs/deepagents-cli",
     "libs/mcp-adapters",
 ]
 

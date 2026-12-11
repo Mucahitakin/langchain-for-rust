@@ -12,15 +12,18 @@ fastrand.workspace = true
 futures.workspace = true
 langchain-core.workspace = true
 langgraph-checkpoint.workspace = true
+reqwest.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "rt"] }
 tracing.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 langgraph-checkpoint-sqlite.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+wiremock.workspace = true
 
 [lints]
 workspace = true

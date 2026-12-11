@@ -188,19 +188,25 @@ async fn a_base_sandbox_builds_files_on_commands() {
             ("execute", json!({"command": "echo run"})),
         ]),
         calls(&[("delete", json!({"file_path": "/sub dir"}))]),
-        calls(&[("ls", json!({}))]),
+        calls(&[("ls", json!({"path": "/"}))]),
         says("ok"),
     ]);
     let agent = create_deep_agent(model).backend(sandbox.clone()).build().unwrap();
     let outcome = agent.run("go").await.unwrap();
     let results = results(outcome.messages());
     assert!(!dir.0.join("pwned").exists());
-    assert_eq!(results[2], "     1\tone\n     2\t2\n");
-    assert_eq!(results[3].trim(), name);
-    assert_eq!(results[4].trim(), name);
-    assert!(results[5].contains(&format!("{name}:1: one")), "{}", results[5]);
+    assert_eq!(results[2], "@@ lines 1-2 of 2 @@\none\n2");
+    // Python's `str(list)`, which picks the quote the name does not hold.
+    let listed = if name.contains('"') {
+        format!("['{}']", name.replace('\'', "\\'"))
+    } else {
+        format!("[\"{name}\"]")
+    };
+    assert_eq!(results[3], listed);
+    assert_eq!(results[4], listed);
+    assert_eq!(results[5], format!("{name}:\n  1: one"));
     assert_eq!(results[6], "run\n\n[Command succeeded with exit code 0]");
-    assert_eq!(results[8].trim(), "no files");
+    assert_eq!(results[8], "No files found");
 
     let bytes: Vec<u8> = (0..=255).cycle().take(200_000).collect();
     let uploaded = sandbox.upload_files(vec![(path("/bin/data"), bytes.clone())]).await.unwrap();

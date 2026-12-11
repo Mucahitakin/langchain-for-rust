@@ -53,6 +53,8 @@ impl Default for StateClaudeTextEditor {
 impl StateClaudeTextEditor {
     /// The tool for any path, with files of at most 1 MiB and no system prompt.
     pub fn new() -> Self {
+        // Python's `Annotated[dict[str, FileData], files_reducer]`.
+        crate::agents::register_reducer(TEXT_EDITOR_FILES_KEY, files_reducer);
         Self { settings: Settings::new(Tool::TextEditor, MAX_FILE_SIZE) }
     }
 
@@ -91,6 +93,8 @@ impl StateClaudeMemory {
     /// The tool for `/memories`, with files of at most 1 MiB and the default
     /// memory prompt.
     pub fn new() -> Self {
+        // Python's `Annotated[dict[str, FileData], files_reducer]`.
+        crate::agents::register_reducer(MEMORY_FILES_KEY, files_reducer);
         Self { settings: Settings::new(Tool::Memory, MAX_FILE_SIZE) }
     }
 
@@ -311,4 +315,23 @@ impl Store for StateStore {
         }
         Ok(())
     }
+}
+
+/// Python's `files_reducer`: the files written replace those at their paths,
+/// `null` deleting one.
+fn files_reducer(left: Option<serde_json::Value>, right: serde_json::Value) -> serde_json::Value {
+    let mut files = match left {
+        Some(serde_json::Value::Object(files)) => files,
+        _ => serde_json::Map::new(),
+    };
+    if let serde_json::Value::Object(right) = right {
+        for (path, data) in right {
+            if data.is_null() {
+                files.remove(&path);
+            } else {
+                files.insert(path, data);
+            }
+        }
+    }
+    serde_json::Value::Object(files)
 }

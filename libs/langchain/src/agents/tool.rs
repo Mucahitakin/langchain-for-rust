@@ -125,10 +125,12 @@ pub struct ToolOutput {
     pub artifact: Option<Value>,
     /// Change to the agent's state.
     pub update: AgentUpdate,
-    /// Where the agent goes after this step, like `goto` of a `Command` from
-    /// a tool: [`Jump::End`] finishes the run as completed, after the other
-    /// calls of the step, with the tool's answer as the last message;
-    /// [`Jump::Model`] is the usual next step.
+    /// `goto` of a `Command` from a tool. As in Python, where a node's
+    /// `Command(goto=END)` writes nothing and `create_agent`'s edge after
+    /// the tools decides what follows, neither [`Jump::End`] nor
+    /// [`Jump::Model`] changes where the agent goes: the model is next,
+    /// unless every tool run answers directly (see
+    /// [`AgentTool::return_direct`]).
     pub goto: Option<Jump>,
     /// Kept in the [`ToolMessage`](langchain_core::ToolMessage)'s
     /// `additional_kwargs`, such as the notification metadata

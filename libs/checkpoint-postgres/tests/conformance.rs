@@ -11,6 +11,16 @@ use langgraph_checkpoint_postgres::PostgresSaver;
 use serde_json::json;
 
 include!("../../checkpoint/tests/common/saver_checks.rs");
+include!("../../checkpoint/tests/common/maintenance_checks.rs");
+
+#[tokio::test]
+async fn copies_deletes_runs_and_prunes() {
+    let Some(db) = TestDb::new().await else { return };
+    let saver = PostgresSaver::from_pool(db.pool.clone());
+    saver.setup().await.unwrap();
+    check_maintenance(&saver, "pg-").await;
+    db.drop_schema().await;
+}
 
 #[tokio::test]
 async fn savers_agree() {

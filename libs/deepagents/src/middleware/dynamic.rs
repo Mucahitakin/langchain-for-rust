@@ -244,9 +244,19 @@ impl EvalTool {
         }
         // Numbered by call order, so a rerun finds the saved subagents again.
         let name = format!("eval-{}", call.index);
-        let state = runtime.context.invoke(agent.graph(), &name, input).await?;
+        // On a task of its own, as `task` runs subagents.
+        let graph = crate::middleware::subagents::named_graph(agent, &call.agent);
+        let config = langgraph::RunConfig::default().with_metadata("ls_agent_type", "subagent");
+        let state = crate::middleware::subagents::run_subagent(
+            &runtime.context,
+            &graph,
+            &name,
+            input,
+            &config,
+        )
+        .await?;
         let text = state.last_reply().map(|reply| reply.text()).unwrap_or_default();
-        let answer = match state.finish {
+        let answer = match Some(state.finished()) {
             Some(Finish::Completed) => Ok(text),
             reason => {
                 let reason = reason.unwrap_or(Finish::Stopped);

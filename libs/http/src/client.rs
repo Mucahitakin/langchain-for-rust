@@ -103,6 +103,11 @@ impl HttpClient {
         Ok(self)
     }
 
+    /// Whether a header with this name (any case) is sent with every request.
+    pub fn has_header(&self, name: &str) -> bool {
+        self.headers.contains_key(name.to_ascii_lowercase().as_str())
+    }
+
     /// Adds a credential header: `prefix` followed by the secret.
     pub fn with_secret(
         mut self,

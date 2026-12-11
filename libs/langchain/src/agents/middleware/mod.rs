@@ -45,12 +45,12 @@ pub use anthropic_tools::{
     TEXT_EDITOR_FILES_KEY, TEXT_EDITOR_TOOL_NAME, TEXT_EDITOR_TOOL_TYPE,
 };
 pub use auto_mode::{AUTO_MODE_INSTRUCTIONS, AutoMode, AutoModeFailure};
-pub(crate) use base::{Executed, Invalid};
 pub use base::{
-    ExtendedModelResponse, Hook, HookKind, Hooks, Jump, Middleware, ModelRequest, ModelResponse,
-    NextModel, NextTool, StructuredResponse, ToolRequest, append_to_system_message,
+    AsAny, ExtendedModelResponse, Hook, HookKind, Hooks, Jump, Middleware, ModelRequest,
+    ModelResponse, NextModel, NextTool, StructuredResponse, ToolRequest, append_to_system_message,
     system_content_blocks,
 };
+pub(crate) use base::{Executed, Invalid};
 pub use content_filter::ContentFilter;
 pub use context_editing::{
     ClearToolUsesEdit, ContextEditing, DEFAULT_TOOL_PLACEHOLDER, TokenCountMethod,
@@ -65,7 +65,7 @@ pub use human_in_the_loop::{
     DEFAULT_DESCRIPTION_PREFIX, DEFAULT_EDIT_NOTICE, Description, DescriptionFn,
     EDITED_TOOL_CALLS_KEY, HumanInTheLoop, InterruptOn, InterruptOnConfig, WhenFn,
 };
-pub use model_call_limit::ModelCallLimit;
+pub use model_call_limit::{ModelCallLimit, RUN_MODEL_CALL_COUNT_KEY, THREAD_MODEL_CALL_COUNT_KEY};
 pub use model_fallback::{FallbackModel, FallbackOn, ModelFallback};
 pub use model_refusal::ModelRefusal;
 pub use model_router::{MODEL_ROUTE_KEY, ModelRouter};

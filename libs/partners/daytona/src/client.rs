@@ -132,6 +132,31 @@ pub struct SandboxInfo {
     pub labels: BTreeMap<String, String>,
 }
 
+/// A snapshot as the API describes it, like `Snapshot` of the Python SDK.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct SnapshotInfo {
+    /// Id.
+    pub id: String,
+    /// Name, by which sandboxes are created from the snapshot.
+    pub name: String,
+    /// Docker image the snapshot was built from.
+    #[serde(default)]
+    pub image_name: Option<String>,
+    /// State: `active` when sandboxes can start from it, also `pending`,
+    /// `building`, `pulling`, `inactive`, `error`, `build_failed` or
+    /// `removing`.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Why the snapshot is in an error state.
+    #[serde(default)]
+    pub error_reason: Option<String>,
+}
+
+/// States in which a snapshot no longer changes on its own.
+const SNAPSHOT_TERMINAL_STATES: [&str; 3] = ["active", "error", "build_failed"];
+
 /// A client of the Daytona API. Cloning is cheap.
 #[derive(Clone)]
 pub struct Daytona {
@@ -139,6 +164,7 @@ pub struct Daytona {
     config: DaytonaConfig,
     credential: SecretString,
     check_interval: Duration,
+    snapshot_poll_interval: Duration,
 }
 
 impl Daytona {
@@ -165,7 +191,13 @@ impl Daytona {
             }
         };
         let api = authorized(&credential, &config, config.http.clone())?;
-        Ok(Self { api, config, credential, check_interval: Duration::from_millis(100) })
+        Ok(Self {
+            api,
+            config,
+            credential,
+            check_interval: Duration::from_millis(100),
+            snapshot_poll_interval: Duration::from_secs(1),
+        })
     }
 
     /// Creates a client from the environment; see [`DaytonaConfig::from_env`].
@@ -178,6 +210,15 @@ impl Daytona {
     #[must_use]
     pub fn with_check_interval(mut self, interval: Duration) -> Self {
         self.check_interval = interval;
+        self
+    }
+
+    /// Sets how often the state of a snapshot is checked while
+    /// [`create_snapshot`](Self::create_snapshot) waits for its build; 1
+    /// second by default, like the Python SDK.
+    #[must_use]
+    pub fn with_snapshot_poll_interval(mut self, interval: Duration) -> Self {
+        self.snapshot_poll_interval = interval;
         self
     }
 
@@ -255,6 +296,58 @@ impl Daytona {
     pub async fn delete(&self, id: &str) -> Result<()> {
         let path = format!("/sandbox/{}", encode(id));
         self.api.send_raw("DELETE", &path, None).await.map(drop)
+    }
+
+    /// Finds a snapshot by name (or id), like `snapshot.get` of the Python
+    /// SDK; `None` if there is no such snapshot. Other API errors get the
+    /// message prefix of the Python SDK, `Failed to get snapshot: `.
+    pub async fn get_snapshot(&self, name: &str) -> Result<Option<SnapshotInfo>> {
+        if name.is_empty() {
+            return Err(Error::InvalidInput("snapshot name is required".into()));
+        }
+        match self.api.get_json(&format!("/snapshots/{}", encode(name))).await {
+            Ok(info) => Ok(Some(info)),
+            Err(Error::Provider { status: Some(404), .. }) => Ok(None),
+            Err(error) => Err(prefixed("Failed to get snapshot: ", error)),
+        }
+    }
+
+    /// Builds a snapshot named `name` from the Docker image `image` and waits,
+    /// without a time limit, until the build has ended, like `snapshot.create`
+    /// of the Python SDK with `CreateSnapshotParams(name=name, image=image)`.
+    /// A build that ends in `error` or `build_failed` is an error. API errors
+    /// get the message prefix of the Python SDK, `Failed to create snapshot: `.
+    pub async fn create_snapshot(&self, name: &str, image: &str) -> Result<SnapshotInfo> {
+        if name.is_empty() {
+            return Err(Error::InvalidInput("snapshot name is required".into()));
+        }
+        let mut body = Map::new();
+        body.insert("name".into(), json!(name));
+        body.insert("imageName".into(), json!(image));
+        if let Some(target) = &self.config.target {
+            body.insert("regionId".into(), json!(target));
+        }
+        let build = async {
+            let mut info: SnapshotInfo =
+                self.api.post_json("/snapshots", &Value::Object(body)).await?;
+            while !SNAPSHOT_TERMINAL_STATES.contains(&info.state.as_deref().unwrap_or_default()) {
+                tokio::time::sleep(self.snapshot_poll_interval).await;
+                let path = format!("/snapshots/{}", encode(&info.id));
+                info = self.api.get_json(&path).await?;
+            }
+            if info.state.as_deref() != Some("active") {
+                let reason = info.error_reason.as_deref().unwrap_or("None");
+                return Err(Error::Provider {
+                    provider: PROVIDER.into(),
+                    status: None,
+                    message: format!("Failed to create snapshot {}, reason: {reason}", info.name),
+                    retryable: false,
+                    retry_after: None,
+                });
+            }
+            Ok(info)
+        };
+        build.await.map_err(|error| prefixed("Failed to create snapshot: ", error))
     }
 
     /// A runner for the toolbox of a sandbox.
@@ -344,6 +437,28 @@ fn authorized(
         client = client.with_header("x-daytona-organization-id", organization)?;
     }
     Ok(client)
+}
+
+/// `error` with `prefix` before its message if it is a provider error, like
+/// `intercept_errors(message_prefix=...)` of the Python SDK, which also takes
+/// the message of a JSON error body from its `message` field.
+fn prefixed(prefix: &str, error: Error) -> Error {
+    match error {
+        Error::Provider { provider, status, message, retryable, retry_after } => {
+            let message = serde_json::from_str::<Value>(&message)
+                .ok()
+                .and_then(|body| body.get("message").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or(message);
+            Error::Provider {
+                provider,
+                status,
+                message: format!("{prefix}{message}"),
+                retryable,
+                retry_after,
+            }
+        }
+        other => other,
+    }
 }
 
 /// Runs `request` for at most `timeout`; zero means no limit.

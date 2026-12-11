@@ -1,0 +1,29 @@
+[package]
+name = "deepagents-acp"
+description = "Agent Client Protocol server for Deep Agents."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "deepagents-acp"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+deepagents = { path = "../deepagents" }
+futures.workspace = true
+langchain = { workspace = true, features = ["openai"] }
+langgraph.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

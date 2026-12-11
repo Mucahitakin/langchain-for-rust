@@ -38,6 +38,12 @@ pub fn results(messages: &[Message]) -> Vec<String> {
     messages.iter().filter_map(result).collect()
 }
 
+/// The contents of the `files` state, Python's `FileData` dictionaries.
+pub fn contents(files: &Value) -> Value {
+    let files = files.as_object().unwrap();
+    files.iter().map(|(path, data)| (path.clone(), data["content"].clone())).collect()
+}
+
 /// A model with another name, accepted media, or a delay before each reply.
 pub struct Wrapped {
     pub inner: Arc<FakeChatModel>,

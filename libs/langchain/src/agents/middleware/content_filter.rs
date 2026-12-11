@@ -143,6 +143,11 @@ impl Middleware for ContentFilter {
         vec![Jump::End]
     }
 
+    /// `content_filter`, the record of what was blocked.
+    fn state_schema(&self) -> Result<Option<crate::agents::StateSchema>> {
+        record_schema("content_filter").map(Some)
+    }
+
     async fn before_agent(&self, state: &AgentState, _: &Context) -> Result<Hook> {
         if !self.input {
             return Ok(Hook::default());
@@ -173,6 +178,14 @@ impl Middleware for ContentFilter {
             None => Hook::default(),
         })
     }
+}
+
+/// The state schema of a guard that records what it blocked under `key`.
+pub(super) fn record_schema(key: &str) -> Result<crate::agents::StateSchema> {
+    crate::agents::StateSchema::from_json_schema(json!({
+        "type": "object",
+        "properties": {key: {"type": "object"}},
+    }))
 }
 
 /// Text of the user's latest message.

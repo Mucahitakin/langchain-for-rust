@@ -8,8 +8,8 @@ use futures::stream::BoxStream;
 use langchain_core::callbacks::{EventFilter, StreamEvent};
 use langchain_core::{ChatModel, Error, Message, Result};
 use langgraph::{
-    Answers, Graph, Input, RunConfig, RunOutput, Status, StreamItem, StreamMode,
-    StreamTransformerFactory,
+    Answers, Graph, GraphRunStream, Input, RunConfig, RunOutput, Status, StreamItem, StreamMode,
+    StreamTransformer, StreamTransformerFactory,
 };
 
 use serde::Serialize;
@@ -36,6 +36,11 @@ pub struct Agent {
     pub(super) max_parallel_tools: usize,
     pub(super) state_schema: Arc<StateSchema>,
     pub(super) name: Option<String>,
+    /// The config every run starts from, Python's `.with_config(...)` of
+    /// `create_agent`: its metadata.
+    pub(super) defaults: Arc<RunConfig>,
+    /// Python's `debug=True`: runs print their updates and values.
+    pub(super) debug: bool,
     /// Entries of the data a run's input cannot set and its output does not
     /// show; see [`Visibility`].
     pub(super) visibility: Arc<Visibility>,
@@ -60,24 +65,34 @@ impl Visibility {
             schema.omitted_from_input().map(str::to_owned).collect();
         let mut output: std::collections::BTreeSet<String> =
             schema.omitted_from_output().map(str::to_owned).collect();
-        let private =
-            [super::nodes::JUMP_KEY, super::nodes::TOOL_END_KEY, super::structured::RETRIES_KEY];
+        let private = [super::nodes::JUMP_KEY];
         input.extend(private.iter().map(|key| (*key).to_owned()));
         input.insert(super::structured::RESPONSE_KEY.to_owned());
         output.extend(private.iter().map(|key| (*key).to_owned()));
         Self { input, output }
     }
 
-    /// The input without what it may not set.
+    /// The input without what it may not set, its messages with ids, as
+    /// Python gives the messages of an input before it is saved.
     fn input(&self, input: Input<AgentUpdate>) -> Input<AgentUpdate> {
         match input {
             Input::New(mut update) => {
                 update.data.retain(|key, _| !self.input.contains(key));
                 update.replace_data.retain(|key, _| !self.input.contains(key));
+                update.overwrite.retain(|key, _| !self.input.contains(key));
+                super::state::ensure_ids(
+                    update.messages.iter_mut().chain(update.replace_messages.iter_mut().flatten()),
+                );
                 Input::New(update)
             }
             other => other,
         }
+    }
+
+    /// A state as the output shows it: without the keys left out of it, and
+    /// without the counters, which are not part of Python's state.
+    fn shown(&self, state: &mut serde_json::Map<String, Value>) {
+        state.retain(|key, _| !self.output.contains(key) && key != super::PROGRESS_KEY);
     }
 
     /// The state without what the output does not show.
@@ -93,12 +108,39 @@ impl Visibility {
             StreamItem::Event(event) => {
                 if let langgraph::EventKind::State(Value::Object(state)) = &mut event.kind
                     && event.namespace.is_empty()
-                    && let Some(Value::Object(data)) = state.get_mut("data")
                 {
-                    data.retain(|key, _| !self.output.contains(key));
+                    self.shown(state);
                 }
             }
         }
+    }
+}
+
+/// Leaves out of the snapshots of a v3 run what the agent's output does not
+/// show, as Python's output channels do; it sees events first.
+struct OutputFilter {
+    visibility: Arc<Visibility>,
+    scope: Vec<String>,
+}
+
+impl StreamTransformer for OutputFilter {
+    fn before_builtins(&self) -> bool {
+        true
+    }
+
+    fn init(&mut self) -> Vec<(String, langgraph::Projection)> {
+        Vec::new()
+    }
+
+    fn process(&mut self, event: &mut langgraph::ProtocolEvent) -> Result<bool> {
+        if event.method == "values"
+            && event.namespace.is_empty()
+            && self.scope.is_empty()
+            && let Value::Object(state) = &mut event.data
+        {
+            self.visibility.shown(state);
+        }
+        Ok(true)
     }
 }
 
@@ -165,7 +207,13 @@ impl Agent {
         config: &RunConfig,
     ) -> Result<AgentOutcome> {
         let input = self.visibility.input(input);
-        let mut output = self.graph.run(input, &self.config(config)).await?;
+        let config = self.config(config);
+        // Boxed: a run is a large future, kept off the caller's stack.
+        let mut output = if self.debug {
+            Box::pin(self.run_printing(input, config)).await?
+        } else {
+            Box::pin(self.graph.run(input, &config)).await?
+        };
         self.visibility.state(&mut output.state);
         Ok(AgentOutcome::from(output))
     }
@@ -222,42 +270,69 @@ impl Agent {
     ) -> BoxStream<'static, Result<StreamItem<AgentState>>> {
         let visibility = Arc::clone(&self.visibility);
         let input = visibility.input(input);
-        Box::pin(self.graph.stream(input, self.config(config), modes).map(move |item| {
-            item.map(|mut item| {
-                visibility.item(&mut item);
-                item
-            })
+        if !self.debug {
+            return Box::pin(self.graph.stream(input, self.config(config), modes).map(
+                move |item| {
+                    item.map(|mut item| {
+                        visibility.item(&mut item);
+                        item
+                    })
+                },
+            ));
+        }
+        // Python's `debug=True`: updates and values are printed, and reported
+        // only if asked for.
+        let wanted: Vec<StreamMode> = modes.to_vec();
+        let mut all = wanted.clone();
+        for mode in [StreamMode::Updates, StreamMode::Values] {
+            if !all.contains(&mode) {
+                all.push(mode);
+            }
+        }
+        Box::pin(self.graph.stream(input, self.config(config), &all).filter_map(move |item| {
+            let item = match item {
+                Ok(StreamItem::Event(event)) => {
+                    print_debug(&event);
+                    if wanted.contains(&event.mode()) {
+                        let mut item = StreamItem::Event(event);
+                        visibility.item(&mut item);
+                        Some(Ok(item))
+                    } else {
+                        None
+                    }
+                }
+                Ok(mut item) => {
+                    visibility.item(&mut item);
+                    Some(Ok(item))
+                }
+                Err(error) => Some(Err(error)),
+            };
+            futures::future::ready(item)
         }))
     }
 
-    /// Starts or continues a run and reports its events through the stream
-    /// transformers, Python's `stream_events(version="v3")`: those of the
-    /// middleware ([`Middleware::transformers`](super::middleware::Middleware::transformers)),
-    /// then those of [`AgentBuilder::transformer`], then `transformers`; see
-    /// [`Graph::stream_events_v3`]. The events of agents and graphs that run
-    /// inside this one go through these transformers too, never their own,
-    /// as in Python.
-    ///
-    /// The last item is the final state as the run left it, Python's
-    /// `run.output`, which the transformers do not change, so that
-    /// [`AgentOutcome::from`] gives what [`resume`](Self::resume) would; the
-    /// `values` events before it are what the transformers made of the
-    /// snapshots, Python's `run.values`.
+    /// Starts or continues a run with its v3 projections, Python's
+    /// `stream_events(version="v3")`; see [`Graph::stream_events_v3`]. The
+    /// transformers are LangGraph's own, those of the middleware
+    /// ([`Middleware::transformers`](super::middleware::Middleware::transformers)),
+    /// those of [`AgentBuilder::transformer`], and then `transformers`.
+    /// Snapshots of the agent's own graph show only what its output shows,
+    /// as in Python; [`GraphRunStream::result`] is the whole final state, for
+    /// [`AgentOutcome::from`].
     pub fn stream_events_v3(
         &self,
         input: Input<AgentUpdate>,
         config: &RunConfig,
         transformers: &[StreamTransformerFactory],
-    ) -> BoxStream<'static, Result<StreamItem<AgentState>>> {
+    ) -> Result<GraphRunStream<AgentState>> {
         let visibility = Arc::clone(&self.visibility);
         let input = visibility.input(input);
-        let stream = self.graph.stream_events_v3(input, self.config(config), transformers);
-        Box::pin(stream.map(move |item| {
-            item.map(|mut item| {
-                visibility.item(&mut item);
-                item
-            })
-        }))
+        let mut all: Vec<StreamTransformerFactory> = vec![Arc::new(move |scope: &[String]| {
+            Box::new(OutputFilter { visibility: Arc::clone(&visibility), scope: scope.to_vec() })
+                as Box<dyn StreamTransformer>
+        })];
+        all.extend(transformers.iter().cloned());
+        self.graph.stream_events_v3(input, self.config(config), &all)
     }
 
     /// Starts or continues a run and reports LangChain-style events
@@ -320,30 +395,78 @@ impl Agent {
     /// The run's config with the agent's defaults, Python's
     /// `with_config({"recursion_limit": 9_999, ...})`.
     fn config(&self, config: &RunConfig) -> RunConfig {
-        let mut config = config
-            .clone()
+        let mut config = self
+            .defaults
+            .merge(config)
             .with_default_step_limit(AGENT_STEP_LIMIT)
             .with_max_concurrency(self.max_parallel_tools);
-        if let Some(name) = &self.name {
-            if config.run_name().is_none() {
-                config = config.with_run_name(name.clone());
-            }
-            config = config.with_metadata("lc_agent_name", name.clone());
+        if let Some(name) = &self.name
+            && config.run_name().is_none()
+        {
+            config = config.with_run_name(name.clone());
         }
         config
     }
+
+    /// Runs and prints each update and value of the agent's own graph as it
+    /// comes, Python's `debug=True` (`print_mode=["updates", "values"]`).
+    async fn run_printing(
+        &self,
+        input: Input<AgentUpdate>,
+        config: RunConfig,
+    ) -> Result<RunOutput<AgentState>> {
+        let mut stream =
+            self.graph.stream(input, config, &[StreamMode::Updates, StreamMode::Values]);
+        let mut output = None;
+        while let Some(item) = stream.next().await {
+            match item? {
+                StreamItem::Event(event) => print_debug(&event),
+                StreamItem::Output(done) => output = Some(done),
+            }
+        }
+        output.ok_or_else(|| Error::Config("the run ended without an output".into()))
+    }
+}
+
+/// Prints one event as Python's `print_mode` does: `[mode] data`, the mode in
+/// bold, for the agent's own graph only.
+fn print_debug(event: &langgraph::Event) {
+    if !event.namespace.is_empty()
+        || !matches!(event.mode(), StreamMode::Updates | StreamMode::Values)
+    {
+        return;
+    }
+    println!("\x1b[1m[{}]\x1b[0m {}", event.mode().as_str(), event.payload());
+}
+
+/// The config of [`Agent::defaults`]: Python's `create_agent` metadata
+/// (`ls_integration`, and `lc_agent_name` when named), with `metadata` over
+/// it.
+pub(super) fn default_config(
+    name: Option<&str>,
+    metadata: serde_json::Map<String, Value>,
+) -> RunConfig {
+    let mut config = RunConfig::default().with_metadata("ls_integration", "langchain_create_agent");
+    if let Some(name) = name {
+        config = config.with_metadata("lc_agent_name", name);
+    }
+    for (key, value) in metadata {
+        config = config.with_metadata(key, value);
+    }
+    config
 }
 
 impl From<RunOutput<AgentState>> for AgentOutcome {
-    /// A tool's request to end the run, Python's ephemeral `jump_to`, is not
-    /// part of the outcome, as it is not part of Python's output state.
+    /// Python's ephemeral `jump_to` is not part of the outcome, as it is not
+    /// part of Python's output state. A run that went on from a checkpoint
+    /// without running its last step again (its bookkeeping is not saved)
+    /// ended as its conversation shows (see [`AgentState::finish`]).
     fn from(mut output: RunOutput<AgentState>) -> Self {
         output.state.data.remove(super::nodes::JUMP_KEY);
-        output.state.data.remove(super::nodes::TOOL_END_KEY);
         let (finish, interrupts) = match output.status {
             Status::Interrupted(open) => (Finish::Interrupted, open),
             Status::Paused => (Finish::Interrupted, Vec::new()),
-            Status::Done => (output.state.finish.unwrap_or(Finish::Stopped), Vec::new()),
+            Status::Done => (output.state.finished(), Vec::new()),
         };
         Self { state: output.state, finish, interrupts }
     }

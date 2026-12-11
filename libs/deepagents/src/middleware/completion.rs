@@ -52,7 +52,7 @@ impl Middleware for CompletionCallback {
 
     async fn after_agent(&self, state: &AgentState, context: &Context) -> Result<Hook> {
         let completion = Completion {
-            status: state.finish.unwrap_or(Finish::Stopped),
+            status: state.finished(),
             message: state.last_reply().cloned(),
             thread_id: context.thread_id().map(str::to_owned),
         };

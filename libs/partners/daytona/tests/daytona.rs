@@ -19,7 +19,10 @@ fn client(server: &MockServer) -> Daytona {
     let mut config = DaytonaConfig::new(SecretString::new(KEY));
     config.http.base_url = format!("{}/api", server.uri());
     config.target = Some("eu".into());
-    Daytona::new(config).unwrap().with_check_interval(Duration::from_millis(10))
+    Daytona::new(config)
+        .unwrap()
+        .with_check_interval(Duration::from_millis(10))
+        .with_snapshot_poll_interval(Duration::from_millis(10))
 }
 
 fn sandbox(server: &MockServer, state: &str) -> Value {
@@ -329,4 +332,120 @@ async fn failed_uploads_are_reported_per_file() {
     let files = vec![(VirtualPath::parse("/etc/x").unwrap(), b"x".to_vec())];
     let uploaded = backend.upload_files(files).await.unwrap();
     assert_eq!(uploaded[0].error, Some(FileOperationError::PermissionDenied));
+}
+
+fn snapshot(state: &str) -> Value {
+    json!({"id": "snap-id", "name": "my-snap", "imageName": "python:3", "state": state})
+}
+
+#[tokio::test]
+async fn finds_snapshots_by_name_and_none_when_missing() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/snapshots/my-snap"))
+        .and(header("authorization", format!("Bearer {KEY}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(snapshot("inactive")))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/snapshots/missing"))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(json!({"message": "Snapshot not found", "statusCode": 404})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/snapshots/broken"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"message": "boom"})))
+        .mount(&server)
+        .await;
+
+    let daytona = client(&server);
+    let found = daytona.get_snapshot("my-snap").await.unwrap().unwrap();
+    assert_eq!(found.name, "my-snap");
+    assert_eq!(found.id, "snap-id");
+    assert_eq!(found.state.as_deref(), Some("inactive"));
+    assert_eq!(found.image_name.as_deref(), Some("python:3"));
+    assert!(daytona.get_snapshot("missing").await.unwrap().is_none());
+    let error = daytona.get_snapshot("broken").await.unwrap_err();
+    assert!(matches!(error, Error::Provider { status: Some(500), .. }), "{error:?}");
+    assert!(error.to_string().contains("Failed to get snapshot: boom"), "{error}");
+    assert!(matches!(daytona.get_snapshot("").await, Err(Error::InvalidInput(_))));
+}
+
+#[tokio::test]
+async fn creates_snapshots_from_an_image_and_waits_until_active() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/snapshots"))
+        .and(body_partial_json(json!({
+            "name": "my-snap",
+            "imageName": "python:3",
+            "regionId": "eu",
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(snapshot("pending")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/snapshots/snap-id"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(snapshot("building")))
+        .up_to_n_times(2)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/snapshots/snap-id"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(snapshot("active")))
+        .with_priority(2)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let built = client(&server).create_snapshot("my-snap", "python:3").await.unwrap();
+    assert_eq!(built.name, "my-snap");
+    assert_eq!(built.state.as_deref(), Some("active"));
+}
+
+#[tokio::test]
+async fn snapshots_that_fail_to_build_are_errors() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/snapshots"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(snapshot("pulling")))
+        .mount(&server)
+        .await;
+    let mut failed = snapshot("build_failed");
+    failed["errorReason"] = json!("image not found");
+    Mock::given(method("GET"))
+        .and(path("/api/snapshots/snap-id"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(failed))
+        .mount(&server)
+        .await;
+
+    let error = client(&server).create_snapshot("my-snap", "nope:1").await.unwrap_err();
+    assert!(
+        error.to_string().contains(
+            "Failed to create snapshot: Failed to create snapshot my-snap, reason: image not found"
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_creation_requests_that_fail_are_errors() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/snapshots"))
+        .respond_with(
+            ResponseTemplate::new(409).set_body_json(json!({"message": "already exists"})),
+        )
+        .mount(&server)
+        .await;
+    let daytona = client(&server);
+    let error = daytona.create_snapshot("my-snap", "python:3").await.unwrap_err();
+    assert!(matches!(error, Error::Provider { status: Some(409), .. }), "{error:?}");
+    assert!(error.to_string().contains("Failed to create snapshot: already exists"), "{error}");
+    assert!(matches!(daytona.create_snapshot("", "python:3").await, Err(Error::InvalidInput(_))));
 }

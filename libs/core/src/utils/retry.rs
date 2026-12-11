@@ -227,7 +227,7 @@ impl RetryPolicy {
                 Err(error) => error,
             };
             if attempt >= self.max_retries
-                || matches!(error, Error::Interrupted | Error::Handoff)
+                || matches!(error, Error::Interrupted | Error::Handoff | Error::Drained(_))
                 || !retry_on(&error)
             {
                 return Err(error);
@@ -253,7 +253,7 @@ impl RetryPolicy {
 /// so they are retried whatever the provider says.
 pub fn default_retry_on(error: &Error) -> bool {
     match (error, error.model_error_kind()) {
-        (Error::Interrupted | Error::Handoff, _) => false,
+        (Error::Interrupted | Error::Handoff | Error::Drained(_), _) => false,
         (_, Some(kind)) => kind.is_retryable(),
         _ => true,
     }

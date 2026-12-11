@@ -17,8 +17,15 @@
 //! - Images are accepted by vision models only.
 //! - Without a `max_tokens` in the request, the model profile's
 //!   `max_output_tokens` is sent, as LangChain's `ChatFireworks` does.
+//! - Inside [`with_prompt_cache_affinity`], a request is sent with that
+//!   prompt-cache session affinity as `prompt_cache_key` and the
+//!   `x-session-affinity` header, unless the model sets `user`,
+//!   `prompt_cache_key`, or that header itself, as LangChain's
+//!   `_PROMPT_CACHE_AFFINITY` default does.
 //!
 //! [`ChatModel::supports_native_structured_output`]: langchain_core::ChatModel::supports_native_structured_output
+
+use std::future::Future;
 
 use async_trait::async_trait;
 use langchain_core::language_models::{ModelProfile, ModelProfileRegistry};
@@ -56,6 +63,37 @@ openai_chat_model! {
     /// A Fireworks chat model, for example
     /// `accounts/fireworks/models/llama-v3p1-70b-instruct`.
     ChatFireworks
+}
+
+tokio::task_local! {
+    /// Python's `_PROMPT_CACHE_AFFINITY` context variable.
+    static PROMPT_CACHE_AFFINITY: Option<String>;
+}
+
+/// The name of the affinity header.
+const AFFINITY_HEADER: &str = "x-session-affinity";
+
+/// Runs `future` with `affinity` as the default prompt-cache session
+/// affinity of the [`ChatFireworks`] calls in it, Python's
+/// `_PROMPT_CACHE_AFFINITY.set(affinity)` (as `FireworksPromptCachingMiddleware`
+/// does around a model call). `None` sets no affinity.
+pub async fn with_prompt_cache_affinity<F: Future>(
+    affinity: Option<String>,
+    future: F,
+) -> F::Output {
+    PROMPT_CACHE_AFFINITY.scope(affinity, future).await
+}
+
+/// Python's truthiness of a body field.
+fn truthy(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false)) => false,
+        Some(serde_json::Value::String(text)) => !text.is_empty(),
+        Some(serde_json::Value::Number(number)) => number.as_f64() != Some(0.0),
+        Some(serde_json::Value::Array(items)) => !items.is_empty(),
+        Some(serde_json::Value::Object(fields)) => !fields.is_empty(),
+        Some(serde_json::Value::Bool(true)) => true,
+    }
 }
 
 /// LangChain's `_PROFILES` table as JSON, unchanged:
@@ -102,16 +140,20 @@ impl ChatModel for ChatFireworks {
     }
 
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {
+        let affine = self.with_affinity()?;
+        let model = affine.as_ref().unwrap_or(&self.0);
         match self.with_default_max_tokens(request) {
-            Some(request) => self.0.generate(&request).await,
-            None => self.0.generate(request).await,
+            Some(request) => model.generate(&request).await,
+            None => model.generate(request).await,
         }
     }
 
     async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
+        let affine = self.with_affinity()?;
+        let model = affine.as_ref().unwrap_or(&self.0);
         match self.with_default_max_tokens(request) {
-            Some(request) => self.0.stream(&request).await,
-            None => self.0.stream(request).await,
+            Some(request) => model.stream(&request).await,
+            None => model.stream(request).await,
         }
     }
 }
@@ -140,6 +182,26 @@ impl ChatFireworks {
     /// Sets `reasoning_effort`, such as `low` or `high`, for reasoning models.
     pub fn with_reasoning_effort(self, effort: &str) -> Result<Self> {
         self.with_body_field("reasoning_effort", effort.into())
+    }
+
+    /// Python's `_apply_prompt_cache_affinity`: the model sending the
+    /// affinity of [`with_prompt_cache_affinity`], if one is set and the
+    /// model sets neither `user`, `prompt_cache_key`, nor the header.
+    fn with_affinity(&self) -> Result<Option<ChatOpenAi>> {
+        let Some(affinity) = PROMPT_CACHE_AFFINITY.try_with(Clone::clone).ok().flatten() else {
+            return Ok(None);
+        };
+        if ["user", "prompt_cache_key"].iter().any(|key| truthy(self.0.body_field(key)))
+            || self.0.has_header(AFFINITY_HEADER)
+        {
+            return Ok(None);
+        }
+        let model = self
+            .0
+            .clone()
+            .with_body_field("prompt_cache_key", affinity.clone().into())?
+            .with_header(AFFINITY_HEADER, &affinity)?;
+        Ok(Some(model))
     }
 
     /// The request with the profile's `max_output_tokens` as `max_tokens`

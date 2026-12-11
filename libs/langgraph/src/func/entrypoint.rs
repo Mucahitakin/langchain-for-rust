@@ -9,14 +9,15 @@ use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt};
 use langchain_core::callbacks::{EventFilter, StreamEvent};
 use langchain_core::{Error, Result};
-use langgraph_checkpoint::{Cache, CheckpointSaver, Store};
+use langgraph_checkpoint::{Cache, CheckpointSaver, ListOptions, Store};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::graph::{CompileOptions, END, Graph, NodeOptions, START, State, StateGraph};
 use crate::runtime::{
-    Context, Event, EventKind, Input, RunConfig, RunOutput, Status, StreamItem, StreamMode, to_json,
+    Context, Event, EventKind, Input, RunConfig, RunOutput, Snapshot, Status, StreamChunk,
+    StreamItem, StreamMode, StreamOptions, all_modes, shape_stream, to_json,
 };
 
 /// What an entrypoint keeps between runs of a thread.
@@ -355,11 +356,87 @@ where
             .boxed()
     }
 
+    /// Like [`stream`](Self::stream), yielding items in the shapes Python's
+    /// `stream` does with these options; the default mode of an
+    /// entrypoint is `updates`, as in Python.
+    pub fn stream_with_options(
+        &self,
+        input: Input<I>,
+        config: RunConfig,
+        options: StreamOptions,
+    ) -> BoxStream<'static, Result<StreamChunk>> {
+        let modes = all_modes(&options, StreamMode::Updates);
+        shape_stream(self.stream(input, config, &modes), options, StreamMode::Updates)
+    }
+
     /// The value the latest finished run of a thread saved, as
     /// [`EntryContext::previous_state`] would show it to the next run.
     pub async fn saved_state<T: DeserializeOwned>(&self, config: &RunConfig) -> Result<Option<T>> {
         let snapshot = self.graph.get_state(config).await?;
         decode_saved(snapshot.as_ref().and_then(|snapshot| snapshot.state.saved.as_ref()))
+    }
+
+    /// The latest checkpoint of a thread, or the one `config` names,
+    /// Python's `get_state` of an `@entrypoint`: its `values` are the
+    /// return value of the run (`None` before it finished), its `next` the
+    /// function while a run is unfinished, its tasks those of the step.
+    pub async fn get_state(&self, config: &RunConfig) -> Result<Option<Snapshot<Option<O>>>> {
+        self.graph.get_state(config).await?.map(convert_snapshot).transpose()
+    }
+
+    /// Checkpoints of a thread, newest first, as
+    /// [`get_state`](Self::get_state) shows them: Python's
+    /// `get_state_history(config, filter=, before=, limit=)`.
+    pub async fn get_state_history(
+        &self,
+        config: &RunConfig,
+        options: &ListOptions,
+    ) -> Result<Vec<Snapshot<Option<O>>>> {
+        let snapshots = self.graph.get_state_history(config, options).await?;
+        snapshots.into_iter().map(convert_snapshot).collect()
+    }
+
+    /// Saves `value` as if the function had returned it, Python's
+    /// `update_state(config, value)` of an `@entrypoint`: it becomes the
+    /// return value and the state the next run reads with
+    /// [`EntryContext::previous_state`]. `as_node` is the function's name
+    /// by default; `"__copy__"`, `"__input__"` and `"__end__"` (with
+    /// `None`) work as for graphs. Returns the new checkpoint.
+    pub async fn update_state(
+        &self,
+        config: &RunConfig,
+        value: Option<&O>,
+        as_node: Option<&str>,
+    ) -> Result<String> {
+        let as_node = as_node.unwrap_or(&self.name);
+        let update = match value {
+            Some(value) => {
+                let value = to_json(value)?;
+                let update = if as_node == crate::runtime::INPUT {
+                    EntryUpdate::Input(value)
+                } else {
+                    EntryUpdate::Return { value: value.clone(), save: value }
+                };
+                crate::StateUpdate::as_node(update, as_node)
+            }
+            None if as_node == crate::runtime::COPY => crate::StateUpdate::copy(),
+            None => crate::StateUpdate {
+                values: None,
+                as_node: Some(as_node.to_owned()),
+                task_id: None,
+                copy_updates: Vec::new(),
+            },
+        };
+        self.graph.bulk_update_state(config, vec![vec![update]]).await
+    }
+
+    /// Deletes the cached results of the function, Python's `clear_cache`
+    /// of an `@entrypoint`: those of its node, under the function's name.
+    /// Results of [tasks](super::Task) are kept under their own names
+    /// and stay, as in Python. Without
+    /// [`EntrypointBuilder::cache`] it fails with Python's `ValueError`.
+    pub async fn clear_cache(&self) -> Result<()> {
+        self.graph.clear_cache(None).await
     }
 
     /// Open questions of a thread, if it waits for answers.
@@ -381,6 +458,59 @@ fn convert_input<I: Serialize>(input: Input<I>) -> Result<Input<EntryUpdate>> {
         Input::New(input) => Input::New(EntryUpdate::Input(to_json(&input)?)),
         Input::Continue => Input::Continue,
         Input::Resume(answers) => Input::Resume(answers),
+        Input::Command(command) => Input::Command(crate::runtime::Command {
+            update: command
+                .update
+                .map(|update| to_json(&update).map(EntryUpdate::Input))
+                .transpose()?,
+            goto: command.goto,
+            graph: command.graph,
+            resume: command.resume,
+        }),
+    })
+}
+
+fn convert_snapshot<O: DeserializeOwned>(
+    snapshot: Snapshot<EntryState>,
+) -> Result<Snapshot<Option<O>>> {
+    let state = match snapshot.state.output.clone() {
+        Value::Null => None,
+        value => Some(
+            O::deserialize(value)
+                .map_err(|e| Error::Parse(format!("saved return value does not fit: {e}")))?,
+        ),
+    };
+    let Snapshot {
+        state: _,
+        checkpoint_id,
+        parent_id,
+        step,
+        source,
+        next,
+        interrupts,
+        errors,
+        created_at_ms,
+        created_at,
+        config,
+        parent_config,
+        metadata,
+        tasks,
+    } = snapshot;
+    Ok(Snapshot {
+        state,
+        checkpoint_id,
+        parent_id,
+        step,
+        source,
+        next,
+        interrupts,
+        errors,
+        created_at_ms,
+        created_at,
+        config,
+        parent_config,
+        metadata,
+        tasks,
     })
 }
 
@@ -418,9 +548,11 @@ fn convert_event(mut event: Event, name: &str) -> Event {
         return event;
     }
     event.kind = match event.kind {
-        EventKind::State(state) => {
-            EventKind::State(state.get("output").cloned().unwrap_or(Value::Null))
-        }
+        // Python: the questions alone when the output is one channel.
+        EventKind::State(state) => EventKind::State(match state.get("__interrupt__") {
+            Some(open) => serde_json::json!({ "__interrupt__": open }),
+            None => state.get("output").cloned().unwrap_or(Value::Null),
+        }),
         EventKind::Update(update) if event.node == name => {
             EventKind::Update(update.pointer("/Return/value").cloned().unwrap_or(Value::Null))
         }
@@ -430,4 +562,45 @@ fn convert_event(mut event: Event, name: &str) -> Event {
         kind => kind,
     };
     event
+}
+
+impl<I, O> Entrypoint<I, O> {
+    /// A drawable description of the entrypoint, Python's
+    /// `get_graph(xray=...)` of an `@entrypoint`: its function as one node,
+    /// after `__start__`, before `__end__` by a conditional edge. `xray`
+    /// changes nothing: the function's subgraphs are not known.
+    pub fn get_graph(
+        &self,
+        xray: impl Into<crate::drawing::Xray>,
+    ) -> crate::drawing::DrawableGraph {
+        use crate::drawing::{DrawableGraph, NodeData};
+        let _ = xray.into();
+        let mut graph = DrawableGraph::new();
+        // Python's order: the nodes of the Pregel, then `__start__`, which
+        // it does not have, then `__end__` with the first edge to it.
+        let _ = graph.add_node(Some(NodeData::callable(self.name.clone())), Some(&self.name), None);
+        let _ = graph.add_node(None, Some(START), None);
+        let _ = graph.add_edge(START, &self.name, None, false);
+        let _ = graph.add_node(None, Some(END), None);
+        let _ = graph.add_edge(&self.name, END, None, true);
+        graph
+    }
+
+    /// The JSON schema of the input, Python's `get_input_jsonschema()` of
+    /// an `@entrypoint`: the schema of `I`, titled `LangGraphInput`.
+    pub fn get_input_jsonschema(&self) -> Value
+    where
+        I: schemars::JsonSchema,
+    {
+        crate::graph::root_model::<I>("LangGraphInput")
+    }
+
+    /// The JSON schema of the output, Python's `get_output_jsonschema()` of
+    /// an `@entrypoint`: the schema of `O`, titled `LangGraphOutput`.
+    pub fn get_output_jsonschema(&self) -> Value
+    where
+        O: schemars::JsonSchema,
+    {
+        crate::graph::root_model::<O>("LangGraphOutput")
+    }
 }

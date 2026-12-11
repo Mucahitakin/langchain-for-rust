@@ -9,6 +9,9 @@ use langchain::agents::AgentUpdate;
 
 use super::base::{Backend, Entry, Run};
 use super::filesystem::FilesystemBackend;
+use super::protocol::{
+    EditResult, GlobResult, GrepOptions, GrepResult, LsResult, ReadResult, WriteResult,
+};
 use super::sandbox::{
     FileDownloadResponse, FileOperationError, FileUploadResponse, SandboxBackend,
 };
@@ -145,7 +148,14 @@ impl LocalShellBackend {
         self
     }
 
-    /// Sets the largest file the file tools read or write. The default is 10 MiB.
+    /// Python's `virtual_mode`; see [`FilesystemBackend::with_virtual_mode`].
+    #[must_use]
+    pub fn with_virtual_mode(mut self, virtual_mode: bool) -> Self {
+        self.files = self.files.with_virtual_mode(virtual_mode);
+        self
+    }
+
+    /// Sets the largest file `grep` searches. The default is 10 MiB.
     #[must_use]
     pub fn with_max_file_bytes(mut self, bytes: u64) -> Self {
         self.files = self.files.with_max_file_bytes(bytes);
@@ -203,6 +213,54 @@ impl Backend for LocalShellBackend {
 
     async fn delete(&self, path: &VirtualPath, run: Run<'_>) -> Result<AgentUpdate> {
         self.files.delete(path, run).await
+    }
+
+    fn real_path(&self, path: &VirtualPath) -> Result<VirtualPath> {
+        self.files.real_path(path)
+    }
+
+    async fn ls(&self, path: &str, run: Run<'_>) -> Result<LsResult> {
+        self.files.ls(path, run).await
+    }
+
+    async fn read_file(
+        &self,
+        path: &str,
+        offset: i64,
+        limit: i64,
+        run: Run<'_>,
+    ) -> Result<ReadResult> {
+        self.files.read_file(path, offset, limit, run).await
+    }
+
+    async fn write_file(&self, path: &str, content: String, run: Run<'_>) -> Result<WriteResult> {
+        self.files.write_file(path, content, run).await
+    }
+
+    async fn edit(
+        &self,
+        path: &str,
+        old: &str,
+        new: &str,
+        replace_all: bool,
+        run: Run<'_>,
+    ) -> Result<EditResult> {
+        self.files.edit(path, old, new, replace_all, run).await
+    }
+
+    async fn grep(
+        &self,
+        pattern: &str,
+        path: Option<&str>,
+        glob: Option<&str>,
+        options: GrepOptions,
+        run: Run<'_>,
+    ) -> Result<GrepResult> {
+        self.files.grep(pattern, path, glob, options, run).await
+    }
+
+    async fn glob(&self, pattern: &str, path: Option<&str>, run: Run<'_>) -> Result<GlobResult> {
+        self.files.glob(pattern, path, run).await
     }
 
     fn as_sandbox(&self) -> Option<&dyn SandboxBackend> {

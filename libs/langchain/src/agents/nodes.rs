@@ -18,7 +18,7 @@ use super::middleware::{
     Executed, HookKind as Kind, Invalid, Jump, Middleware, ModelRequest, NextModel, NextTool,
     ToolRequest,
 };
-use super::structured::{RESPONSE_KEY, StructuredSetup, stored};
+use super::structured::{RESPONSE_KEY, StructuredSetup};
 use super::{
     AgentLimits, AgentState, AgentTool, AgentUpdate, Counters, Finish, ToolOutput, ToolRuntime,
 };
@@ -28,9 +28,6 @@ const TOOLS: &str = "tools";
 /// Data key of Python's ephemeral `jump_to`: written by the step that jumps,
 /// seen by that step's edge and by the next step, then cleared.
 pub(crate) const JUMP_KEY: &str = "jump_to";
-/// Data key a tool sets to end the run after its step (see
-/// [`ToolOutput::goto`](super::ToolOutput::goto)); cleared by the next step.
-pub(crate) const TOOL_END_KEY: &str = "__tool_end";
 
 /// The nodes of an agent, laid out as Python's `create_agent` does: a node
 /// `"{name}.{hook}"` for each hook of each middleware that has it (see
@@ -211,27 +208,111 @@ pub(crate) struct Parts {
     pub layout: Layout,
 }
 
-/// Argument of one run of the tools node.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Argument of one run of the tools node, sent with its call.
+#[derive(Debug)]
 enum ToolTask {
-    /// Checked and approved.
+    /// Checked and approved: Python's `Send("tools", [tool_call])`.
     Run { call: ToolCall },
-    /// Not to be run.
+    /// Not to be run, answered with this message (a decision of the
+    /// agent's own approval, which Python's agents do not have).
     Answer(Box<ToolMessage>),
     /// Nothing to run: Python's `ToolNode` given a reply without calls.
     Nothing,
 }
 
+/// The `__type` of a [`ToolTask::Answer`], which Python's sends lack.
+const TOOL_ANSWER: &str = "tool_answer";
+
+impl Serialize for ToolTask {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let value = match self {
+            // Python's `ToolCall` dict.
+            Self::Run { call } => serde_json::json!([{
+                "name": call.name,
+                "args": call.args,
+                "id": call.id,
+                "type": "tool_call",
+            }]),
+            Self::Answer(message) => {
+                serde_json::json!({"__type": TOOL_ANSWER, "message": message})
+            }
+            Self::Nothing => Value::Array(Vec::new()),
+        };
+        value.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ToolTask {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let call = |value: &Value| -> std::result::Result<Self, D::Error> {
+            Ok(Self::Run {
+                call: ToolCall {
+                    id: value.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    name: value.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                    args: value.get("args").cloned().unwrap_or(Value::Null),
+                },
+            })
+        };
+        let value = Value::deserialize(deserializer)?;
+        match &value {
+            Value::Array(calls) => match calls.as_slice() {
+                [] => Ok(Self::Nothing),
+                [one] => call(one),
+                _ => Err(D::Error::custom("the tools node runs one call per send")),
+            },
+            // Python's `ToolCallWithContext`, the send of earlier versions.
+            Value::Object(fields)
+                if fields.get("__type").and_then(Value::as_str)
+                    == Some("tool_call_with_context") =>
+            {
+                call(fields.get("tool_call").unwrap_or(&Value::Null))
+            }
+            Value::Object(fields)
+                if fields.get("__type").and_then(Value::as_str) == Some(TOOL_ANSWER) =>
+            {
+                let message = fields.get("message").cloned().unwrap_or(Value::Null);
+                serde_json::from_value(message)
+                    .map(|m| Self::Answer(Box::new(m)))
+                    .map_err(D::Error::custom)
+            }
+            _ => Err(D::Error::custom("not a call for the tools node")),
+        }
+    }
+}
+
+impl ToolTask {
+    /// The send of this task to the tools node. As in Python, the state is
+    /// not part of it: the node reads the state of its step.
+    fn send(self) -> Result<Goto> {
+        Goto::send(TOOLS, self)
+    }
+}
+
 type Step = Result<Command<AgentUpdate>>;
 
-pub(super) fn build(parts: Parts, options: CompileOptions) -> Result<Graph<AgentState>> {
+/// What a step of an agent writes (see [`AgentUpdate::resolved`]).
+pub(crate) fn finalize(mut command: Command<AgentUpdate>) -> Command<AgentUpdate> {
+    command.update = command.update.map(AgentUpdate::resolved);
+    command
+}
+
+pub(super) fn build(
+    parts: Parts,
+    options: CompileOptions,
+    channels: langgraph::StateSchema,
+) -> Result<Graph<AgentState>> {
     let direct: BTreeMap<String, bool> =
         parts.tools.iter().map(|(name, tool)| (name.clone(), tool.return_direct())).collect();
     let structured = parts.structured.clone();
     let layout = parts.layout.clone();
     let parts = Arc::new(parts);
-    let mut graph = StateGraph::new();
+    let mut graph = StateGraph::new().channels(channels);
     let hooks = [
         (Kind::BeforeAgent, layout.before_agent.clone()),
         (Kind::BeforeModel, layout.before_model.clone()),
@@ -245,7 +326,11 @@ pub(super) fn build(parts: Parts, options: CompileOptions) -> Result<Graph<Agent
                 layout.node(kind, index),
                 move |state: Arc<AgentState>, context: Context| {
                     let parts = Arc::clone(&parts);
-                    async move { parts.hook(kind, position, index, state, context).await }
+                    async move {
+                        let command =
+                            parts.hook(kind, position, index, Arc::clone(&state), context).await?;
+                        Ok(finalize(command))
+                    }
                 },
             );
         }
@@ -254,7 +339,10 @@ pub(super) fn build(parts: Parts, options: CompileOptions) -> Result<Graph<Agent
     graph = graph
         .add_node(MODEL, move |state: Arc<AgentState>, context: Context| {
             let parts = Arc::clone(&model);
-            async move { parts.call_model(state, context).await }
+            async move {
+                let command = parts.call_model(Arc::clone(&state), context).await?;
+                Ok(finalize(command))
+            }
         })
         .add_edge(START, &layout.entry());
     if layout.tools {
@@ -263,13 +351,17 @@ pub(super) fn build(parts: Parts, options: CompileOptions) -> Result<Graph<Agent
         let destinations = [loop_entry.clone(), exit.clone()];
         let destinations = destinations.iter().map(String::as_str);
         graph = graph
-            .add_node(TOOLS, move |state: Arc<AgentState>, context: Context| {
-                let parts = Arc::clone(&tools);
-                async move { parts.run_tool(state, context).await }
-            })
-            // Like LangChain's edge after the tools: the run ends there when a
-            // tool asked for it or every tool just run answers directly, and
-            // otherwise goes back to the model.
+            .add_node_with_input_and_state(
+                TOOLS,
+                langgraph::NodeOptions::default(),
+                move |task: ToolTask, state: Arc<AgentState>, context: Context| {
+                    let parts = Arc::clone(&tools);
+                    async move { Ok(finalize(parts.run_tool(task, state, context).await?)) }
+                },
+            )
+            // Like LangChain's edge after the tools: the run ends there when
+            // every tool just run answers directly or a structured answer was
+            // given, and otherwise goes back to the model.
             .add_conditional_edges(
                 TOOLS,
                 move |state: &AgentState| {
@@ -286,8 +378,8 @@ pub(super) fn build(parts: Parts, options: CompileOptions) -> Result<Graph<Agent
 }
 
 /// Whether the run ends after the tools step, Python's `tools_to_model`
-/// edge: a tool asked to end it, every call of the last reply that was
-/// answered by a known tool went to a tool that answers directly
+/// edge: every call of the last reply that was answered by a known tool
+/// went to a tool that answers directly
 /// (`return_direct`), or a structured-output tool has a result that is not
 /// an error.
 fn tools_end_run(
@@ -295,9 +387,6 @@ fn tools_end_run(
     direct: &BTreeMap<String, bool>,
     structured: &StructuredSetup,
 ) -> bool {
-    if state.data.get(TOOL_END_KEY).is_some_and(|end| !end.is_null()) {
-        return true;
-    }
     let Some(at) = state.messages.iter().rposition(|m| matches!(m, Message::Ai(_))) else {
         return false;
     };
@@ -361,12 +450,6 @@ fn jump_of(value: Option<&Value>) -> Option<Jump> {
     }
 }
 
-/// The jump the previous step wrote, still visible to this one, as
-/// Python's `EphemeralValue` is for one step.
-fn inherited_jump(state: &AgentState) -> Option<Jump> {
-    jump_of(state.data.get(JUMP_KEY))
-}
-
 /// The jump an update writes as `jump_to`.
 fn written_jump(update: &AgentUpdate) -> Option<Jump> {
     jump_of(update.replace_data.get(JUMP_KEY).or_else(|| update.data.get(JUMP_KEY)))
@@ -376,10 +459,8 @@ fn written_jump(update: &AgentUpdate) -> Option<Jump> {
 /// cleared, as Python's `EphemeralValue` is when nothing writes it again.
 fn clear_ephemeral(state: &AgentState) -> AgentUpdate {
     let mut update = AgentUpdate::default();
-    for key in [JUMP_KEY, TOOL_END_KEY] {
-        if state.data.get(key).is_some_and(|value| !value.is_null()) {
-            update.replace_data.insert(key.to_owned(), Value::Null);
-        }
+    if state.data.get(JUMP_KEY).is_some_and(|value| !value.is_null()) {
+        update.replace_data.insert(JUMP_KEY.to_owned(), Value::Null);
     }
     update
 }
@@ -442,7 +523,6 @@ impl Parts {
     ) -> Step {
         self.check_context(&context)?;
         let node = self.layout.node(kind, index);
-        let inherited = inherited_jump(&state);
         let mut update = clear_ephemeral(&state);
         if kind == Kind::BeforeModel
             && position == 0
@@ -471,8 +551,12 @@ impl Parts {
             state = applied(state, &denied)?;
             update.merge(denied);
         }
-        // What the edge reads: this step's `jump_to`, else the previous one's.
-        let jump = own.or(inherited);
+        // What the edge reads: this step's own `jump_to` only. Python's edges
+        // read the state with the node's own writes applied
+        // (`local_read(fresh=True)`), which updates every channel, even with
+        // no writes, so the ephemeral `jump_to` of the step before is always
+        // cleared.
+        let jump = own;
         // The last hook after the model, Python's `loop_exit_node`: with
         // tools, its edge is Python's `model_to_tools`, and with a tool
         // strategy but no tools `model_to_model`, which follow every jump.
@@ -562,9 +646,9 @@ impl Parts {
             .collect();
         let tasks = self.plan(&content, context).await?;
         let sends: Vec<Goto> = if tasks.is_empty() {
-            vec![Goto::send(TOOLS, ToolTask::Nothing)?]
+            vec![ToolTask::Nothing.send()?]
         } else {
-            tasks.into_iter().map(|task| Goto::send(TOOLS, task)).collect::<Result<_>>()?
+            tasks.into_iter().map(ToolTask::send).collect::<Result<_>>()?
         };
         // Python's `jump_to="tools"` is gone after the tools step; it is not
         // left for the step after it.
@@ -593,12 +677,11 @@ impl Parts {
             .cloned()
             .collect();
         let tasks = self.plan(&content, context).await?;
-        tasks.into_iter().map(|task| Goto::send(TOOLS, task)).collect()
+        tasks.into_iter().map(ToolTask::send).collect()
     }
 
     async fn call_model(&self, state: Arc<AgentState>, context: Context) -> Step {
         self.check_context(&context)?;
-        let inherited = inherited_jump(&state);
         let cleared = clear_ephemeral(&state);
         if self.layout.before_model.is_empty()
             && let Some(reason) = self.limit(&state)
@@ -657,8 +740,10 @@ impl Parts {
         // so that an earlier turn's answer does not stay.
         let mut update = AgentUpdate { messages: response.result, work, ..Default::default() };
         match response.structured_response {
+            // Python stores the answer itself; its schema's name is the run's.
             Some(answer) => {
-                update = update.with_data(RESPONSE_KEY, stored(&answer.name, answer.value));
+                update = update.with_data(RESPONSE_KEY, answer.value);
+                update.response_name = Some(answer.name);
             }
             None if self.structured.initial.is_some() => {
                 update.replace_data.insert(RESPONSE_KEY.to_owned(), Value::Null);
@@ -683,7 +768,10 @@ impl Parts {
             Some(next) => Ok(Command::update(update).then(next)),
             None => {
                 let state = applied(state, &update)?;
-                self.route(state, update, &context, own.or(inherited)).await
+                // The model step always writes its reply, so, as in Python,
+                // the edge after it no longer sees the `jump_to` of the step
+                // before (see `hook`).
+                self.route(state, update, &context, own).await
             }
         }
     }
@@ -793,9 +881,9 @@ impl Parts {
         Ok(tasks)
     }
 
-    async fn run_tool(&self, state: Arc<AgentState>, context: Context) -> Step {
+    async fn run_tool(&self, task: ToolTask, state: Arc<AgentState>, context: Context) -> Step {
         self.check_context(&context)?;
-        let call = match context.arg()? {
+        let call = match task {
             ToolTask::Answer(message) => return Ok(answered(vec![(*message).into()]).into()),
             ToolTask::Nothing => return Ok(AgentUpdate::default().into()),
             ToolTask::Run { call } => call,
@@ -845,10 +933,9 @@ impl Parts {
         if !output.content_blocks.is_empty() {
             result.set_blocks(output.content_blocks);
         }
+        // As in Python, where `Command(goto=END)` from a node writes nothing
+        // (`_control_branch`), the edge after the tools decides what follows.
         let mut update = output.update;
-        if output.goto == Some(Jump::End) {
-            update = update.set(TOOL_END_KEY, "end")?;
-        }
         // Only tools that exist are counted; other names are made up by the model.
         if self.tools.contains_key(&name) {
             *update.work.tool_calls.entry(name.clone()).or_default() += 1;
@@ -896,6 +983,19 @@ impl Parts {
             output.content = langchain_core::messages::text_of(&output.content_blocks);
         }
         Ok(output)
+    }
+}
+
+/// How a finished run ended, as its state shows: completed with a
+/// structured answer, else as its last message, a model reply without
+/// calls, ended it (see [`ended_by`]), else stopped.
+pub(crate) fn finish_shown(state: &AgentState) -> Finish {
+    if state.structured_response().is_some() {
+        return Finish::Completed;
+    }
+    match state.messages.last() {
+        Some(Message::Ai(reply)) if reply.tool_calls().next().is_none() => ended_by(reply),
+        _ => Finish::Stopped,
     }
 }
 

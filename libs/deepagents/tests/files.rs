@@ -1,6 +1,6 @@
 //! File tools on every backend.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 mod common;
 
@@ -43,7 +43,14 @@ async fn all_backends_behave_the_same() {
         Arc::new(FilesystemBackend::new(&dir.0).unwrap()),
         Arc::new(CompositeBackend::new(Arc::new(StateBackend)).route("/src", store()).unwrap()),
     ];
-    for backend in backends {
+    for (i, backend) in backends.into_iter().enumerate() {
+        // As in Python, the composite backend passes the routed path to the
+        // store, whose error names it.
+        let missing = if i == 3 {
+            "! Error: File '/a.rs' not found"
+        } else {
+            "! Error: File '/src/a.rs' not found"
+        };
         let results = steps(
             backend,
             Permissions::default(),
@@ -55,7 +62,7 @@ async fn all_backends_behave_the_same() {
                 ("edit_file", json!({"file_path": "/src/a.rs", "old_string": "two", "new_string": "2"})),
                 ("edit_file", json!({"file_path": "/src/a.rs", "old_string": "two", "new_string": "2", "replace_all": true})),
                 ("read_file", json!({"file_path": "/src/a.rs", "offset": 1, "limit": 1})),
-                ("ls", json!({})),
+                ("ls", json!({"path": "/"})),
                 ("glob", json!({"pattern": "**/*.rs"})),
                 ("glob", json!({"pattern": "*.rs", "path": "/src"})),
                 ("grep", json!({"pattern": "2", "output_mode": "content"})),
@@ -76,16 +83,16 @@ async fn all_backends_behave_the_same() {
                 "! Error: String 'two' appears 2 times in file. Use replace_all=True to replace \
                  all instances, or provide a more specific string with surrounding context.",
                 "Successfully replaced 2 instance(s) of the string in '/src/a.rs'",
-                "     2\t2\n[more lines follow; continue with offset 2]",
-                "/notes/\n/src/\n",
-                "/src/a.rs\n",
-                "/src/a.rs\n",
-                "/src/a.rs:2: 2\n/src/a.rs:3: 2\n",
-                "/notes/ş.md: 1\n",
+                "@@ lines 2-2 of 3 | next offset 2 @@\n2",
+                "['/notes/', '/src/']",
+                "['/src/a.rs']",
+                "['/src/a.rs']",
+                "/src/a.rs:\n  2: 2\n  3: 2",
+                "/notes/ş.md: 1",
                 "Deleted /src/a.rs",
-                "! Error: File '/src/a.rs' not found",
-                "! Error: File '/src/a.rs' not found",
-                "/notes/ş.md\n",
+                missing,
+                missing,
+                "/notes/ş.md",
             ]
         );
     }
@@ -147,9 +154,10 @@ async fn the_filesystem_backend_cannot_be_left() {
     )
     .await;
     for (i, result) in results.iter().enumerate() {
-        let refused = result.starts_with("! ") || (i == 12 && result == "no matches");
+        let refused = result.starts_with("! ") || (i == 12 && result == "No matches found");
         assert!(refused, "step {i}: {result}");
-        assert!(!result.contains("hunter2") && !result.contains(name) || i == 0, "{result}");
+        // As in Python, the error repeats the path that was asked for.
+        assert!(!result.contains("hunter2") && !result.contains(name) || i < 2, "{result}");
     }
     assert!(outside.0.join("secret.txt").exists() && !outside.0.join("new.txt").exists());
     assert!(dir.0.join("private/key.txt").exists());
@@ -180,7 +188,7 @@ async fn asking_rules_need_approval_for_the_calls_that_reach_them() {
     let found = self::results(outcome.messages());
     // As in Python, an approved search sees what the rule asks about, and the
     // approved delete covers everything below the path.
-    assert_eq!(found, ["Updated file /k/a", "/k/a\n", "Deleted /k"]);
+    assert_eq!(found, ["Updated file /k/a", "/k/a", "Deleted /k"]);
 
     // A delete asks when an asking rule lies below or above the path, as
     // Python's bulk predicate does.
@@ -210,7 +218,7 @@ async fn two_changes_to_one_file_do_not_overwrite_each_other() {
     let model =
         fake(vec![calls(&[write("/a", "1"), write("a", "2"), write("/b", "3")]), says("ok")]);
     let outcome = create_deep_agent(model).build().unwrap().run("go").await.unwrap();
-    assert_eq!(outcome.state.data["files"], json!({"/a": "1", "/b": "3"}));
+    assert_eq!(contents(&outcome.state.data["files"]), json!({"/a": "1", "/b": "3"}));
     // The denied call is answered in the hook's step, before the others run,
     // like a rejection of Python's `HumanInTheLoopMiddleware`.
     let found = results(outcome.messages());
@@ -259,20 +267,35 @@ async fn images_are_shown_after_the_tool_results() {
         .build()
         .unwrap();
     let outcome = agent.run("look").await.unwrap();
-    let results = results(outcome.messages());
-    assert!(results[0].contains("shown in the next message"), "{results:?}");
-    assert!(results[1].starts_with("! ") && results[1].contains("not a PNG"), "{results:?}");
-
+    // As in Python, each image is a block of its tool message, typed by the
+    // file name, with the path in `additional_kwargs`.
     let sent = &model.requests()[1].messages;
-    let Message::Human { content, .. } = sent.last().unwrap() else { panic!("expected the image") };
-    let image = content.iter().find_map(|block| match block {
-        langchain::ContentBlock::Image(data) => Some(data.clone()),
-        _ => None,
-    });
-    let expected = langchain::messages::DataContent::from_base64("image/png", "iVBORw0KGgpyZXN0");
-    assert_eq!(image, Some(expected));
-    // Shown once, not again on later calls.
-    assert!(outcome.state.data.get("images").is_none_or(|v| v.as_object().unwrap().is_empty()));
+    let images: Vec<_> = sent
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool(result) => Some(result),
+            _ => None,
+        })
+        .map(|result| {
+            assert_eq!(result.additional_kwargs["read_file_media_type"], json!("image/png"));
+            (result.additional_kwargs["read_file_path"].clone(), result.content_blocks.clone())
+        })
+        .collect();
+    let encode = |bytes: &[u8]| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    };
+    let block = |bytes: &[u8]| {
+        vec![langchain::ContentBlock::Image(langchain::messages::DataContent::from_base64(
+            "image/png",
+            encode(bytes),
+        ))]
+    };
+    assert_eq!(
+        images,
+        [(json!("/pic.png"), block(&png)), (json!("/fake.png"), block(b"not an image"))]
+    );
+    assert_eq!(results(outcome.messages()).len(), 2);
 }
 
 #[tokio::test]
@@ -517,7 +540,7 @@ async fn permissions_apply_to_the_name_a_path_resolves_to_like_python() {
     assert_eq!(found[1], "! Error: permission denied for write on /alias (resolves to /k/secret)");
     assert_eq!(found[2], "! Error: permission denied for write on /alias (resolves to /k/secret)");
     assert_eq!(found[3], "! Error: cannot resolve /broken");
-    assert_eq!(found[4], "no files");
+    assert_eq!(found[4], "No files found");
     assert_eq!(std::fs::read_to_string(dir.0.join("k/secret")).unwrap(), "hunter2");
 
     // Python's `_candidate_paths`: a call asks when either name asks, and
@@ -557,7 +580,7 @@ async fn permissions_apply_to_the_name_a_path_resolves_to_like_python() {
             ("ls".to_owned(), json!({"path": "/alias"})),
         ]
     );
-    assert_eq!(self::results(outcome.messages())[2], "     1\thunter2\n");
+    assert_eq!(self::results(outcome.messages())[2], "@@ lines 1-1 of 1 @@\nhunter2");
 }
 
 #[cfg(unix)]
@@ -578,4 +601,45 @@ async fn links_in_a_directory_cannot_be_resolved() {
     )
     .await;
     assert_eq!(found, ["! Error: cannot resolve /link"]);
+}
+
+/// Python's `test_filesystem_video.py`: with `ffmpeg` installed (Python's
+/// `[video]` extra), `read_file` shows sampled frames in a message after the
+/// tool results; without it, the video is sent whole.
+#[tokio::test]
+async fn videos_are_read_as_sampled_frames_when_ffmpeg_is_installed() {
+    let dir = TempDir::new();
+    let decoder = deepagents::middleware::FfmpegDecoder::detect();
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=32x32:rate=5"])
+        .args(["-t", "3", "-pix_fmt", "yuv420p"])
+        .arg(dir.0.join("clip.mp4"))
+        .status();
+    if decoder.is_none() || !made.is_ok_and(|status| status.success()) {
+        eprintln!("skipped: ffmpeg and ffprobe are not installed");
+        return;
+    }
+    let model = fake(vec![calls(&[("read_file", json!({"file_path": "/clip.mp4"}))]), says("ok")]);
+    let agent = create_deep_agent(model.clone())
+        .without_general_purpose()
+        .backend(Arc::new(FilesystemBackend::new(&dir.0).unwrap()))
+        .build()
+        .unwrap();
+    let outcome = agent.run("watch").await.unwrap();
+    assert_eq!(
+        results(outcome.messages()),
+        ["Read video /clip.mp4: sampled 2 frames. The sampled frames are attached in the \
+             following message."]
+    );
+    let sent = &model.requests()[1].messages;
+    let Some(Message::Human { content, .. }) = sent.last() else { panic!("{sent:?}") };
+    let texts: Vec<_> = content.iter().filter_map(|block| block.as_text()).collect();
+    assert_eq!(
+        texts,
+        [
+            "Reading first 1000s of /clip.mp4 at 0.5 fps.",
+            "Frame at t=00:00:00.000",
+            "Frame at t=00:00:02.000"
+        ]
+    );
 }

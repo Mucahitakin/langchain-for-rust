@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use deepagents::middleware::{
-    RUBRIC_FEEDBACK_MARKER, RubricEvaluation, RubricResult, RubricState, RubricStatus,
+    RUBRIC_GRADER_MESSAGE_SOURCE, RubricEvaluation, RubricResult, RubricState, RubricStatus,
 };
 use deepagents::*;
 use langchain::agents::{AgentOutcome, Finish};
@@ -144,16 +144,31 @@ async fn fails_then_passes_with_feedback() {
     let requests = worker.requests();
     assert_eq!(requests.len(), 2);
     let feedback = last_human(&requests[1].messages);
-    assert!(feedback.starts_with(RUBRIC_FEEDBACK_MARKER));
-    assert!(feedback.contains("Grader feedback: needs_revision!"));
-    assert!(feedback.contains("- mentions the sea: Name the sea."));
-    assert!(feedback.contains("Passing criteria (do not regress):\n- three lines"));
+    assert_eq!(
+        feedback,
+        "A grader reviewed your work against the rubric and asked for revisions before we can \
+         finish.\n\nGrader feedback: needs_revision!\n\nCriteria that still need work:\n- \
+         mentions the sea: Name the sea.\n\nCriteria already satisfied -- do not regress \
+         these:\n- three lines\n\nAddress every failing criterion without regressing any \
+         criterion that already passes, then respond when you believe the rubric is satisfied."
+    );
+    // Tagged as Python does: `name` and `additional_kwargs["lc_source"]`.
+    let message = requests[1].messages.iter().rev().find(|m| matches!(m, Message::Human { .. }));
+    let message = message.unwrap();
+    assert_eq!(message.name(), Some(RUBRIC_GRADER_MESSAGE_SOURCE));
+    assert_eq!(
+        message.additional_kwargs().unwrap().get("lc_source"),
+        Some(&json!(RUBRIC_GRADER_MESSAGE_SOURCE))
+    );
+    assert!(RubricMiddleware::is_feedback(message));
+    assert!(!RubricMiddleware::is_feedback(&Message::human("[rubric_grader]\nfix it")));
     assert_eq!(outcome.messages().iter().filter(|m| RubricMiddleware::is_feedback(m)).count(), 1);
 
     // The second pass judges the criteria the first one found.
     let prompt = last_human(&grader.requests()[1].messages);
     assert!(prompt.contains("1. three lines\n2. mentions the sea"));
-    assert!(prompt.contains("[rubric_grader]\n"));
+    // Python labels the feedback `user` in the grader's transcript.
+    assert!(prompt.contains("[user]\nA grader reviewed your work"));
 }
 
 #[tokio::test]
@@ -168,10 +183,13 @@ async fn stops_at_max_iterations() {
     let state = saved(&agent).await;
     assert_eq!(state.status, Some(RubricStatus::MaxIterationsReached));
     assert_eq!(state.iterations, 2);
-    assert_eq!(state.evaluations.last().unwrap().result, RubricResult::NeedsRevision);
+    // As in Python, the last pass is recorded and reported as
+    // `max_iterations_reached`, not `needs_revision`.
+    let results: Vec<_> = state.evaluations.iter().map(|e| e.result).collect();
+    assert_eq!(results, [RubricResult::NeedsRevision, RubricResult::MaxIterationsReached]);
     assert_eq!(worker.requests().len(), 2);
     assert_eq!(grader.requests().len(), 2);
-    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(seen.lock().unwrap().clone(), state.evaluations);
     assert_eq!(outcome.messages().iter().filter(|m| RubricMiddleware::is_feedback(m)).count(), 1);
 }
 
@@ -224,7 +242,7 @@ async fn an_unchecked_criterion_is_not_a_pass() {
     let state = saved(&agent).await;
     let last = state.evaluations.last().unwrap();
     assert!(last.unverified);
-    assert_eq!(last.result, RubricResult::NeedsRevision);
+    assert_eq!(last.result, RubricResult::MaxIterationsReached);
     assert_eq!(state.status, Some(RubricStatus::MaxIterationsReached));
     assert_eq!(grader.requests().len(), 3);
     assert!(last_human(&grader.requests()[2].messages).contains("previous verdict judged 1"));

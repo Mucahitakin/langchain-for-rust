@@ -12,7 +12,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::content_filter::{DEFAULT_REFUSAL, block_input, block_output, latest_input};
+use super::content_filter::{
+    DEFAULT_REFUSAL, block_input, block_output, latest_input, record_schema,
+};
 use super::{Hook, Middleware};
 use crate::agents::AgentState;
 
@@ -150,6 +152,11 @@ impl SafetyGuard {
 impl Middleware for SafetyGuard {
     fn hooks(&self) -> crate::agents::middleware::Hooks {
         crate::agents::middleware::Hooks::NONE.with_before_agent().with_after_model()
+    }
+
+    /// `safety_guard`, the record of what was blocked.
+    fn state_schema(&self) -> Result<Option<crate::agents::StateSchema>> {
+        record_schema("safety_guard").map(Some)
     }
 
     fn can_jump_to(&self, _: super::HookKind) -> Vec<super::Jump> {

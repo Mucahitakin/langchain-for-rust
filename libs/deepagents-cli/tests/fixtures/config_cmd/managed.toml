@@ -1,0 +1,5 @@
+[interpreter]
+enable_interpreter = false
+
+[threads]
+max_resume_age = "bogus"

@@ -64,8 +64,9 @@ impl Cache {
         cache.insert(blob.to_owned(), data);
     }
 
-    /// Replaces inline media in user messages with references. Returns the
-    /// messages if anything changed.
+    /// Replaces inline media in user messages and tool results with
+    /// references, as Python's `_offload_history_messages` does. Returns
+    /// the messages if anything changed.
     pub(crate) async fn offload(
         &self,
         backend: &dyn Backend,
@@ -75,34 +76,21 @@ impl Cache {
         let mut changed = false;
         let mut result = Vec::with_capacity(messages.len());
         for message in messages {
-            let Message::Human { content, .. } = message else {
-                result.push(message.clone());
-                continue;
-            };
-            let mut blocks = Vec::with_capacity(content.len());
-            for block in content {
-                let inline = block.data().and_then(|d| d.mime_type.as_ref().zip(d.base64.as_ref()));
-                let Some((media_type, data)) = inline else {
-                    blocks.push(block.clone());
-                    continue;
-                };
-                let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok();
-                let stored = match bytes {
-                    Some(bytes) => store(backend, bytes, run).await,
-                    None => None,
-                };
-                match stored {
-                    Some(blob) => {
-                        self.put(&blob, data.clone());
-                        blocks.push(reference(&blob, media_type));
+            let mut message = message.clone();
+            if let Some(content) = media_blocks(&mut message) {
+                for block in content.iter_mut() {
+                    let inline =
+                        block.data().and_then(|d| d.mime_type.clone().zip(d.base64.clone()));
+                    let Some((media_type, data)) = inline else { continue };
+                    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&data) else {
+                        continue;
+                    };
+                    if let Some(blob) = store(backend, bytes, run).await {
+                        self.put(&blob, data);
+                        *block = reference(&blob, &media_type);
                         changed = true;
                     }
-                    None => blocks.push(block.clone()),
                 }
-            }
-            let mut message = message.clone();
-            if let Message::Human { content, .. } = &mut message {
-                *content = blocks;
             }
             result.push(message);
         }
@@ -117,7 +105,7 @@ impl Cache {
         run: Run<'_>,
     ) {
         for message in messages {
-            let Message::Human { content, .. } = message else { continue };
+            let Some(content) = media_blocks(message) else { continue };
             for block in content.iter_mut() {
                 let ContentBlock::Provider { provider, data } = block else { continue };
                 if provider != PROVIDER {
@@ -147,5 +135,16 @@ impl Cache {
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
         self.put(blob, data.clone());
         Some(data)
+    }
+}
+
+/// The blocks of a user message or a tool result, which may hold media.
+fn media_blocks(message: &mut Message) -> Option<&mut Vec<ContentBlock>> {
+    match message {
+        Message::Human { content, .. } => Some(content),
+        Message::Tool(result) if !result.content_blocks.is_empty() => {
+            Some(&mut result.content_blocks)
+        }
+        _ => None,
     }
 }

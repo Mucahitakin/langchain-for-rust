@@ -29,7 +29,10 @@ pub use multi_agent::{
 };
 pub use outcome::{AgentOutcome, Finish};
 pub use router::{Classification, RouteResult, Router, router_classifications, router_results};
-pub use state::{AgentState, AgentUpdate, Counters};
+pub use state::{
+    AgentState, AgentUpdate, Counters, DeltaReducer, PROGRESS_KEY, Reducer, channel_of,
+    register_delta_reducer, register_reducer,
+};
 pub use structured::{
     FALLBACK_MODELS_WITH_STRUCTURED_OUTPUT, ProviderStrategy, ResponseFormat, ResponseSchema,
     StructuredOutputError, ToolStrategy, supports_provider_strategy,

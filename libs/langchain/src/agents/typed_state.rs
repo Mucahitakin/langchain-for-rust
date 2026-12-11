@@ -17,11 +17,10 @@ use serde_json::{Map, Value};
 pub const RESERVED_STATE_KEYS: &[&str] = &[
     "messages",
     "jump_to",
-    super::nodes::TOOL_END_KEY,
     super::structured::RESPONSE_KEY,
-    super::structured::RETRIES_KEY,
     super::multi_agent::KEY,
     super::middleware::MODEL_ROUTE_KEY,
+    super::state::PROGRESS_KEY,
 ];
 
 /// How deeply references to definitions are inlined; deeper ones, which only
@@ -43,6 +42,8 @@ pub struct StateSchema {
     fields: BTreeMap<String, Value>,
     /// Fields left out of the input or output.
     omitted: BTreeMap<String, Omit>,
+    /// Fields that are never saved, Python's `UntrackedValue`.
+    untracked: std::collections::BTreeSet<String>,
 }
 
 /// Where a state field is left out, Python's `OmitFromSchema(input, output)`.
@@ -75,7 +76,7 @@ impl StateSchema {
             .unwrap_or(&empty);
         let fields =
             properties.iter().map(|(name, field)| (name.clone(), inline(field, defs, 0))).collect();
-        Ok(Self { fields, omitted: BTreeMap::new() })
+        Ok(Self { fields, ..Self::default() })
     }
 
     /// Keeps a field private, Python's `PrivateStateAttr`: a run's input
@@ -102,6 +103,23 @@ impl StateSchema {
         self.omit(field, Omit { input: false, output: true })
     }
 
+    /// Never saves a field, Python's `Annotated[T, UntrackedValue]`: its
+    /// channel keeps the last value written during a run, but checkpoints
+    /// leave it out, so it is empty again whenever a run loads one (with
+    /// the next input on a thread, or after an interrupt). Fails at
+    /// [`build`](super::AgentBuilder::build) if the schema has no such
+    /// field.
+    #[must_use]
+    pub fn untracked(mut self, field: &str) -> Self {
+        self.untracked.insert(field.to_owned());
+        self
+    }
+
+    /// Whether a field is never saved; see [`untracked`](Self::untracked).
+    pub fn is_untracked(&self, field: &str) -> bool {
+        self.untracked.contains(field)
+    }
+
     fn omit(mut self, field: &str, omit: Omit) -> Self {
         let entry = self.omitted.entry(field.to_owned()).or_default();
         entry.input |= omit.input;
@@ -126,6 +144,11 @@ impl StateSchema {
 
     /// Fails for a field marked as omitted that the schema does not have.
     fn check_omitted(&self, owner: &str) -> Result<()> {
+        if let Some(field) = self.untracked.iter().find(|field| !self.fields.contains_key(*field)) {
+            return Err(Error::Config(format!(
+                "{owner} marks the state field `{field}` as untracked, but declares no such field"
+            )));
+        }
         match self.omitted.keys().find(|field| !self.fields.contains_key(*field)) {
             Some(field) => Err(Error::Config(format!(
                 "{owner} marks the state field `{field}` as omitted, but declares no such field"
@@ -190,6 +213,9 @@ impl StateSchema {
                 None => {
                     self.fields.insert(name.clone(), schema.clone());
                     owners.insert(name.clone(), owner.to_owned());
+                    if other.untracked.contains(name) {
+                        self.untracked.insert(name.clone());
+                    }
                     if let Some(omit) = other.omitted.get(name) {
                         self.omitted.insert(name.clone(), *omit);
                     }

@@ -123,11 +123,8 @@ async fn nothing_is_cached_without_a_compile_cache() {
     // Python raises `ValueError` without a cache.
     for nodes in [None, Some(&["slow"][..])] {
         let error = graph.clear_cache(nodes).await.unwrap_err();
-        assert!(matches!(error, Error::InvalidInput(_)));
-        assert_eq!(
-            error.to_string(),
-            "invalid input: No cache is set for this graph. Cannot clear cache."
-        );
+        assert!(matches!(error, Error::Value(_)));
+        assert_eq!(error.to_string(), "No cache is set for this graph. Cannot clear cache.");
     }
 }
 
@@ -145,10 +142,14 @@ async fn cached_results_are_marked_in_the_updates_stream() {
                 StreamItem::Event(event) => Some(match event.kind {
                     EventKind::Update(value) => (event.node, value),
                     EventKind::CachedUpdate(value) => (event.node, json!({ "cached": value })),
-                    EventKind::Started => (event.node, json!("started")),
-                    EventKind::Ended => (event.node, json!("ended")),
-                    EventKind::TaskStart(_) => (event.node, json!("debug start")),
-                    EventKind::TaskResult(_) => (event.node, json!("debug result")),
+                    EventKind::TaskStart(_) => (event.node, json!("started")),
+                    EventKind::TaskResult(_) => (event.node, json!("ended")),
+                    EventKind::Debug(debug) if debug.kind == "task" => {
+                        (event.node, json!("debug start"))
+                    }
+                    EventKind::Debug(debug) if debug.kind == "task_result" => {
+                        (event.node, json!("debug result"))
+                    }
                     _ => return None,
                 }),
                 StreamItem::Output(_) => None,
@@ -161,9 +162,9 @@ async fn cached_results_are_marked_in_the_updates_stream() {
         [
             ("slow".to_owned(), json!("started")),
             ("slow".to_owned(), json!("debug start")),
-            ("slow".to_owned(), json!("debug result")),
             ("slow".to_owned(), json!("computed")),
             ("slow".to_owned(), json!("ended")),
+            ("slow".to_owned(), json!("debug result")),
         ]
     );
     // Python: one chunk `{"slow": ..., "__metadata__": {"cached": True}}`;
@@ -255,7 +256,7 @@ async fn a_step_limit_below_one_is_refused_like_python() {
     let (graph, calls) = failing(NodeOptions::new(), || Error::Tool("boom".into()));
     let config = RunConfig::default().with_step_limit(0);
     let error = graph.invoke("in".into(), &config).await.unwrap_err();
-    assert_eq!(error.to_string(), "invalid input: recursion_limit must be at least 1");
+    assert_eq!(error.to_string(), "recursion_limit must be at least 1");
     // Refused before anything runs.
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

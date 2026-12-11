@@ -102,3 +102,31 @@ async fn embeds() {
     check_embeddings(&embeddings, &server, "nomic").await;
     assert_eq!(sent(&server, 0).await["dimensions"], 2);
 }
+
+#[tokio::test]
+async fn prompt_cache_affinity_is_a_default_the_model_can_override() {
+    use langchain_community::chat_models::with_prompt_cache_affinity;
+    let server = serve("/chat/completions", Some(KEY), text_reply("Hi there")).await;
+    let affinity = || Some("abc".to_owned());
+    // Without an affinity nothing is added.
+    model(&server).generate(&ask("Hi")).await.unwrap();
+    // Python's `_apply_prompt_cache_affinity`: body field and header.
+    with_prompt_cache_affinity(affinity(), model(&server).generate(&ask("Hi"))).await.unwrap();
+    // The model's own `prompt_cache_key`, `user`, or header wins.
+    let own_key = model(&server).with_body_field("prompt_cache_key", json!("mine")).unwrap();
+    with_prompt_cache_affinity(affinity(), own_key.generate(&ask("Hi"))).await.unwrap();
+    let own_header = model(&server).with_header("x-session-affinity", "pinned").unwrap();
+    with_prompt_cache_affinity(affinity(), own_header.generate(&ask("Hi"))).await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let header = |n: usize| {
+        requests[n].headers.get("x-session-affinity").map(|v| v.to_str().unwrap().to_owned())
+    };
+    let body = |n: usize| requests[n].body_json::<serde_json::Value>().unwrap();
+    assert!(body(0).get("prompt_cache_key").is_none() && header(0).is_none());
+    assert_eq!(body(1)["prompt_cache_key"], "abc");
+    assert_eq!(header(1).as_deref(), Some("abc"));
+    assert_eq!(body(2)["prompt_cache_key"], "mine");
+    assert!(header(2).is_none());
+    assert!(body(3).get("prompt_cache_key").is_none());
+    assert_eq!(header(3).as_deref(), Some("pinned"));
+}

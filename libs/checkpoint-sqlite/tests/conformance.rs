@@ -7,6 +7,12 @@ use langgraph_checkpoint_sqlite::{SqliteCache, SqliteSaver};
 
 include!("../../checkpoint/tests/common/saver_checks.rs");
 include!("../../checkpoint/tests/common/cache_checks.rs");
+include!("../../checkpoint/tests/common/maintenance_checks.rs");
+
+#[tokio::test]
+async fn copies_deletes_runs_and_prunes() {
+    check_maintenance(&SqliteSaver::in_memory().unwrap(), "").await;
+}
 
 #[tokio::test]
 async fn savers_agree() {

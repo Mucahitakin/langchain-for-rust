@@ -31,7 +31,7 @@ pub use baseten::ChatBaseten;
 #[cfg(feature = "deepinfra")]
 pub use deepinfra::ChatDeepInfra;
 #[cfg(feature = "fireworks")]
-pub use fireworks::ChatFireworks;
+pub use fireworks::{ChatFireworks, with_prompt_cache_affinity};
 #[cfg(feature = "huggingface")]
 pub use huggingface::ChatHuggingFace;
 #[cfg(feature = "ibm")]

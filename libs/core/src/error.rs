@@ -34,6 +34,19 @@ pub enum Error {
     /// Model output could not be parsed into the requested shape.
     #[error("could not parse model output: {0}")]
     Parse(String),
+    /// The structured answer of a reply did not match its schema, Python's
+    /// `StructuredOutputValidationError` (a plain `Exception`, so retried
+    /// where any error is). Its text is the message alone, as `str()` of the
+    /// Python exception. Build it with
+    /// [`Error::structured_output_validation`].
+    #[error("{message}")]
+    StructuredOutputValidation {
+        /// The error message, such as `Failed to parse structured output
+        /// for tool 'Weather': ...`.
+        message: String,
+        /// The reply whose structured answer failed, Python's `ai_message`.
+        ai_message: Box<AiMessage>,
+    },
     /// The provider answered with an error.
     #[error("{provider} returned an error (status {status:?}): {message}")]
     Provider {
@@ -101,6 +114,38 @@ pub enum Error {
         #[source]
         source: Option<Box<Error>>,
     },
+    /// Updates a graph cannot apply, LangGraph's `InvalidUpdateError`: two
+    /// values in one step for a key that takes one, or a node result that is
+    /// not an update. Its text is the message alone, as `str()` of the
+    /// Python exception, with the troubleshooting link when Python adds one.
+    #[error("{0}")]
+    InvalidUpdate(String),
+    /// A value or use a graph refuses, Python's `ValueError` (and the
+    /// `TypeError`, `KeyError` and `RuntimeError` LangGraph raises for
+    /// misuse). Its text is the message alone, as `str()` of the Python
+    /// exception. Never retried.
+    #[error("{0}")]
+    Value(String),
+    /// A node attempt ran out of time, LangGraph's `NodeTimeoutError`, with
+    /// its message. Retried by default, as in Python.
+    #[error("{}", node_timeout_message(node, *elapsed, *kind, *idle_timeout, *run_timeout))]
+    NodeTimeout {
+        /// The node.
+        node: String,
+        /// How long the attempt ran.
+        elapsed: Duration,
+        /// Which limit fired.
+        kind: TimeoutKind,
+        /// The configured idle limit, if any.
+        idle_timeout: Option<Duration>,
+        /// The configured run limit, if any.
+        run_timeout: Option<Duration>,
+    },
+    /// A run stopped early at a step boundary because a drain was requested,
+    /// LangGraph's `GraphDrained`: `Graph drained: {reason}`. Its checkpoint
+    /// is saved, so the run can be continued later. Never retried.
+    #[error("Graph drained: {0}")]
+    Drained(String),
     /// A streamed reply ended without a finish signal, LangChain's
     /// `IncompleteStreamError`. Retrying may succeed.
     #[error("{message}")]
@@ -110,6 +155,61 @@ pub enum Error {
         /// The partial reply assembled before the stream ended, if any.
         raw_message: Option<Box<AiMessage>>,
     },
+    /// In strict resume mode, a resume that does not match the open
+    /// interrupts, LangGraph's `UnknownInterruptError`. Raised before
+    /// anything is written, so the interrupts can still be answered.
+    #[error("{message}")]
+    UnknownInterrupt {
+        /// The error message.
+        message: String,
+        /// `"not_pending"`, `"empty_map"` or `"ambiguous"`.
+        reason: String,
+        /// The interrupts named that are not open (`"not_pending"`).
+        interrupt_ids: Vec<String>,
+        /// The interrupts still waiting for an answer.
+        pending_ids: Vec<String>,
+    },
+}
+
+/// Which limit of a node attempt fired, Python's `NodeTimeoutError.kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TimeoutKind {
+    /// `"idle"`: no progress for the idle limit.
+    Idle,
+    /// `"run"`: the attempt ran for its whole limit.
+    Run,
+}
+
+impl TimeoutKind {
+    /// `"idle"` or `"run"`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Run => "run",
+        }
+    }
+}
+
+/// Python's message of `NodeTimeoutError`.
+fn node_timeout_message(
+    node: &str,
+    elapsed: Duration,
+    kind: TimeoutKind,
+    idle_timeout: Option<Duration>,
+    run_timeout: Option<Duration>,
+) -> String {
+    let elapsed = elapsed.as_secs_f64();
+    match kind {
+        TimeoutKind::Idle => format!(
+            "Node '{node}' exceeded its idle timeout of {:.3}s without making progress \
+             (elapsed: {elapsed:.3}s).",
+            idle_timeout.unwrap_or_default().as_secs_f64()
+        ),
+        TimeoutKind::Run => format!(
+            "Node '{node}' exceeded its run timeout of {:.3}s (elapsed: {elapsed:.3}s).",
+            run_timeout.unwrap_or_default().as_secs_f64()
+        ),
+    }
 }
 
 /// LangChain's error codes, `langchain_core.exceptions.ErrorCode`. Each
@@ -258,6 +358,15 @@ const CONTEXT_OVERFLOW_MARKERS: [&str; 5] = [
 ];
 
 impl Error {
+    /// A [`StructuredOutputValidation`](Self::StructuredOutputValidation),
+    /// Python's `StructuredOutputValidationError(..., ai_message=...)`.
+    pub fn structured_output_validation(message: impl Into<String>, ai_message: AiMessage) -> Self {
+        Self::StructuredOutputValidation {
+            message: message.into(),
+            ai_message: Box::new(ai_message),
+        }
+    }
+
     /// A [`ModelRefusal`](Self::ModelRefusal) with `message`, Python's
     /// `ModelRefusalError(message, raw_message=...)`.
     pub fn model_refusal(message: impl Into<String>, raw_message: Option<AiMessage>) -> Self {
@@ -303,7 +412,7 @@ impl Error {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Provider { retryable, .. } | Self::Transport { retryable, .. } => *retryable,
-            Self::Timeout(_) | Self::IncompleteStream { .. } => true,
+            Self::Timeout(_) | Self::NodeTimeout { .. } | Self::IncompleteStream { .. } => true,
             _ => false,
         }
     }

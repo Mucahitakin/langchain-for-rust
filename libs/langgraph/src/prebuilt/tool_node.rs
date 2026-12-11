@@ -161,8 +161,11 @@ impl fmt::Debug for ToolErrors {
 /// `on_tool_end` or `on_tool_error` for run events, see
 /// [`Context::call_tool`].
 ///
-/// Started with [`Goto::send`](crate::Goto::send) and a [`ToolCall`] as
-/// argument, the node runs only that call, for one task per call.
+/// Added with [`input_node`](Self::input_node) and
+/// [`StateGraph::add_node_with_input`](crate::StateGraph::add_node_with_input),
+/// a task started with [`Goto::send`](crate::Goto::send) and a
+/// [`ToolCallWithContext`] runs only that call, for one task per call, as in
+/// LangGraph, where the argument of a send is the node's whole input.
 ///
 /// Each tool gets a [`ToolRuntime`] with the state, the run's context, a
 /// stream writer, and the node's [`Context`] (see [`ToolRuntimeExt`]). A
@@ -304,11 +307,16 @@ impl ToolNode {
     ) -> Result<Vec<ToolAnswer>> {
         let json =
             Arc::new(serde_json::to_value(state).map_err(|e| Error::InvalidInput(e.to_string()))?);
-        if ctx.task.arg.is_some() {
-            let call: ToolCall = ctx.arg()?;
-            return self.run_blocks(vec![ContentBlock::ToolCall(call)], json, ctx).await;
-        }
-        let Some(Message::Ai(reply)) = state.messages().last() else {
+        self.answer_messages(state.messages(), json, ctx).await
+    }
+
+    async fn answer_messages(
+        &self,
+        messages: &[Message],
+        json: Arc<Value>,
+        ctx: &Context,
+    ) -> Result<Vec<ToolAnswer>> {
+        let Some(Message::Ai(reply)) = messages.last() else {
             return Err(Error::InvalidInput(
                 "the tool node needs a model reply as the last message".into(),
             ));
@@ -423,6 +431,56 @@ impl ToolNode {
         }
     }
 
+    /// The node for
+    /// [`StateGraph::add_node_with_input`](crate::StateGraph::add_node_with_input)
+    /// with input [`Value`], Python's `ToolNode` with its `_parse_input`: a
+    /// [`ToolCallWithContext`] (from a send) runs its call with its state, a
+    /// list of tool calls runs them, a list of messages or the state answers
+    /// the calls of the last message, which must be a model reply. Like
+    /// [`node`](Self::node) otherwise.
+    #[allow(clippy::type_complexity)]
+    pub fn input_node<S: HasMessages>(
+        self,
+    ) -> impl Fn(Value, Context) -> BoxFuture<'static, Result<Command<S::Update>>> + Send + Sync + 'static
+    {
+        let node = Arc::new(self);
+        move |input: Value, ctx: Context| {
+            let node = Arc::clone(&node);
+            Box::pin(async move {
+                let answers = node.answer_input::<S>(input, &ctx).await?;
+                Self::command::<S>(answers)
+            })
+        }
+    }
+
+    async fn answer_input<S: HasMessages>(
+        &self,
+        input: Value,
+        ctx: &Context,
+    ) -> Result<Vec<ToolAnswer>> {
+        if input.get("__type").and_then(Value::as_str) == Some(TOOL_CALL_WITH_CONTEXT) {
+            let input = ToolCallWithContext::deserialize(input)
+                .map_err(|e| Error::InvalidInput(e.to_string()))?;
+            let blocks = vec![ContentBlock::ToolCall(input.tool_call)];
+            return self.run_blocks(blocks, Arc::new(input.state), ctx).await;
+        }
+        if let Value::Array(items) = &input {
+            let json = Arc::new(input.clone());
+            if items.last().and_then(|item| item.get("type")).and_then(Value::as_str)
+                == Some("tool_call")
+            {
+                let blocks = Vec::<ContentBlock>::deserialize(&input)
+                    .map_err(|e| Error::InvalidInput(e.to_string()))?;
+                return self.run_blocks(blocks, json, ctx).await;
+            }
+            let messages = Vec::<Message>::deserialize(&input)
+                .map_err(|e| Error::InvalidInput(e.to_string()))?;
+            return self.answer_messages(&messages, json, ctx).await;
+        }
+        let state = S::deserialize(&input).map_err(|e| Error::InvalidInput(e.to_string()))?;
+        self.answer_messages(state.messages(), Arc::new(input), ctx).await
+    }
+
     /// The node for [`StateGraph::add_node`](crate::StateGraph::add_node),
     /// which appends the answers to the conversation, applies the changes the
     /// tools asked for, and runs the nodes they asked for; see
@@ -443,6 +501,28 @@ impl ToolNode {
     }
 }
 
+const TOOL_CALL_WITH_CONTEXT: &str = "tool_call_with_context";
+
+/// A tool call sent to a [`ToolNode`] with the state its tool sees, Python's
+/// `ToolCallWithContext`; see [`ToolNode::input_node`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ToolCallWithContext {
+    #[serde(rename = "__type")]
+    kind: String,
+    /// The call.
+    pub tool_call: ToolCall,
+    /// The state, as JSON.
+    pub state: Value,
+}
+
+impl ToolCallWithContext {
+    /// The call with the state.
+    pub fn new(tool_call: ToolCall, state: &impl serde::Serialize) -> Result<Self> {
+        let state = serde_json::to_value(state).map_err(|e| Error::InvalidInput(e.to_string()))?;
+        Ok(Self { kind: TOOL_CALL_WITH_CONTEXT.to_owned(), tool_call, state })
+    }
+}
+
 fn to_json(message: &Message) -> Result<Value> {
     serde_json::to_value(message).map_err(|e| Error::InvalidInput(e.to_string()))
 }
@@ -456,6 +536,9 @@ fn python_repr(error: &Error) -> String {
             ("ValueError", text.clone())
         }
         Error::Parse(text) => ("OutputParserException", text.clone()),
+        Error::StructuredOutputValidation { message, .. } => {
+            ("StructuredOutputValidationError", message.clone())
+        }
         other => match other.model_error_kind() {
             Some(kind) => (kind.python_name(), other.to_string()),
             None => ("Exception", other.to_string()),

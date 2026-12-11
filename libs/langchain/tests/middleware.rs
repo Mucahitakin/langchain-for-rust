@@ -13,7 +13,7 @@ use langchain::testing::FakeChatModel;
 use langchain::tools::FnTool;
 use langchain::utils::{OutputSchema, RetryPolicy};
 use langchain::*;
-use langgraph::{Context, EventKind, RunConfig, StreamItem, StreamMode};
+use langgraph::{Context, EventKind, RunConfig, StreamItem, StreamMessage, StreamMode};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -836,6 +836,18 @@ async fn keeps_a_todo_list() {
 
 #[tokio::test]
 async fn tools_can_change_different_fields_at_the_same_time() {
+    // As in Python, a key written by parallel tools needs a reducer.
+    langchain::agents::register_reducer("map", |left, right| {
+        let mut map = left.and_then(|left| left.as_object().cloned()).unwrap_or_default();
+        for (key, value) in right.as_object().cloned().unwrap_or_default() {
+            if value.is_null() {
+                map.remove(&key);
+            } else {
+                map.insert(key, value);
+            }
+        }
+        Value::Object(map)
+    });
     let put = |args: Text, runtime: ToolRuntime| async move {
         let value = if args.text == "x" { Value::Null } else { json!(runtime.call_id) };
         let update = AgentUpdate::default().with_data("map", json!({ args.text: value }));
@@ -867,7 +879,8 @@ async fn streams_and_parses_structured_answers() {
     while let Some(item) = stream.next().await {
         match item.unwrap() {
             StreamItem::Event(event) => {
-                if let EventKind::Message(chunk) = event.kind {
+                if let EventKind::Message { message: StreamMessage::Chunk(chunk), .. } = event.kind
+                {
                     text.push_str(&chunk.text());
                 }
             }
@@ -911,7 +924,9 @@ async fn one_stream_reports_nodes_tools_and_tokens() {
                 EventKind::ToolEnded(result) => {
                     seen.push(format!("end {} {}", result.name, result.content))
                 }
-                EventKind::Message(chunk) if !chunk.text().is_empty() => {
+                EventKind::Message { message: StreamMessage::Chunk(chunk), .. }
+                    if !chunk.text().is_empty() =>
+                {
                     seen.push(format!("token {}", chunk.text()))
                 }
                 _ => {}

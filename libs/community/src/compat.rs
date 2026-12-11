@@ -44,7 +44,6 @@ macro_rules! openai_chat_model {
 #[cfg(any(
     feature = "baseten",
     feature = "deepinfra",
-    feature = "fireworks",
     feature = "huggingface",
     feature = "ibm",
     feature = "llamacpp",
@@ -154,7 +153,6 @@ pub(crate) fn no_profile(_model: &str) -> Option<langchain_core::language_models
 #[cfg(any(
     feature = "baseten",
     feature = "deepinfra",
-    feature = "fireworks",
     feature = "huggingface",
     feature = "ibm",
     feature = "llamacpp",

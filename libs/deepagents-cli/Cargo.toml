@@ -1,0 +1,134 @@
+[package]
+name = "deepagents-cli"
+description = "Deep Agents Code (`dcode`): the Deep Agents command line, Python's deepagents-code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dcode"
+path = "src/bin/dcode.rs"
+
+[[bin]]
+name = "deepagents-code"
+path = "src/bin/deepagents-code.rs"
+
+[dependencies]
+async-trait.workspace = true
+# Local timestamps of the thread list (MIT OR Apache-2.0).
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# The terminal width (MIT).
+crossterm = "0.29"
+# The `js_eval` interpreter, Python's `langchain_quickjs`.
+deepagents = { path = "../deepagents", features = ["code-interpreter"] }
+deepagents-acp = { path = "../deepagents-acp" }
+futures.workspace = true
+# `fetch_url`: the HTML tokenizer under the `html.parser`-style tree that
+# `markdownify` reads (MIT OR Apache-2.0).
+html5ever = "0.40"
+# `fetch_url`: the non-canonical HTTP reason phrase (MIT).
+# `fetch_url`: IDNA host encoding, as `idna` does in Python (MIT OR Apache-2.0).
+idna = "1"
+# The `--sandbox` providers, Python's built-in sandbox registry.
+langchain-agentcore-codeinterpreter = { path = "../partners/agentcore" }
+langchain-daytona = { path = "../partners/daytona" }
+langchain-modal = { path = "../partners/modal" }
+langchain-nvidia-openshell = { path = "../partners/openshell" }
+langchain-runloop = { path = "../partners/runloop" }
+langchain-vercel-sandbox = { path = "../partners/vercel" }
+langchain = { workspace = true, features = [
+    "anthropic",
+    "cohere",
+    "deepseek",
+    "google-genai",
+    "groq",
+    "mistralai",
+    "ollama",
+    "openai",
+    "openrouter",
+    "xai",
+] }
+langchain-core.workspace = true
+langchain-http.workspace = true
+langgraph.workspace = true
+langgraph-checkpoint-sqlite.workspace = true
+# `fetch_url`: no proxies, DNS pinned to the validated addresses, a cookie jar
+# shared by the redirect hops as in a `requests.Session`.
+reqwest = { workspace = true, features = ["cookies"] }
+# Markdown of the TUI transcript, Python's Textual `Markdown` (MIT).
+pulldown-cmark = { version = "0.13", default-features = false }
+# The full-screen interactive TUI, Python's Textual app (MIT).
+ratatui = "0.30"
+# Cell widths of the TUI (MIT OR Apache-2.0).
+unicode-width = "0.2"
+# The approval URL check: Python's `unicodedata.category` (Apache-2.0)
+# and `unicodedata.name` (MIT OR Apache-2.0).
+unicode-general-category = "1"
+unicode_names2 = "2"
+# Code highlighting of the TUI, Python's Pygments through Rich/Textual (MIT).
+syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+# The same SQLite as the checkpointer: the thread list reads its tables, as
+# Python does (MIT).
+rusqlite = { version = "0.43", features = ["bundled"] }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+# `fetch_url`: TLS failures reported as Python's `ssl` reports them
+# (Apache-2.0 OR ISC OR MIT, already in the dependency tree).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+# `fetch_url`: the platform trust store, as reqwest's `rustls` feature uses
+# it, and TLS over tokio (both MIT OR Apache-2.0, already in the tree).
+rustls-platform-verifier = "0.7"
+tokio-rustls = { version = "0.26", default-features = false }
+# `fetch_url` warnings, Python's `logger.warning`.
+tracing.workspace = true
+# `config.toml` (MIT OR Apache-2.0).
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
+# Thread identifiers are UUID7, as in Python (MIT OR Apache-2.0).
+# `fetch_url`: NFKC check of `urlparse` (MIT OR Apache-2.0).
+unicode-normalization = "0.1"
+url.workspace = true
+uuid = { version = "1", features = ["v4", "v7"] }
+# MCP: tools of MCP servers, Python's `langchain-mcp-adapters`.
+langchain-mcp-adapters = { path = "../mcp-adapters" }
+# MCP: `${VAR}` interpolation and config checks, Python's `re` (MIT OR Apache-2.0).
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
+# MCP: token file names, approval fingerprints, PKCE; ripgrep checksums (MIT OR Apache-2.0).
+sha2 = "0.11"
+# MCP OAuth: PKCE and HTTP Basic client authentication (MIT OR Apache-2.0).
+base64 = "0.22"
+# MCP OAuth: PKCE verifiers, state and loopback ports, Python's `secrets` (MIT OR Apache-2.0).
+getrandom = "0.3"
+# Canonical paths without Windows' `\\?\` prefix, as Python's `Path.resolve` (CC0-1.0 OR MIT OR Apache-2.0).
+dunce = "1"
+# `dcode tools install`: the Windows ripgrep archive (MIT).
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
+# `dcode tools install`: the `.tar.gz` ripgrep archives (MIT OR Apache-2.0).
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+
+# Skills: the order of `metadata` keys in SKILL.md frontmatter, as PyYAML keeps it (MIT OR Apache-2.0).
+yaml-rust2 = { version = "0.10", default-features = false }
+
+# Hooks: matchers as Python `re` patterns, with lookaround (MIT).
+fancy-regex = { version = "0.19", default-features = false, features = ["std", "unicode", "perf"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Managed policy location from the registry (MIT OR Apache-2.0).
+windows-registry = "0.6"
+# Python's `os.stat` `st_dev`/`st_ino` on Windows: volume serial number and
+# file index from `GetFileInformationByHandle` (Unlicense OR MIT).
+winapi-util = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+# `dcode doctor`: `os.access(W_OK | X_OK)` without unsafe code (Apache-2.0 OR MIT).
+# Offload storage: `os.getuid()` for the temp directory suffix and owner check.
+rustix = { version = "1", features = ["fs", "process"] }

@@ -143,6 +143,17 @@ impl ChatOpenAi {
         Ok(self)
     }
 
+    /// The body field set with [`with_body_field`](Self::with_body_field).
+    pub fn body_field(&self, name: &str) -> Option<&Value> {
+        self.extra.get(name)
+    }
+
+    /// Whether a header with this name (any case) is sent with every request,
+    /// such as one set with [`with_header`](Self::with_header).
+    pub fn has_header(&self, name: &str) -> bool {
+        self.http.has_header(name)
+    }
+
     /// Sends a body field with every request, for server options this crate
     /// does not model, such as `top_p` (LangChain's `model_kwargs`). Fields
     /// the crate sets itself (`model`, `messages`, `tools`, `max_tokens`,

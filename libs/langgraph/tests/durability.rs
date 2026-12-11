@@ -11,9 +11,10 @@ use futures::StreamExt;
 use langchain_core::messages::{ToolCall, ToolMessage};
 use langchain_core::{Error, Result};
 use langgraph::checkpoint::{ChannelVersions, Checkpoint, CheckpointTuple, Source};
+use langgraph::runtime::DebugPayload;
 use langgraph::*;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Log(Vec<String>);
@@ -214,7 +215,8 @@ async fn failures_are_saved_and_continued_in_every_mode() {
                 .unwrap();
         assert!(graph.invoke("in".into(), &thread(mode)).await.is_err());
         let state = graph.get_state(&thread(mode)).await.unwrap().unwrap();
-        assert_eq!((state.state.0.len(), state.errors.len()), (1, 1), "{mode:?}");
+        // Python's live state includes the finished sibling.
+        assert_eq!((state.state.0.len(), state.errors.len()), (2, 1), "{mode:?}");
         broken.store(false, Ordering::SeqCst);
         let done = graph.run(Input::Continue, &thread(mode)).await.unwrap();
         // Writes apply in task order, by node name, as in Python.
@@ -262,26 +264,19 @@ async fn nested_graphs_write_through_the_same_writer() {
 }
 
 fn describe(event: &Event) -> String {
-    match &event.kind {
-        EventKind::Checkpoint(checkpoint) => {
-            let next: Vec<&str> = checkpoint.next.iter().map(|task| task.node.as_str()).collect();
-            format!(
-                "checkpoint {} {:?} {} next {next:?}",
-                checkpoint.step, checkpoint.source, checkpoint.state
-            )
-        }
-        EventKind::TaskStart(task) => format!("start {} {} {:?}", event.node, task.step, task.arg),
-        EventKind::TaskResult(result) => format!(
-            "result {} {} {:?} {:?} {}",
-            event.node,
-            result.step,
-            result.result.as_ref().map(|value| value["update"].clone()),
-            result.error,
-            result.interrupts.len()
+    let EventKind::Debug(debug) = &event.kind else { panic!("unexpected {event:?}") };
+    let payload = &debug.payload;
+    match debug.kind.as_str() {
+        "checkpoint" => format!(
+            "checkpoint {} {} {} next {}",
+            debug.step, payload["metadata"]["source"], payload["values"], payload["next"]
         ),
-        // Sent whatever the modes.
-        EventKind::Interrupt(open) => format!("interrupt {}", open.node),
-        other => panic!("unexpected {other:?}"),
+        "task" => format!("task {} {} {}", payload["name"], debug.step, payload["input"]),
+        "task_result" => format!(
+            "result {} {} {} {} {}",
+            payload["name"], debug.step, payload["result"], payload["error"], payload["interrupts"]
+        ),
+        other => panic!("unexpected {other}"),
     }
 }
 
@@ -289,7 +284,7 @@ fn describe(event: &Event) -> String {
 async fn debug_mode_reports_checkpoints_and_tasks() {
     let graph = StateGraph::<Log>::new()
         .add_node("a", |_, _| async { Ok(Command::goto(Goto::send("b", 5)?)) })
-        .add_node("b", |_, ctx: Context| async move { Ok(format!("b{}", ctx.arg::<u32>()?)) })
+        .add_node_with_input("b", |n: u32, _| async move { Ok(format!("b{n}")) })
         .add_node("ask", |_, ctx: Context| async move { ctx.interrupt::<String>("?") })
         .add_edge(START, "a")
         .add_edge("b", "ask")
@@ -299,42 +294,62 @@ async fn debug_mode_reports_checkpoints_and_tasks() {
     let items: Vec<_> =
         graph.stream(Input::New("in".into()), config.clone(), &[StreamMode::Debug]).collect().await;
     let mut events = Vec::new();
-    let mut checkpoints = Vec::new();
-    let mut started = Vec::new();
+    let mut payloads = Vec::new();
     for item in items {
         match item.unwrap() {
             StreamItem::Event(event) => {
-                match &event.kind {
-                    EventKind::Checkpoint(checkpoint) => checkpoints.push(checkpoint.clone()),
-                    EventKind::TaskStart(task) => started.push(task.task_id.clone()),
-                    _ => {}
-                }
+                let EventKind::Debug(debug) = &event.kind else { panic!("{event:?}") };
+                payloads.push(debug.clone());
                 events.push(describe(&event));
             }
             StreamItem::Output(output) => assert!(matches!(output.status, Status::Interrupted(_))),
         }
     }
+    // Python's `test_debug_retry`/`map_debug_*` shapes: checkpoints at the
+    // step they were saved, tasks at the step they run in.
     assert_eq!(
-        events,
+        events[..9],
         [
-            r#"checkpoint -1 Input [] next ["__start__"]"#,
-            r#"checkpoint 0 Loop ["in"] next ["a"]"#,
-            "start a 1 None",
-            "result a 1 Some(Null) None 0",
-            r#"checkpoint 1 Loop ["in"] next ["b"]"#,
-            "start b 2 Some(Number(5))",
-            r#"result b 2 Some(String("b5")) None 0"#,
-            r#"checkpoint 2 Loop ["in","b5"] next ["ask"]"#,
-            "start ask 3 None",
-            "result ask 3 None None 1",
-            "interrupt ask",
+            r#"checkpoint -1 "input" [] next ["__start__"]"#,
+            r#"checkpoint 0 "loop" ["in"] next ["a"]"#,
+            r#"task "a" 1 ["in"]"#,
+            r#"result "a" 1 {} null []"#,
+            r#"checkpoint 1 "loop" ["in"] next ["b"]"#,
+            r#"task "b" 2 5"#,
+            r#"result "b" 2 {"__root__":"b5"} null []"#,
+            r#"checkpoint 2 "loop" ["in","b5"] next ["ask"]"#,
+            r#"task "ask" 3 ["in","b5"]"#,
         ]
     );
+    // Python reports the questions of an interrupted task as its result.
+    assert!(
+        events[9].starts_with(r#"result "ask" 3 {} null [{"value":"?","id":"#),
+        "{}",
+        events[9]
+    );
+    assert!(events[9].ends_with(r#""response_schema":null}]"#));
+    let checkpoints: Vec<&DebugPayload> =
+        payloads.iter().filter(|debug| debug.kind == "checkpoint").map(|d| &**d).collect();
+    let configurable = |debug: &DebugPayload, key: &str| {
+        debug.payload["config"]["configurable"][key].as_str().map(str::to_owned)
+    };
     // Identifiers tie tasks to the checkpoints that scheduled them.
-    assert_eq!(checkpoints[2].parent_id.as_ref(), Some(&checkpoints[1].checkpoint_id));
-    assert_eq!(started[1], checkpoints[2].next[0].id);
+    assert_eq!(
+        checkpoints[2].payload["parent_config"]["configurable"]["checkpoint_id"],
+        checkpoints[1].payload["config"]["configurable"]["checkpoint_id"]
+    );
+    assert_eq!(configurable(checkpoints[0], "thread_id"), Some("t".to_owned()));
+    assert_eq!(configurable(checkpoints[0], "checkpoint_ns"), Some(String::new()));
+    assert_eq!(checkpoints[0].payload["parent_config"], Value::Null);
+    let tasks = &checkpoints[2].payload["tasks"];
+    assert_eq!(tasks[0]["name"], "b");
+    assert_eq!(tasks[0]["interrupts"], json!([]));
+    assert_eq!(tasks[0]["state"], Value::Null);
+    let started = payloads.iter().filter(|debug| debug.kind == "task").nth(1).unwrap();
+    assert_eq!(started.payload["id"], tasks[0]["id"]);
+    assert_eq!(started.payload["triggers"], json!(["__pregel_push"]));
     let latest = graph.get_state(&config).await.unwrap().unwrap();
-    assert_eq!(latest.checkpoint_id, checkpoints[3].checkpoint_id);
+    assert_eq!(Some(latest.checkpoint_id), configurable(checkpoints[3], "checkpoint_id"));
 
     // Failures carry the error.
     let broken = StateGraph::<Log>::new()
@@ -350,7 +365,7 @@ async fn debug_mode_reports_checkpoints_and_tasks() {
         Ok(StreamItem::Event(event)) => Some(describe(event)),
         _ => None,
     });
-    assert_eq!(last.unwrap(), r#"result broken 1 None Some("tool error: down") 0"#);
+    assert_eq!(last.unwrap(), r#"result "broken" 1 {} "tool error: down" []"#);
     assert!(items.last().unwrap().is_err());
 }
 

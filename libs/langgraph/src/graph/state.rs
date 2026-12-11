@@ -14,7 +14,41 @@ pub trait State: Clone + Default + Serialize + DeserializeOwned + Send + Sync + 
 
     /// Merges a change into the state. This decides whether parallel nodes
     /// overwrite each other, append, or conflict. An error ends the run.
-    fn apply(&mut self, update: Self::Update) -> Result<()>;
+    ///
+    /// A state with a [`schema`](Self::schema) need not implement it: a run
+    /// merges the updates of a step through the channels of its keys, as
+    /// Python does, and this default applies one update the same way.
+    fn apply(&mut self, update: Self::Update) -> Result<()> {
+        let Some(schema) = super::schema::Resolved::of::<Self>()? else {
+            return Err(langchain_core::Error::Config(
+                "a state must implement `State::apply` or `State::schema`".into(),
+            ));
+        };
+        let saved = match crate::runtime::to_json(&*self)? {
+            serde_json::Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        let mut channels = schema.restore(&saved)?;
+        for (key, channel) in &mut channels {
+            // Values that are not saved still count.
+            if channel.is_untracked()
+                && let Some(value) = saved.get(key)
+            {
+                channel.update(vec![value.clone()])?;
+            }
+        }
+        schema.apply(&mut channels, vec![crate::runtime::to_json(&update)?], None)?;
+        *self = schema.view(&channels, None)?;
+        Ok(())
+    }
+
+    /// The channels of the state's keys, Python's `Annotated` state schema:
+    /// `None` (the default) when [`apply`](Self::apply) merges updates
+    /// itself. With a schema, the updates of a step are merged key by key as
+    /// in Python: see [`StateSchema`](super::StateSchema).
+    fn schema() -> Option<super::StateSchema> {
+        None
+    }
 }
 
 /// A change to one field of an update: merged by the field's reducer, or

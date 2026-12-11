@@ -15,11 +15,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// First line of every feedback message the grader adds to the conversation,
-/// Python's `lc_source="rubric_grader"`. Frontends can use it to show the
-/// feedback apart from what the user wrote; see
+/// Tag on the revision messages this middleware adds, Python's
+/// `RUBRIC_GRADER_MESSAGE_SOURCE`. The message is a user message with
+/// `name="rubric_grader"` and `additional_kwargs["lc_source"]="rubric_grader"`,
+/// so frontends can tell it apart from what the user wrote; see
 /// [`RubricMiddleware::is_feedback`].
-pub const RUBRIC_FEEDBACK_MARKER: &str = "[rubric_grader]";
+pub const RUBRIC_GRADER_MESSAGE_SOURCE: &str = "rubric_grader";
 
 /// Name of the grader's structured answer.
 const VERDICT: &str = "GraderResponse";
@@ -87,6 +88,9 @@ pub enum RubricResult {
     Failed,
     /// The grader could not be run or gave no usable verdict.
     GraderError,
+    /// The grader still wanted revisions on the last allowed pass. Python
+    /// records this instead of `needs_revision` on that pass.
+    MaxIterationsReached,
 }
 
 /// The verdict on one criterion.
@@ -108,9 +112,8 @@ pub struct RubricEvaluation {
     pub grading_run_id: String,
     /// Index of the pass in its grading run, from 0.
     pub iteration: u32,
-    /// The verdict. The last pass before the cap still says
-    /// [`NeedsRevision`](RubricResult::NeedsRevision); the cap shows in
-    /// [`RubricState::status`].
+    /// The verdict. A `needs_revision` on the last allowed pass is recorded
+    /// as [`MaxIterationsReached`](RubricResult::MaxIterationsReached).
     pub result: RubricResult,
     /// Short summary; for grader errors, the error.
     pub explanation: String,
@@ -211,8 +214,8 @@ type Configure = dyn Fn(AgentBuilder) -> AgentBuilder + Send + Sync;
 /// [`RubricInput`]); without one nothing happens. When a run ends, the
 /// grader, a small agent of its own with the given model, tools, and a
 /// structured answer, reads the conversation and judges every criterion. On
-/// `needs_revision` the feedback is added as a user message starting with
-/// [`RUBRIC_FEEDBACK_MARKER`] and the model is called again, until the grader
+/// `needs_revision` the feedback is added as a user message tagged with
+/// [`RUBRIC_GRADER_MESSAGE_SOURCE`] and the model is called again, until the grader
 /// is satisfied or [`max_iterations`](Self::with_max_iterations) passes were
 /// used; then the last answer stands and the status says
 /// `max_iterations_reached`. Each revision counts towards the agent's turn
@@ -367,15 +370,12 @@ impl RubricMiddleware {
         self
     }
 
-    /// Whether a message is feedback this middleware added.
+    /// Whether a message is feedback this middleware added: a user message
+    /// whose `additional_kwargs["lc_source"]` is
+    /// [`RUBRIC_GRADER_MESSAGE_SOURCE`], Python's check.
     pub fn is_feedback(message: &Message) -> bool {
-        match message {
-            Message::Human { content, .. } => matches!(
-                content.first(),
-                Some(ContentBlock::Text { text, .. }) if text.starts_with(RUBRIC_FEEDBACK_MARKER)
-            ),
-            _ => false,
-        }
+        matches!(message, Message::Human { .. })
+            && super::notification_source(message) == Some(RUBRIC_GRADER_MESSAGE_SOURCE)
     }
 
     fn grader(&self) -> Result<&Agent> {
@@ -419,8 +419,8 @@ impl RubricMiddleware {
         let mut input = Agent::new_run(vec![Message::human(prompt)]);
         input.merge(AgentUpdate { messages: Vec::new(), ..extra.clone() });
         let state = context.invoke(grader.graph(), name, input).await?;
-        if state.finish != Some(Finish::Completed) {
-            let finish = state.finish.unwrap_or(Finish::Stopped);
+        if state.finished() != Finish::Completed {
+            let finish = state.finished();
             return Err(Error::Parse(format!("the grader did not finish ({finish:?})")));
         }
         let parsed = match state.structured_response() {
@@ -560,7 +560,15 @@ impl Middleware for RubricMiddleware {
                 evaluation_of(response, covered, run_id.clone(), iteration)
             }
         };
+        let mut evaluation = evaluation;
         current.iterations += 1;
+        if evaluation.result == RubricResult::NeedsRevision
+            && current.iterations >= self.max_iterations
+        {
+            // As in Python: emit and keep the terminal result, not a
+            // `needs_revision` the middleware will not loop on.
+            evaluation.result = RubricResult::MaxIterationsReached;
+        }
         context.emit(json!({
             "type": "rubric_evaluation_end",
             "grading_run_id": run_id,
@@ -568,6 +576,7 @@ impl Middleware for RubricMiddleware {
             "result": evaluation.result,
             "explanation": evaluation.explanation,
             "criteria": evaluation.criteria,
+            "unverified": evaluation.unverified,
         }))?;
         self.report(&evaluation);
 
@@ -575,9 +584,7 @@ impl Middleware for RubricMiddleware {
             RubricResult::Satisfied => RubricStatus::Satisfied,
             RubricResult::Failed => RubricStatus::Failed,
             RubricResult::GraderError => RubricStatus::GraderError,
-            RubricResult::NeedsRevision if current.iterations >= self.max_iterations => {
-                RubricStatus::MaxIterationsReached
-            }
+            RubricResult::MaxIterationsReached => RubricStatus::MaxIterationsReached,
             RubricResult::NeedsRevision => RubricStatus::NeedsRevision,
         };
         current.status = Some(status);
@@ -588,7 +595,12 @@ impl Middleware for RubricMiddleware {
             return Ok(hook);
         }
         let mut hook = hook;
-        hook.update.messages.push(Message::human(feedback));
+        let message = Message::human(feedback).with_name(RUBRIC_GRADER_MESSAGE_SOURCE);
+        hook.update.messages.push(super::add_notification_metadata(
+            message,
+            RUBRIC_GRADER_MESSAGE_SOURCE,
+            None,
+        ));
         // Also after a limit, as in Deep Agents: the limit ends the run again
         // and the grader runs again, until `max_iterations`.
         hook.jump = Some(Jump::Model);
@@ -665,54 +677,64 @@ fn evaluation_of(
     }
 }
 
-/// The message that sends the agent back to work.
+/// The message that sends the agent back to work, Python's `_revision_prompt`.
 fn feedback(evaluation: &RubricEvaluation) -> String {
-    let mut text = format!("{RUBRIC_FEEDBACK_MARKER}\n");
-    if evaluation.unverified {
-        text.push_str(
-            "A grader could not confirm that your work meets every criterion of the rubric, so \
-             it has to be checked again before we can finish.\n",
+    let unverified = evaluation.unverified;
+    let mut lines: Vec<String> = Vec::new();
+    if unverified {
+        lines.push(
+            "A grader reviewed your work but could not verify every criterion in the rubric, so \
+             the work cannot be accepted yet. This is a gap in verification, not a list of \
+             confirmed defects."
+                .into(),
         );
     } else {
-        text.push_str(
+        lines.push(
             "A grader reviewed your work against the rubric and asked for revisions before we \
-             can finish.\n",
+             can finish."
+                .into(),
         );
     }
-    let explanation = evaluation.explanation.trim();
-    if !explanation.is_empty() {
-        let _ = write!(text, "\nGrader feedback: {explanation}\n");
+    if !evaluation.explanation.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("Grader feedback: {}", evaluation.explanation.trim()));
     }
     let failing: Vec<&CriterionResult> = evaluation.criteria.iter().filter(|c| !c.passed).collect();
-    if !failing.is_empty() {
-        text.push_str("\nFailing criteria:\n");
-        for criterion in failing {
-            let gap = criterion.gap.as_deref().map(str::trim).filter(|gap| !gap.is_empty());
-            let _ = match gap {
-                Some(gap) => writeln!(text, "- {}: {gap}", criterion.name),
-                None => writeln!(text, "- {}", criterion.name),
-            };
-        }
-    }
-    if evaluation.unverified {
-        text.push_str(
-            "\nRe-verify every criterion of the rubric, fix what falls short, and give your final \
-             answer again.",
-        );
-        return text;
-    }
     let passing: Vec<&CriterionResult> = evaluation.criteria.iter().filter(|c| c.passed).collect();
-    if !passing.is_empty() {
-        text.push_str("\nPassing criteria (do not regress):\n");
-        for criterion in passing {
-            let _ = writeln!(text, "- {}", criterion.name);
+    if !failing.is_empty() {
+        lines.push(String::new());
+        lines.push("Criteria that still need work:".into());
+        for criterion in failing {
+            let gap = criterion.gap.as_deref().unwrap_or_default().trim();
+            if gap.is_empty() {
+                lines.push(format!("- {} (no specific feedback provided)", criterion.name));
+            } else {
+                lines.push(format!("- {}: {gap}", criterion.name));
+            }
         }
     }
-    text.push_str(
-        "\nAddress every failing criterion without breaking the passing ones, then give your \
-         final answer again.",
-    );
-    text
+    // Suppressed when unverified: the pass list came from the accounting the
+    // middleware just rejected.
+    if !passing.is_empty() && !unverified {
+        lines.push(String::new());
+        lines.push("Criteria already satisfied -- do not regress these:".into());
+        lines.extend(passing.iter().map(|criterion| format!("- {}", criterion.name)));
+    }
+    lines.push(String::new());
+    if unverified {
+        lines.push(
+            "Re-verify your work against every criterion in the rubric and state the evidence \
+             for each. Do not change anything that is already correct."
+                .into(),
+        );
+    } else {
+        lines.push(
+            "Address every failing criterion without regressing any criterion that already \
+             passes, then respond when you believe the rubric is satisfied."
+                .into(),
+        );
+    }
+    lines.join("\n")
 }
 
 /// What the grader is asked, with the parts in tags it cannot guess.
@@ -766,9 +788,6 @@ fn transcript(messages: &[Message]) -> String {
 fn render(message: &Message) -> String {
     let (label, blocks, text) = match message {
         Message::System { content, .. } => ("system".to_owned(), None, content.clone()),
-        Message::Human { content, .. } if RubricMiddleware::is_feedback(message) => {
-            ("rubric_grader".to_owned(), Some(content.as_slice()), String::new())
-        }
         Message::Human { content, .. } => {
             ("user".to_owned(), Some(content.as_slice()), String::new())
         }

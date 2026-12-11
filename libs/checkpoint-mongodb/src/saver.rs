@@ -9,9 +9,11 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use langchain_core::{Error, Result, SecretString};
 use langgraph_checkpoint::checkpoint::legacy;
+use langgraph_checkpoint::checkpoint::maintenance::{self, Stored};
 use langgraph_checkpoint::{
     ChannelVersions, Checkpoint, CheckpointConfig, CheckpointMetadata, CheckpointSaver,
-    CheckpointTuple, JsonPlusSerializer, ListOptions, PendingWrite, Serializer, write_index,
+    CheckpointTuple, JsonPlusSerializer, ListOptions, PendingWrite, PruneStrategy, Serializer,
+    TASKS, write_index,
 };
 use mongodb::bson::spec::BinarySubtype;
 use mongodb::bson::{Binary, Bson, DateTime, Document, doc};
@@ -611,6 +613,156 @@ impl CheckpointSaver for MongoDBSaver {
                 .delete_many(doc! {"thread_id": thread_id})
                 .await
                 .map_err(|e| self.error(e))?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the checkpoints whose metadata has one of `run_ids` as
+    /// `run_id`, in every thread and namespace, with their writes.
+    async fn delete_for_runs(&self, run_ids: &[String]) -> Result<()> {
+        for run in run_ids {
+            let filter = Map::from_iter([("run_id".to_owned(), Value::String(run.clone()))]);
+            let options = ListOptions { filter: Some(filter), ..ListOptions::default() };
+            for tuple in self.list(None, &options).await? {
+                self.delete_checkpoint(&tuple.config).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies every checkpoint and write of a thread, in all namespaces, to
+    /// another thread, replacing documents the target has with the same
+    /// keys. A source without checkpoints copies nothing.
+    async fn copy_thread(&self, source_thread_id: &str, target_thread_id: &str) -> Result<()> {
+        check_key(target_thread_id)?;
+        let keys: [(&Collection<Document>, &[&str]); 2] = [
+            (&self.checkpoints, &["checkpoint_ns", "checkpoint_id"]),
+            (&self.writes, &["checkpoint_ns", "checkpoint_id", "task_id", "idx"]),
+        ];
+        for (collection, key) in keys {
+            let mut cursor = collection
+                .find(doc! {"thread_id": source_thread_id})
+                .await
+                .map_err(|e| self.error(e))?;
+            while let Some(mut document) = cursor.try_next().await.map_err(|e| self.error(e))? {
+                document.remove("_id");
+                document.insert("thread_id", target_thread_id);
+                let mut filter = doc! {"thread_id": target_thread_id};
+                for field in key {
+                    if let Some(value) = document.get(*field) {
+                        filter.insert(*field, value.clone());
+                    }
+                }
+                collection
+                    .replace_one(filter, document)
+                    .upsert(true)
+                    .await
+                    .map_err(|e| self.error(e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Python `PostgresSaver.prune`'s strategies: [`PruneStrategy::Delete`]
+    /// deletes the threads; [`PruneStrategy::KeepLatest`] keeps the latest
+    /// checkpoint of each namespace (see [`maintenance::keep_latest`]) with
+    /// its writes, unsets the parent of a kept checkpoint whose parent goes,
+    /// and refuses, pruning nothing, if a thread uses a `DeltaChannel`.
+    async fn prune(&self, thread_ids: &[String], strategy: PruneStrategy) -> Result<()> {
+        if thread_ids.is_empty() {
+            return Ok(());
+        }
+        if strategy == PruneStrategy::Delete {
+            for collection in [&self.checkpoints, &self.writes] {
+                collection
+                    .delete_many(doc! {"thread_id": {"$in": thread_ids}})
+                    .await
+                    .map_err(|e| self.error(e))?;
+            }
+            return Ok(());
+        }
+        let mut delta = Vec::new();
+        let mut plans = Vec::new();
+        for thread in thread_ids {
+            let config = CheckpointConfig {
+                thread_id: thread.clone(),
+                checkpoint_ns: None,
+                checkpoint_id: None,
+            };
+            let tuples = self.list(Some(&config), &ListOptions::default()).await?;
+            let mut stored = Vec::with_capacity(tuples.len());
+            let mut sends = std::collections::BTreeSet::new();
+            for tuple in &tuples {
+                let ns = tuple.config.ns().to_owned();
+                if maintenance::uses_delta(&tuple.checkpoint, &tuple.metadata) {
+                    delta.push(thread.clone());
+                }
+                if tuple.pending_writes.iter().any(|(_, channel, _)| channel == TASKS) {
+                    sends.insert((ns.clone(), tuple.checkpoint.id.clone()));
+                }
+                let parent = tuple.parent_config.as_ref().and_then(|p| p.checkpoint_id.as_deref());
+                stored.push(Stored::of(&ns, &tuple.checkpoint, &tuple.metadata, parent));
+            }
+            let plan = maintenance::keep_latest(&stored, |ns, id| {
+                sends.contains(&(ns.to_owned(), id.to_owned()))
+            });
+            plans.push((thread.clone(), stored, plan));
+        }
+        maintenance::refuse_delta(delta)?;
+        for (thread, stored, plan) in plans {
+            for ns in &plan.calls {
+                for collection in [&self.checkpoints, &self.writes] {
+                    collection
+                        .delete_many(doc! {"thread_id": &thread, "checkpoint_ns": ns})
+                        .await
+                        .map_err(|e| self.error(e))?;
+                }
+            }
+            for checkpoint in &stored {
+                if plan.calls.contains(&checkpoint.ns) || plan.keeps(&checkpoint.ns, &checkpoint.id)
+                {
+                    continue;
+                }
+                let config = CheckpointConfig {
+                    thread_id: thread.clone(),
+                    checkpoint_ns: Some(checkpoint.ns.clone()),
+                    checkpoint_id: Some(checkpoint.id.clone()),
+                };
+                self.delete_checkpoint(&config).await?;
+            }
+            // Python `PRUNE_PARENTS_SQL`.
+            for checkpoint in &stored {
+                let Some(parent) = &checkpoint.parent else { continue };
+                if plan.keeps(&checkpoint.ns, &checkpoint.id) && !plan.keeps(&checkpoint.ns, parent)
+                {
+                    self.checkpoints
+                        .update_one(
+                            doc! {
+                                "thread_id": &thread,
+                                "checkpoint_ns": &checkpoint.ns,
+                                "checkpoint_id": &checkpoint.id,
+                            },
+                            doc! {"$set": {"parent_checkpoint_id": Bson::Null}},
+                        )
+                        .await
+                        .map_err(|e| self.error(e))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl MongoDBSaver {
+    /// Deletes one checkpoint with its writes.
+    async fn delete_checkpoint(&self, config: &CheckpointConfig) -> Result<()> {
+        let filter = doc! {
+            "thread_id": &config.thread_id,
+            "checkpoint_ns": config.ns(),
+            "checkpoint_id": config.checkpoint_id.as_deref().unwrap_or_default(),
+        };
+        for collection in [&self.checkpoints, &self.writes] {
+            collection.delete_many(filter.clone()).await.map_err(|e| self.error(e))?;
         }
         Ok(())
     }

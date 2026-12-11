@@ -18,17 +18,38 @@ pub enum Input<U> {
     New(U),
     /// Carry on with unfinished work after an error, a crash, or a pause.
     Continue,
-    /// Answer interrupts and carry on.
+    /// Answer interrupts and carry on, Python's `Command(resume=...)`.
     Resume(Answers),
+    /// Carry on with a command, Python's `Command` as the input of a run:
+    /// its answers, update, and next nodes are given to the saved
+    /// checkpoint, whose unfinished work then continues. Fails with
+    /// Python's `There is no parent graph` for a command to the parent,
+    /// and `Received empty Command input` for one that has nothing.
+    Command(super::Command<U>),
 }
 
 /// Answers to interrupts.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Answers {
-    /// Answer to the only open interrupt. An error if there are several.
+    /// Answer to the next open interrupt. An error if there are several.
+    /// With no interrupt open, it continues a run that paused at a
+    /// breakpoint, as in Python.
     One(Value),
-    /// Answers by interrupt identifier. The others stay open.
+    /// Answers by interrupt identifier. Interrupts not named stay open, and
+    /// identifiers that name no open interrupt are ignored, as in Python.
     ById(BTreeMap<String, Value>),
+}
+
+impl From<Value> for Answers {
+    fn from(answer: Value) -> Self {
+        Self::One(answer)
+    }
+}
+
+impl From<BTreeMap<String, Value>> for Answers {
+    fn from(answers: BTreeMap<String, Value>) -> Self {
+        Self::ById(answers)
+    }
 }
 
 /// Settings of one run.
@@ -49,6 +70,47 @@ pub struct RunConfig {
     pub(crate) run_name: Option<String>,
     pub(crate) run_id: Option<String>,
     pub(crate) rewrite: Option<Rewrite>,
+    pub(crate) control: Option<RunControl>,
+    pub(crate) interrupt_before: Option<Vec<String>>,
+    pub(crate) interrupt_after: Option<Vec<String>>,
+    /// Python's `CONFIG_KEY_STRICT_RESUME`.
+    pub(crate) strict_resume: Option<bool>,
+}
+
+/// Asks a running graph to stop cleanly, Python's `RunControl`.
+///
+/// A drain stops the run at the start of its next step, after the work
+/// already done is saved: the run fails with
+/// [`Error::Drained`](langchain_core::Error::Drained), Python's
+/// `GraphDrained`, whose message is `Graph drained: {reason}`, and an
+/// [`Input::Continue`] picks the thread up where it stopped. Graphs run
+/// inside the run share its control. Cloning it is cheap; clones control
+/// the same run.
+#[derive(Debug, Clone, Default)]
+pub struct RunControl(Arc<std::sync::Mutex<Option<String>>>);
+
+impl RunControl {
+    /// A control without a drain request.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests a drain, Python's `request_drain(reason="shutdown")`. The
+    /// first reason given is kept.
+    pub fn request_drain(&self, reason: impl Into<String>) {
+        let mut slot = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.get_or_insert_with(|| reason.into());
+    }
+
+    /// Whether a drain was requested.
+    pub fn drain_requested(&self) -> bool {
+        self.drain_reason().is_some()
+    }
+
+    /// The reason of the drain request, if one was made.
+    pub fn drain_reason(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
 }
 
 impl Default for RunConfig {
@@ -66,6 +128,10 @@ impl Default for RunConfig {
             run_name: None,
             run_id: None,
             rewrite: None,
+            control: None,
+            interrupt_before: None,
+            interrupt_after: None,
+            strict_resume: None,
         }
     }
 }
@@ -122,7 +188,7 @@ impl RunConfig {
     /// executing one more, one that continues a saved checkpoint (an answer
     /// to an interrupt, say) gets one step more. Each subgraph counts its own.
     /// A run with a limit of 0 fails with
-    /// [`Error::InvalidInput`](langchain_core::Error::InvalidInput)
+    /// [`Error::Value`](langchain_core::Error::Value)
     /// `recursion_limit must be at least 1`, Python's `ValueError`.
     #[must_use]
     pub fn with_step_limit(mut self, steps: usize) -> Self {
@@ -160,9 +226,7 @@ impl RunConfig {
     /// before a run: `recursion_limit must be at least 1`.
     pub(crate) fn checked_step_limit(&self) -> Result<usize> {
         match self.step_limit()? {
-            0 => Err(langchain_core::Error::InvalidInput(
-                "recursion_limit must be at least 1".into(),
-            )),
+            0 => Err(langchain_core::Error::Value("recursion_limit must be at least 1".into())),
             limit => Ok(limit),
         }
     }
@@ -245,6 +309,38 @@ impl RunConfig {
         self
     }
 
+    /// Controls the run from outside, Python's `control=` argument; see
+    /// [`RunControl`].
+    #[must_use]
+    pub fn with_control(mut self, control: RunControl) -> Self {
+        self.control = Some(control);
+        self
+    }
+
+    /// Pauses this run before these nodes, Python's `interrupt_before`
+    /// argument of `invoke` and `stream`: replaces the nodes the graph was
+    /// compiled with, unless empty; `["*"]` pauses before every node. Only
+    /// the graph the run starts pauses at them.
+    #[must_use]
+    pub fn with_interrupt_before<S: Into<String>>(
+        mut self,
+        nodes: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.interrupt_before = Some(nodes.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Pauses this run after these nodes, Python's `interrupt_after`
+    /// argument; as [`with_interrupt_before`](Self::with_interrupt_before).
+    #[must_use]
+    pub fn with_interrupt_after<S: Into<String>>(
+        mut self,
+        nodes: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.interrupt_after = Some(nodes.into_iter().map(Into::into).collect());
+        self
+    }
+
     /// The identifier given with [`with_run_id`](Self::with_run_id).
     pub fn run_id(&self) -> Option<&str> {
         self.run_id.as_deref()
@@ -321,10 +417,37 @@ impl RunConfig {
         if other.run_id.is_some() {
             merged.run_id.clone_from(&other.run_id);
         }
+        if other.control.is_some() {
+            merged.control.clone_from(&other.control);
+        }
+        if other.interrupt_before.is_some() {
+            merged.interrupt_before.clone_from(&other.interrupt_before);
+        }
+        if other.interrupt_after.is_some() {
+            merged.interrupt_after.clone_from(&other.interrupt_after);
+        }
         if other.rewrite.is_some() {
             merged.rewrite.clone_from(&other.rewrite);
         }
+        merged.strict_resume = other.strict_resume.or(merged.strict_resume);
         merged
+    }
+
+    /// Strict resume, Python's `configurable["__pregel_strict_resume"]`: a
+    /// `Command(resume=...)` that names an interrupt that is not open, an
+    /// empty map, or one answer for several open interrupts fails with
+    /// [`Error::UnknownInterrupt`](langchain_core::Error::UnknownInterrupt)
+    /// before anything is written.
+    #[must_use]
+    pub fn with_strict_resume(mut self, strict: bool) -> Self {
+        self.strict_resume = Some(strict);
+        self
+    }
+
+    /// Whether resumes are strict; see
+    /// [`with_strict_resume`](Self::with_strict_resume).
+    pub fn strict_resume(&self) -> bool {
+        self.strict_resume.unwrap_or(false)
     }
 
     /// The data given with [`with_context`](Self::with_context), whatever

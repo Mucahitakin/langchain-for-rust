@@ -1,9 +1,8 @@
 //! Identifiers and timestamps. Python `langgraph.checkpoint.base.id`.
 
+use langchain_core::{Error, Result};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-use sha2::{Digest, Sha256};
 
 /// 100-nanosecond intervals between 1582-10-15 and 1970-01-01.
 const GREGORIAN_OFFSET: u64 = 0x01B2_1DD2_1381_4000;
@@ -45,17 +44,117 @@ pub fn uuid6(clock_seq: i64) -> String {
     format!("{time_high:08x}-{time_mid:04x}-{time_low:04x}-{clock:04x}-{node:012x}")
 }
 
-/// A UUID-shaped identifier derived from `parts`, the same every time.
-/// Python derives task identifiers this way (with xxHash).
-pub fn hashed_id(parts: &[&str]) -> String {
-    let mut hasher = Sha256::new();
-    for part in parts {
-        hasher.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
-        hasher.update(part.as_bytes());
+/// The 16 bytes of a UUID written as text, Python's `UUID(text).bytes`: hex
+/// digits with optional hyphens, braces and `urn:uuid:` prefix. `None` for
+/// text that is not a UUID.
+pub fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
+    let hex = text.replace("urn:", "").replace("uuid:", "");
+    let hex = hex.trim_matches(|c| c == '{' || c == '}').replace('-', "");
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
-    let digest = hasher.finalize();
-    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let mut bytes = [0u8; 16];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(bytes)
+}
+
+/// The bytes a checkpoint identifier contributes to the identifiers derived
+/// from it: Python's `UUID(checkpoint["id"]).bytes`. Python fails for an
+/// identifier that is not a UUID (see [`checked_checkpoint_id_bytes`],
+/// which graphs check first); this takes its text instead.
+pub fn checkpoint_id_bytes(checkpoint_id: &str) -> Vec<u8> {
+    uuid_bytes(checkpoint_id).map_or_else(|| checkpoint_id.as_bytes().to_vec(), |b| b.to_vec())
+}
+
+/// Python's `UUID(checkpoint_id).bytes`, failing as Python does for an
+/// identifier that is not a UUID: `ValueError: badly formed hexadecimal UUID
+/// string`.
+pub fn checked_checkpoint_id_bytes(checkpoint_id: &str) -> Result<[u8; 16]> {
+    uuid_bytes(checkpoint_id)
+        .ok_or_else(|| Error::Value("badly formed hexadecimal UUID string".into()))
+}
+
+fn uuid_text(hex: &str) -> String {
     format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
+fn joined(namespace: &[u8], parts: &[&str]) -> Vec<u8> {
+    let mut bytes = namespace.to_vec();
+    for part in parts {
+        bytes.extend_from_slice(part.as_bytes());
+    }
+    bytes
+}
+
+/// Python's `_interrupt_id`: the identifier of an interrupt of the task
+/// whose checkpoint namespace is `task_ns`, raised when the task had
+/// `answered` answers; with none, the hash of the namespace alone, as older
+/// versions gave every interrupt.
+pub fn interrupt_id(task_ns: &str, answered: usize) -> String {
+    if answered == 0 {
+        xxh3_128_hexdigest(task_ns.as_bytes())
+    } else {
+        xxh3_128_hexdigest(format!("{task_ns}|{answered}").as_bytes())
+    }
+}
+
+/// The XXH3 128-bit hash of `data` in hex, Python's `xxh3_128_hexdigest`.
+pub fn xxh3_128_hexdigest(data: &[u8]) -> String {
+    format!("{:032x}", xxhash_rust::xxh3::xxh3_128(data))
+}
+
+/// A UUID-shaped identifier from the XXH3 hash of `namespace` followed by
+/// `parts`, Python's `_xxhash_str` of `langgraph.pregel._algo`: how task
+/// identifiers are derived from checkpoints of format version 2 and later.
+pub fn xxhash_str(namespace: &[u8], parts: &[&str]) -> String {
+    uuid_text(&xxh3_128_hexdigest(&joined(namespace, parts)))
+}
+
+/// A UUID-shaped identifier from the SHA-1 hash of `namespace` followed by
+/// `parts`, Python's `_uuid5_str`: how task identifiers are derived from
+/// checkpoints of format version 1.
+pub fn uuid5_str(namespace: &[u8], parts: &[&str]) -> String {
+    use sha1::{Digest, Sha1};
+    let hex: String =
+        Sha1::digest(joined(namespace, parts)).iter().map(|b| format!("{b:02x}")).collect();
+    uuid_text(&hex)
+}
+
+/// Python's `uuid.uuid5(UUID(namespace), name)` as text: a name-based UUID
+/// (version 5, SHA-1). A `namespace` that is not a UUID counts with its text,
+/// as in [`checkpoint_id_bytes`].
+pub fn uuid5(namespace: &str, name: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let mut bytes = checkpoint_id_bytes(namespace);
+    bytes.extend_from_slice(name.as_bytes());
+    let digest = Sha1::digest(&bytes);
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&digest[..16]);
+    uuid[6] = (uuid[6] & 0x0f) | 0x50;
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    let hex: String = uuid.iter().map(|b| format!("{b:02x}")).collect();
+    uuid_text(&hex)
+}
+
+/// The identifier of a task, derived from the checkpoint it was scheduled
+/// at as Python's `prepare_next_tasks` does: [`xxhash_str`] for checkpoints
+/// of format version 2 and later, [`uuid5_str`] for version 1, of the
+/// checkpoint identifier's bytes and `parts`.
+pub fn task_id(version: u32, checkpoint_id: &str, parts: &[&str]) -> String {
+    let namespace = checkpoint_id_bytes(checkpoint_id);
+    if version > 1 { xxhash_str(&namespace, parts) } else { uuid5_str(&namespace, parts) }
+}
+
+/// A UUID-shaped identifier derived from `parts`, the same every time:
+/// [`task_id`] of the latest checkpoint format, with the first part as the
+/// checkpoint identifier.
+pub fn hashed_id(parts: &[&str]) -> String {
+    match parts.split_first() {
+        Some((first, rest)) => task_id(super::base::CHECKPOINT_VERSION, first, rest),
+        None => xxhash_str(&[], &[]),
+    }
 }
 
 /// The time as Python's `datetime.now(timezone.utc).isoformat()` writes it,
@@ -135,8 +234,31 @@ mod tests {
         assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
         assert_eq!(ids[0].len(), 36);
         assert_eq!(&ids[0][14..15], "6");
-        assert_eq!(hashed_id(&["a", "b"]), hashed_id(&["a", "b"]));
-        assert_ne!(hashed_id(&["ab", ""]), hashed_id(&["a", "b"]));
+    }
+
+    #[test]
+    fn derived_ids_match_python() {
+        let cid = "1ef4f797-8335-6428-8001-8a1503f9b875";
+        // Published XXH3-128 of nothing.
+        assert_eq!(xxh3_128_hexdigest(b""), "99aa06d3014798d86001c324468d497f");
+        // Python `uuid.uuid5(UUID(cid), ...)`.
+        assert_eq!(uuid5(cid, "__interrupt__"), "7ec02035-2be8-5bc7-84a2-4181df242df5");
+        assert_eq!(uuid5(cid, "__interrupt__:1"), "c64bd812-eed8-5ec3-a2ac-a7dbe12be2db");
+        assert_eq!(uuid5(cid, "__input__"), "4e071109-2c36-539d-b060-078d7ab19805");
+        // Python `_uuid5_str` and `_xxhash_str` of `langgraph.pregel._algo`.
+        let parts = ["agent", "1", "agent", "__pregel_pull", "branch:to:agent"];
+        assert_eq!(task_id(1, cid, &parts), "15393d0f-aedb-782b-b4ef-f192a226585d");
+        assert_eq!(task_id(4, cid, &parts), "18ef54b0-c614-1eb7-8463-b0f715f6bf73");
+        assert_eq!(
+            hashed_id(&[cid, "tool", "2", "tool", "__pregel_push", "1"]),
+            "ab89aa42-d6f5-f1c0-4c12-cf2639e9e096"
+        );
+        // Python's `UUID(...)` reads these spellings too.
+        let bytes = uuid_bytes(cid);
+        assert_eq!(uuid_bytes("{1EF4F797-8335-6428-8001-8A1503F9B875}"), bytes);
+        assert_eq!(uuid_bytes("urn:uuid:1ef4f7978335642880018a1503f9b875"), bytes);
+        assert_eq!(uuid_bytes("0190-1"), None);
+        assert_eq!(checkpoint_id_bytes("0190-1"), b"0190-1".to_vec());
     }
 
     #[test]

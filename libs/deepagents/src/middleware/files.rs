@@ -1,550 +1,828 @@
-//! What the file tools do.
+//! What the file tools do, Python's `FilesystemMiddleware` tools.
 
-use std::fmt::Write;
-
-use base64::Engine;
-use langchain::agents::{AgentUpdate, ToolOutput};
-use langchain::{Error, Result};
+use langchain::agents::ToolOutput;
+use langchain::{ContentBlock, Error, Result};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::Value;
 
 use super::FileTools;
-use crate::backends::{FileOperationError, Run};
-use crate::permissions::glob;
+use super::video::handle_video_read;
+use crate::backends::Run;
+use crate::backends::protocol::{GlobTruncationReason, GrepOptions, GrepResult, ReadResult};
+use crate::backends::utils::{
+    FileType, check_empty_content, format_grep_matches, get_file_type, guess_mime_type,
+    is_extra_video, py_str_list, regex_literal_hint, source_rows, truncate_if_too_long,
+    truncate_list_if_too_long, validate_path,
+};
 use crate::{Access, Operation, VirtualPath};
 
-/// Output of one call; below the size at which results are moved to a file.
-const MAX_OUTPUT: usize = 60_000;
-/// Longest line shown.
-const MAX_LINE: usize = 5_000;
-/// Files looked at by one search.
-const MAX_FILES: usize = 50_000;
+/// Python's `DEFAULT_READ_LIMIT`.
+pub(crate) const DEFAULT_READ_LIMIT: i64 = 1000;
+/// Python's `NUM_CHARS_PER_TOKEN`.
+const NUM_CHARS_PER_TOKEN: usize = 4;
+/// Python's `GREP_LINE_CHAR_LIMIT`.
+const GREP_LINE_CHAR_LIMIT: usize = 2000;
+/// Python's `NO_LINES_REQUESTED_WARNING`.
+const NO_LINES_REQUESTED_WARNING: &str = "System reminder: no lines were read because `limit` \
+     was {limit}. The file was not inspected and may have contents; retry with `limit` >= 1 to \
+     read it.";
+/// Python's `READ_FILE_TRUNCATION_MSG`.
+const READ_FILE_TRUNCATION_MSG: &str = "\n\n[Output was truncated due to size limits. The file \
+     content is very large. Consider reformatting the file to make it easier to navigate. For \
+     example, if this is JSON, use execute(command='jq . {file_path}') to pretty-print it with \
+     line breaks. For other formats, you can use appropriate formatting tools to split long \
+     lines.]";
+/// Python's `GREP_TRUNCATION_NOTE`.
+const GREP_TRUNCATION_NOTE: &str = "Note: the search stopped early (it hit its time limit or \
+     the maximum match count). The matches above are valid but incomplete. Narrow the search (a \
+     more specific pattern or a narrower path), or raise max_count, to see the rest.";
+/// Python's `GLOB_TRUNCATION_NOTE`.
+const GLOB_TRUNCATION_NOTE: &str = "Note: the search stopped early because it hit its time or \
+     size limit. The paths above are valid but incomplete. Narrow the search (a more specific \
+     pattern or a narrower path) to see the rest.";
+/// Python's `GLOB_UNREADABLE_NOTE`.
+const GLOB_UNREADABLE_NOTE: &str = "Note: some directories could not be read, so the paths \
+     above are valid but incomplete. Narrowing the search will NOT reveal the missing files -- \
+     they are inaccessible. Continue with what is listed, or report the access problem rather \
+     than retrying.";
+/// Python's `GLOB_PATHLESS_DENIED_HINT`.
+const GLOB_PATHLESS_DENIED_HINT: &str = ". A glob without 'path' is authorized against the \
+     backend's default root, not the directories named in 'pattern'. Retry with an explicit \
+     'path' inside an allowed directory and a 'pattern' relative to it.";
+/// Python's `GLOB_TIMEOUT`, seconds.
+const GLOB_TIMEOUT: f64 = 10.0;
 
+/// Python's `LsSchema`.
 #[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Ls {
-    /// Directory.
-    #[serde(default = "root")]
+    /// Absolute path to the directory to list. Must be absolute, not relative.
     path: String,
 }
 
+/// Python's `ReadFileSchema`.
 #[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub(super) struct ReadFile {
-    /// File to read.
+    /// Absolute path to the file to read. Must be absolute, not relative.
     file_path: String,
-    /// Lines to skip.
+    /// Line number to start reading from (0-indexed). Use for pagination of large files.
     #[serde(default)]
-    offset: usize,
-    /// Most lines to return.
-    #[serde(default = "lines")]
-    limit: usize,
+    offset: i64,
+    /// Maximum number of lines to read. Use for pagination of large files.
+    #[serde(default = "read_limit")]
+    limit: i64,
 }
 
+/// Python's `ReadVideoFileSchema`, when videos can be decoded.
 #[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(super) struct WriteFile {
-    /// File to create. Missing directories are created.
+pub(super) struct ReadVideoFile {
+    /// Absolute path to the file to read. Must be absolute, not relative.
     file_path: String,
-    /// The whole content.
+    /// Line number to start reading from for text files (0-indexed). For videos, seconds into the source to start sampling.
+    #[serde(default)]
+    offset: i64,
+    /// Maximum number of lines to read for text files. For videos, seconds of source to sample.
+    #[serde(default = "read_limit")]
+    limit: i64,
+}
+
+impl From<ReadVideoFile> for ReadFile {
+    fn from(args: ReadVideoFile) -> Self {
+        Self { file_path: args.file_path, offset: args.offset, limit: args.limit }
+    }
+}
+
+/// Python's `WriteFileSchema`.
+#[derive(Deserialize, JsonSchema)]
+pub(super) struct WriteFile {
+    /// Absolute path where the file should be written. Must be absolute, not relative.
+    file_path: String,
+    /// The text content to write to the file. This parameter is required.
     content: String,
 }
 
+/// Python's `EditFileSchema`.
 #[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub(super) struct EditFile {
-    /// File to change.
+    /// Absolute path to the file to edit. Must be absolute, not relative.
     file_path: String,
-    /// Exact text to replace, without line numbers. It must occur once unless
-    /// `replace_all` is set.
+    /// The exact text to find and replace. Must be unique in the file unless replace_all is True.
     old_string: String,
-    /// Text to put there.
+    /// The text to replace old_string with. Must be different from old_string.
     new_string: String,
-    /// Replace every occurrence.
+    /// If True, replace all occurrences of old_string. If False (default), old_string must be unique.
     #[serde(default)]
     replace_all: bool,
 }
 
+/// Python's `DeleteSchema`.
 #[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Delete {
-    /// File or directory.
+    /// Absolute path to the file to delete. Must be absolute, not relative.
     file_path: String,
 }
 
+/// Python's `GlobSchema`.
 #[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub(super) struct GlobFiles {
-    /// Pattern such as `**/*.rs`, relative to `path`.
+    /// Glob pattern to match files (e.g., '*.py', '**/*.py', '/subdir/**/*.md'). A pattern without '/' matches the file name at any depth; a pattern containing '/' matches the search-root-relative path; a leading '/' anchors to the search root ('/*.py' matches only top-level files). Leading-dot names are excluded unless the pattern segment starts with '.', so prefer the bare form '*.py' over '**/*.py' -- '**' will not descend into dot-directories like '.github'.
     pattern: String,
-    /// Directory to search.
-    #[serde(default = "root")]
-    path: String,
+    /// Base directory to search from. Defaults to the backend's default root.
+    #[serde(default)]
+    path: Option<String>,
 }
 
-#[derive(Default, Deserialize, JsonSchema)]
+/// Python's `output_mode`.
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum GrepOutput {
+pub(super) enum GrepOutput {
     #[default]
+    /// Matching file paths.
     FilesWithMatches,
+    /// Matching lines by file.
     Content,
+    /// Matches per file.
     Count,
 }
 
+impl GrepOutput {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::FilesWithMatches => "files_with_matches",
+            Self::Content => "content",
+            Self::Count => "count",
+        }
+    }
+}
+
+/// Python's `GrepSchema`.
 #[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Grep {
-    /// Text to find, taken literally.
+    /// Text pattern to search for (literal string, not regex).
     pattern: String,
-    /// Directory or file to search.
-    #[serde(default = "root")]
-    path: String,
-    /// Only search files whose path below `path` matches, such as `**/*.rs`.
+    /// Directory to search in. Defaults to current working directory.
+    #[serde(default)]
+    path: Option<String>,
+    /// Glob pattern (NOT regex) limiting which files are searched (e.g. '*.py', '*.ts'). A pattern without '/' matches the file name at any depth; a pattern containing '/' matches the search-root-relative path (e.g. 'src/**/*.py'). This is an in-tool file filter, not a call to the separate glob tool. Brace expansion (e.g. '*.{ts,tsx}') is not supported on all backends; run a separate search per extension for reliable results.
     #[serde(default)]
     glob: Option<String>,
-    /// File names, matching lines with numbers, or numbers of matching lines.
+    /// Shape of the returned text. 'files_with_matches' (default): newline-separated matching file paths. 'content': matching lines grouped by file under a '<path>:' header, each line indented and formatted '<line_number>: <line text>' (only the matched line, no surrounding context). 'count': one '<path>: <match_count>' line per file.
     #[serde(default)]
     output_mode: GrepOutput,
+    /// Optional cap on the total number of matches returned across all files. Leave unset to use the configured default. When the cap is hit, results are truncated and a note says so; narrow the pattern or path to see the rest.
+    #[serde(default)]
+    #[schemars(range(min = 1))]
+    max_count: Option<u64>,
+    /// Match the pattern case-insensitively. Use it when you don't know how the text is capitalized, such as terms in prose or documents you haven't read.
+    #[serde(default)]
+    ignore_case: bool,
 }
 
-fn root() -> String {
-    "/".into()
+fn read_limit() -> i64 {
+    DEFAULT_READ_LIMIT
 }
 
-fn lines() -> usize {
-    2000
+/// The text of Python's `ValueError` from `validate_path`, as the tools show it.
+fn validated(path: &str) -> std::result::Result<String, Box<ToolOutput>> {
+    validate_path(path).map_err(|e| Box::new(ToolOutput::error(format!("Error: {e}"))))
 }
 
-/// Collects lines up to the size limit.
-#[derive(Default)]
-struct Page(String);
+/// Python's `_format_file_paths`.
+fn format_file_paths(paths: Vec<String>) -> String {
+    if paths.is_empty() {
+        return "No files found".into();
+    }
+    py_str_list(&truncate_list_if_too_long(paths))
+}
 
-impl Page {
-    /// Returns whether the line still fitted.
-    fn push(&mut self, line: &str) -> bool {
-        if self.0.len() + line.len() > MAX_OUTPUT {
-            return false;
+/// Python's `_clip_grep_line`.
+fn clip_grep_line(text: &str, pattern: &str, ignore_case: bool) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= GREP_LINE_CHAR_LIMIT {
+        return text.to_owned();
+    }
+    let found = if ignore_case {
+        text.to_lowercase()
+            .find(&pattern.to_lowercase())
+            .map(|at| text.to_lowercase()[..at].chars().count())
+    } else {
+        text.find(pattern).map(|at| text[..at].chars().count())
+    };
+    let center = found.unwrap_or(0) + pattern.chars().count() / 2;
+    let start =
+        center.saturating_sub(GREP_LINE_CHAR_LIMIT / 2).min(chars.len() - GREP_LINE_CHAR_LIMIT);
+    let end = start + GREP_LINE_CHAR_LIMIT;
+    let before = if start > 0 { format!("[{start} chars clipped] ") } else { String::new() };
+    let after = if end < chars.len() {
+        format!(" [{} chars clipped]", chars.len() - end)
+    } else {
+        String::new()
+    };
+    format!("{before}{}{after}", chars[start..end].iter().collect::<String>())
+}
+
+/// Python's `_format_grep_tool_result`.
+fn format_grep_tool_result(
+    result: GrepResult,
+    output_mode: GrepOutput,
+    pattern: &str,
+    backend_had_matches: bool,
+    ignore_case: bool,
+) -> ToolOutput {
+    let mut matches = result.matches.unwrap_or_default();
+    for found in &mut matches {
+        found.text = clip_grep_line(&found.text, pattern, ignore_case);
+        for line in found.context_before.iter_mut().chain(found.context_after.iter_mut()).flatten()
+        {
+            line.text = clip_grep_line(&line.text, pattern, ignore_case);
         }
-        self.0.push_str(line);
-        self.0.push('\n');
-        true
     }
+    if let Some(error) = &result.error
+        && matches.is_empty()
+    {
+        return ToolOutput::error(error.clone());
+    }
+    let formatted = truncate_if_too_long(&format_grep_matches(&matches, output_mode.as_str()));
+    if let Some(error) = result.error {
+        let error = truncate_if_too_long(&error);
+        return ToolOutput::error(format!("{error}\n\nPartial matches:\n{formatted}"));
+    }
+    let mut notes = Vec::new();
+    if result.truncated {
+        notes.push(GREP_TRUNCATION_NOTE);
+    }
+    if !result.truncated
+        && matches.is_empty()
+        && !backend_had_matches
+        && let Some(hint) = regex_literal_hint(pattern)
+    {
+        notes.push(hint);
+    }
+    if notes.is_empty() {
+        return formatted.into();
+    }
+    format!("{formatted}\n\n{}", notes.join("\n\n")).into()
+}
 
-    fn finish(self, complete: bool, empty: &str) -> String {
-        match (self.0.is_empty(), complete) {
-            (true, true) => empty.to_owned(),
-            (_, true) => self.0,
-            (_, false) => self.0 + "[more results left out; search more narrowly]",
+/// Python's `_format_glob_tool_result`.
+fn format_glob_tool_result(
+    paths: Vec<String>,
+    truncated: bool,
+    reason: Option<GlobTruncationReason>,
+) -> String {
+    let content = format_file_paths(paths);
+    if !truncated {
+        return content;
+    }
+    let note = if reason == Some(GlobTruncationReason::Unreadable) {
+        GLOB_UNREADABLE_NOTE
+    } else {
+        GLOB_TRUNCATION_NOTE
+    };
+    format!("{content}\n\n{note}")
+}
+
+/// Python's `_window_fields`.
+fn window_fields(read: &ReadResult) -> Vec<String> {
+    let (Some(start), Some(end)) = (read.start_line, read.end_line) else { return Vec::new() };
+    let mut span = format!("lines {start}-{end}");
+    if let Some(total) = read.total_lines {
+        span.push_str(&format!(" of {total}"));
+    }
+    let mut fields = vec![span];
+    if let Some(next) = read.next_offset
+        && read.total_lines.is_none_or(|total| end < total)
+    {
+        fields.push(format!("next offset {next}"));
+    }
+    fields
+}
+
+/// Python's `_assemble_read`.
+fn assemble_read(body: &str, fields: &[String], notices: &[String]) -> String {
+    let mut parts: Vec<String> = notices.to_vec();
+    parts.push(format!("@@ {} @@", fields.join(" | ")));
+    parts.push(body.to_owned());
+    parts.join("\n")
+}
+
+/// Python's `_prepare_read_window` with `_pad_blank_rows`.
+fn prepare_read_window(mut read: ReadResult, content: &str, offset: i64) -> (ReadResult, String) {
+    let mut rows = source_rows(content);
+    if let (Some(start), Some(end)) = (read.start_line, read.end_line) {
+        let wanted = (end + 1).saturating_sub(start);
+        // Python pads only rows lost to a final empty row.
+        let mut raw: Vec<&str> = content.split('\n').collect();
+        if raw.last() == Some(&"") {
+            raw.pop();
         }
+        if wanted > raw.len() {
+            rows = raw.iter().map(|row| (*row).to_owned()).collect();
+            rows.resize(wanted, String::new());
+        }
+        return (read, rows.join("\n"));
+    }
+    let body = rows.join("\n");
+    let start = offset.max(0) as usize + 1;
+    read.start_line = Some(start);
+    read.end_line = Some(start + body.matches('\n').count());
+    (read, body)
+}
+
+fn char_len(text: &str) -> usize {
+    text.chars().count()
+}
+
+fn char_prefix(text: &str, chars: usize) -> &str {
+    match text.char_indices().nth(chars) {
+        Some((at, _)) => &text[..at],
+        None => text,
     }
 }
 
-fn shorten(line: &str) -> String {
-    if line.len() <= MAX_LINE {
-        return line.to_owned();
+/// Python's `_midline_truncated_read`.
+fn midline_truncated_read(
+    body: &str,
+    read: &ReadResult,
+    threshold: usize,
+    notices: &[String],
+) -> String {
+    let oversized = char_len(body.split('\n').next().unwrap_or_default());
+    let clipped = ReadResult {
+        total_lines: read.total_lines,
+        start_line: read.start_line,
+        end_line: read.start_line,
+        next_offset: None,
+        ..ReadResult::default()
+    };
+    let fields = |shown: usize| {
+        let mut fields = window_fields(&clipped);
+        fields.push("truncated mid-line".into());
+        fields.push(format!("{shown} of {oversized} chars"));
+        fields
+    };
+    let reserved = char_len(&assemble_read("", &fields(oversized), notices));
+    let shown = oversized.min(threshold.saturating_sub(reserved));
+    assemble_read(char_prefix(body, shown), &fields(shown), notices)
+}
+
+/// Python's `_truncate_paginated_read`.
+fn truncate_paginated_read(
+    body: &str,
+    file_path: &str,
+    read: &ReadResult,
+    token_limit: Option<usize>,
+    notices: &[String],
+) -> String {
+    let result = assemble_read(body, &window_fields(read), notices);
+    let Some(token_limit) = token_limit.filter(|limit| *limit > 0) else { return result };
+    let threshold = NUM_CHARS_PER_TOKEN * token_limit;
+    if char_len(&result) < threshold {
+        return result;
     }
-    format!("{} [line truncated]", &line[..line.floor_char_boundary(MAX_LINE)])
+    let message = READ_FILE_TRUNCATION_MSG.replace("{file_path}", file_path).trim().to_owned();
+    let mut with_message = notices.to_vec();
+    with_message.push(message);
+    if let (Some(start), Some(end)) = (read.start_line, read.end_line) {
+        let mut position = 0;
+        let mut boundaries = Vec::new();
+        for (source_line, row) in (start..).zip(body.split('\n')) {
+            if source_line > end {
+                break;
+            }
+            position += row.len();
+            boundaries.push((position, source_line));
+            position += 1;
+        }
+        for (boundary, end_line) in boundaries.into_iter().rev() {
+            let adjusted = ReadResult {
+                total_lines: read.total_lines,
+                start_line: read.start_line,
+                end_line: Some(end_line),
+                next_offset: Some(end_line),
+                ..ReadResult::default()
+            };
+            let mut fields = window_fields(&adjusted);
+            fields.push("truncated due to size".into());
+            let candidate = assemble_read(&body[..boundary], &fields, &with_message);
+            if char_len(&candidate) <= threshold {
+                return candidate;
+            }
+        }
+    }
+    midline_truncated_read(body, read, threshold, &with_message)
+}
+
+/// Python's `_clamped_offset_notice`, stripped.
+fn clamped_offset_notice(offset: i64) -> Option<String> {
+    (offset < 0).then(|| {
+        format!(
+            "[Requested offset {offset} is before the start of the file; read from line 1 \
+             instead.]"
+        )
+    })
+}
+
+/// Python's `_get_read_file_type`.
+fn read_file_type(path: &str, video_enabled: bool) -> FileType {
+    if video_enabled && is_extra_video(path) {
+        return FileType::Video;
+    }
+    get_file_type(path)
 }
 
 impl FileTools {
-    /// Python's `_filter_paths_by_permission` with `_is_denied`: only paths
-    /// denied by name or by the name they resolve to are left out, and those
-    /// that cannot be resolved. Calls reaching what a rule asks about were
-    /// approved before they got here.
-    fn allowed(&self, operation: Operation, path: &VirtualPath) -> bool {
+    /// Python's `_is_denied` for results: denied by name or by the name
+    /// it resolves to, or not resolvable; with a scope, asking about a path
+    /// outside it counts as denied too. Calls reaching what a rule asks
+    /// about were approved before they got here.
+    fn denied(&self, operation: Operation, path: &str, scope: Option<&[VirtualPath]>) -> bool {
         if self.permissions.is_empty() {
+            return false;
+        }
+        let Ok(parsed) = VirtualPath::parse(path.trim_end_matches('/')) else { return true };
+        if self.permissions.check(operation, &parsed) == Access::Deny {
             return true;
         }
-        let denied = |path: &VirtualPath| self.permissions.check(operation, path) == Access::Deny;
-        !denied(path) && self.backend.real_path(path).is_ok_and(|real| !denied(&real))
+        let Ok(real) = self.backend.real_path(&parsed) else { return true };
+        if self.permissions.check(operation, &real) == Access::Deny {
+            return true;
+        }
+        scope.is_some_and(|scope| {
+            [&parsed, &real].into_iter().any(|candidate| {
+                self.permissions.check(operation, candidate) == Access::Ask
+                    && !scope.iter().any(|root| candidate.within(root).is_some())
+            })
+        })
+    }
+
+    /// Python's `_bulk_scope`.
+    fn bulk_scope(&self, path: &VirtualPath, pattern: Option<&str>) -> Option<Vec<VirtualPath>> {
+        if !self.permissions.may_ask(Operation::Read) {
+            return None;
+        }
+        let mut scope = vec![path.clone()];
+        scope.extend(self.backend.real_path(path).ok());
+        if let Some(pattern) = pattern {
+            let posix = pattern.replace('\\', "/");
+            if posix.starts_with('/') {
+                scope.extend(VirtualPath::parse(&crate::permissions::glob_anchor(&posix)).ok());
+            } else if posix.split('/').any(|part| part == "..") {
+                scope.push(VirtualPath::root());
+            }
+        }
+        Some(scope)
     }
 
     /// Python's `_permission_error`: the path and the name it resolves to
     /// must not be denied. Calls that need approval were approved before
     /// they got here.
-    fn refuse_denied(&self, operation: Operation, path: &VirtualPath) -> Result<()> {
+    fn permission_error(&self, operation: Operation, path: &str) -> Option<String> {
         let name = match operation {
             Operation::Read => "read",
             Operation::Write => "write",
         };
-        if self.permissions.check(operation, path) == Access::Deny {
-            return Err(Error::Tool(format!("Error: permission denied for {name} on {path}")));
-        }
-        if self.permissions.is_empty() {
-            return Ok(());
-        }
-        // Python's `_resolved_permission_error`.
-        let Ok(real) = self.backend.real_path(path) else {
-            return Err(Error::Tool(format!("Error: cannot resolve {path}")));
+        let parsed = match VirtualPath::parse(path) {
+            Ok(parsed) => parsed,
+            Err(_) if self.permissions.is_empty() => return None,
+            Err(_) => return Some(format!("Error: cannot resolve {path}")),
         };
-        if real != *path && self.permissions.check(operation, &real) == Access::Deny {
-            return Err(Error::Tool(format!(
-                "Error: permission denied for {name} on {path} (resolves to {real})"
-            )));
+        if self.permissions.check(operation, &parsed) == Access::Deny {
+            return Some(format!("Error: permission denied for {name} on {path}"));
         }
-        Ok(())
+        self.resolved_permission_error(operation, &parsed)
     }
 
-    async fn existing(&self, path: &VirtualPath, run: Run<'_>) -> Result<String> {
-        let content = self.backend.read(path, run).await?;
-        content.ok_or_else(|| not_found(path))
+    /// Python's `_resolved_permission_error`.
+    fn resolved_permission_error(
+        &self,
+        operation: Operation,
+        path: &VirtualPath,
+    ) -> Option<String> {
+        if self.permissions.is_empty() {
+            return None;
+        }
+        let name = match operation {
+            Operation::Read => "read",
+            Operation::Write => "write",
+        };
+        let Ok(real) = self.backend.real_path(path) else {
+            return Some(format!("Error: cannot resolve {path}"));
+        };
+        (real != *path && self.permissions.check(operation, &real) == Access::Deny)
+            .then(|| format!("Error: permission denied for {name} on {path} (resolves to {real})"))
     }
 
     pub(super) async fn ls(&self, args: Ls, run: Run<'_>) -> Result<ToolOutput> {
-        let dir = VirtualPath::parse(&args.path)?;
-        let mut page = Page::default();
-        let mut entries = self.backend.list(&dir, run).await?.into_iter();
-        let complete = entries
-            .by_ref()
-            .filter(|entry| self.allowed(Operation::Read, &entry.path))
-            .all(|entry| {
-                page.push(&format!("{}{}", entry.path, if entry.is_dir { "/" } else { "" }))
-            });
-        Ok(page.finish(complete, "no files").into())
-    }
-
-    pub(super) async fn read_file(&self, args: ReadFile, run: Run<'_>) -> Result<ToolOutput> {
-        let path = VirtualPath::parse(&args.file_path)?;
-        self.refuse_denied(Operation::Read, &path)?;
-        if let Some(media_type) = media_type(&path) {
-            return self.read_media(&path, media_type, run).await;
-        }
-        #[cfg(feature = "pdf")]
-        let content = if path.as_str().to_ascii_lowercase().ends_with(".pdf") {
-            self.read_pdf(&path, run).await?
-        } else {
-            self.existing(&path, run).await?
+        let path = match validated(&args.path) {
+            Ok(path) => path,
+            Err(output) => return Ok(*output),
         };
-        #[cfg(not(feature = "pdf"))]
-        let content = self.existing(&path, run).await?;
-        if content.is_empty() {
-            // Python's `EMPTY_CONTENT_WARNING`.
-            return Ok("System reminder: File exists but has empty contents".to_owned().into());
+        if let Some(error) = self.permission_error(Operation::Read, &path) {
+            return Ok(ToolOutput::error(error));
         }
-        let mut lines = content.lines().enumerate().skip(args.offset).peekable();
-        if lines.peek().is_none() {
-            let total = content.lines().count();
-            return Err(Error::Tool(format!(
-                "Error: Line offset {} exceeds file length ({total} lines)",
-                args.offset
-            )));
+        let result = self.backend.ls(&path, run).await?;
+        if let Some(error) = result.error {
+            return Ok(ToolOutput::error(format!("Error: {error}")));
         }
-        let mut page = Page::default();
-        for _ in 0..args.limit {
-            let Some((number, line)) = lines.peek() else { break };
-            if !page.push(&format!("{:>6}\t{}", number + 1, shorten(line))) {
-                break;
-            }
-            lines.next();
-        }
-        let mut text = page.0;
-        if let Some((next, _)) = lines.peek() {
-            let _ = write!(text, "[more lines follow; continue with offset {next}]");
-        }
-        Ok(text.into())
+        let scope = VirtualPath::parse(&path).ok().and_then(|dir| self.bulk_scope(&dir, None));
+        let paths = result
+            .entries
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| entry.path)
+            .filter(|entry| !self.denied(Operation::Read, entry, scope.as_deref()))
+            .collect();
+        Ok(format_file_paths(paths).into())
     }
 
-    /// The text of each page, under a line that names the page. Layout is lost.
-    #[cfg(feature = "pdf")]
-    async fn read_pdf(&self, path: &VirtualPath, run: Run<'_>) -> Result<String> {
-        use langchain_document_loaders::{PdfLoader, load_async};
-        let bytes = self.backend.read_bytes(path, run).await?;
-        let bytes = bytes.ok_or_else(|| not_found(path))?;
-        let pages = load_async(PdfLoader::from_bytes(bytes))
-            .await
-            .map_err(|e| Error::Tool(format!("the PDF could not be read: {e}")))?;
-        let mut text = String::new();
-        for (number, page) in pages.iter().enumerate() {
-            let _ = writeln!(text, "--- page {} ---", number + 1);
-            let _ = writeln!(text, "{}", page.page_content.trim_end());
-        }
-        Ok(text)
-    }
-
-    /// Images, audio, and video are shown to the model in a message after the
-    /// tool results, because tool results are text for most providers.
-    async fn read_media(
+    pub(super) async fn read_file(
         &self,
-        path: &VirtualPath,
-        media_type: &'static str,
+        args: ReadFile,
+        call_id: &str,
         run: Run<'_>,
     ) -> Result<ToolOutput> {
-        let task_id = run.context.task_id().to_owned();
-        let bytes = self.backend.read_bytes(path, run).await?;
-        let bytes = bytes.ok_or_else(|| not_found(path))?;
-        let image = sniffed(media_type);
-        let max = if image { MAX_IMAGE_BYTES } else { MAX_MEDIA_BYTES };
-        if bytes.len() > max {
-            return Err(Error::Tool(format!("such files may be at most {max} bytes")));
-        }
-        // For common images the content decides, not the name.
-        let media_type = if image {
-            sniff_image(&bytes).ok_or_else(|| {
-                Error::Tool("the file is not a PNG, JPEG, GIF, or WebP image".into())
-            })?
-        } else {
-            media_type
+        let path = match validated(&args.file_path) {
+            Ok(path) => path,
+            Err(output) => return Ok(*output),
         };
-        let mut entry = serde_json::json!({ "path": path.as_str(), "media_type": media_type });
-        let blob = if self.offload_binary {
-            super::blobs::store(&*self.backend, bytes.clone(), run).await
-        } else {
-            None
-        };
-        match blob {
-            Some(blob) => entry["blob"] = Value::String(blob),
-            None => {
-                entry["data"] = base64::engine::general_purpose::STANDARD.encode(&bytes).into();
-            }
+        if let Some(error) = self.permission_error(Operation::Read, &path) {
+            return Ok(ToolOutput::error(error));
         }
-        let media = serde_json::Map::from_iter([(task_id, entry)]);
-        let update = AgentUpdate::default().with_data(IMAGES, Value::Object(media));
-        let what = if media_type.starts_with("image/") { "image" } else { "file" };
-        Ok(ToolOutput::from(format!(
-            "the {what} {path} ({media_type}) is shown in the next message"
-        ))
-        .with_update(update))
+        let read = self.backend.read_file(&path, args.offset, args.limit, run).await?;
+        Ok(self.handle_read_result(read, &path, call_id, args.offset, args.limit))
     }
+
+    /// Python's `_handle_read_result`.
+    fn handle_read_result(
+        &self,
+        read: ReadResult,
+        path: &str,
+        call_id: &str,
+        offset: i64,
+        limit: i64,
+    ) -> ToolOutput {
+        if let Some(error) = &read.error {
+            return ToolOutput::error(format!("Error: {error}"));
+        }
+        let Some(file_data) = read.file_data.clone() else {
+            return ToolOutput::error(format!("Error: no data returned for '{path}'"));
+        };
+        let video = self.video.as_deref();
+        let file_type = read_file_type(path, video.is_some());
+        let content = file_data.content;
+        let whole_file = read.start_line.is_none()
+            || (read.start_line == Some(1) && read.total_lines == read.end_line);
+        if let Some(empty) = check_empty_content(&content)
+            && whole_file
+        {
+            if content.is_empty() && read.no_lines_requested {
+                return NO_LINES_REQUESTED_WARNING.replace("{limit}", &limit.to_string()).into();
+            }
+            return empty.to_owned().into();
+        }
+        if let Some(decoder) = video
+            && file_type == FileType::Video
+        {
+            return handle_video_read(decoder, &content, path, call_id, offset, limit);
+        }
+        if file_data.encoding == "base64" || file_type != FileType::Text {
+            let kind = if file_type == FileType::Text { FileType::File } else { file_type };
+            let mime = guess_mime_type(path).unwrap_or("application/octet-stream");
+            let data = langchain::messages::DataContent::from_base64(mime, content);
+            let block = match kind {
+                FileType::Image => ContentBlock::Image(data),
+                FileType::Audio => ContentBlock::Audio(data),
+                FileType::Video => ContentBlock::Video(data),
+                _ => ContentBlock::File(data),
+            };
+            let mut output = ToolOutput::blocks(vec![block]);
+            output.additional_kwargs.insert("read_file_path".into(), path.into());
+            output.additional_kwargs.insert("read_file_media_type".into(), mime.into());
+            return output;
+        }
+        let (read, body) = prepare_read_window(read, &content, offset);
+        let notices: Vec<String> = clamped_offset_notice(offset).into_iter().collect();
+        truncate_paginated_read(&body, path, &read, self.token_limit, &notices).into()
+    }
+
     pub(super) async fn write_file(&self, args: WriteFile, run: Run<'_>) -> Result<ToolOutput> {
-        let path = file(&args.file_path)?;
-        self.refuse_denied(Operation::Write, &path)?;
-        // As in Python, an existing file is replaced.
-        let update = self.backend.write(&path, args.content, true, run).await?;
-        Ok(ToolOutput::from(format!("Updated file {path}")).with_update(update))
+        let path = match validated(&args.file_path) {
+            Ok(path) => path,
+            Err(output) => return Ok(*output),
+        };
+        if let Some(error) = self.permission_error(Operation::Write, &path) {
+            return Ok(ToolOutput::error(error));
+        }
+        let result = self.backend.write_file(&path, args.content, run).await?;
+        if let Some(error) = result.error {
+            return Ok(ToolOutput::error(error));
+        }
+        let written = result.path.unwrap_or(path);
+        Ok(ToolOutput::from(format!("Updated file {written}")).with_update(result.update))
     }
 
     pub(super) async fn edit_file(&self, args: EditFile, run: Run<'_>) -> Result<ToolOutput> {
-        let path = file(&args.file_path)?;
-        // As in Python, only writing is checked.
-        self.refuse_denied(Operation::Write, &path)?;
-        let content = self.existing(&path, run).await?;
-        let (content, count) =
-            replace_string(&content, &args.old_string, &args.new_string, args.replace_all)
-                .map_err(Error::Tool)?;
-        let update = self.backend.write(&path, content, true, run).await?;
+        let path = match validated(&args.file_path) {
+            Ok(path) => path,
+            Err(output) => return Ok(*output),
+        };
+        if let Some(error) = self.permission_error(Operation::Write, &path) {
+            return Ok(ToolOutput::error(error));
+        }
+        let result = self
+            .backend
+            .edit(&path, &args.old_string, &args.new_string, args.replace_all, run)
+            .await?;
+        if let Some(error) = result.error {
+            return Ok(ToolOutput::error(error));
+        }
+        let edited = result.path.unwrap_or(path);
+        let count = result.occurrences.unwrap_or_default();
         Ok(ToolOutput::from(format!(
-            "Successfully replaced {count} instance(s) of the string in '{path}'"
+            "Successfully replaced {count} instance(s) of the string in '{edited}'"
         ))
-        .with_update(update))
+        .with_update(result.update))
+    }
+
+    /// Python's `_delete_target_may_have_descendants`.
+    async fn may_have_descendants(&self, target: &str, run: Run<'_>) -> Result<bool> {
+        if self.permissions.is_empty() {
+            return Ok(false);
+        }
+        let listed = self.backend.ls(target, run).await?;
+        if let Some(error) = &listed.error {
+            return Ok(!error.contains("not_a_directory"));
+        }
+        if listed.entries.as_ref().is_some_and(|entries| !entries.is_empty()) {
+            return Ok(true);
+        }
+        let parent = match target.trim_end_matches('/').rsplit_once('/') {
+            Some(("", _)) | None => "/",
+            Some((parent, _)) => parent,
+        };
+        let parent = self.backend.ls(parent, run).await?;
+        // Python's `_leaf_from_parent_listing`.
+        if parent.error.is_some() {
+            return Ok(true);
+        }
+        let target = target.trim_end_matches('/');
+        let found: Vec<_> = parent
+            .entries
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| entry.path.trim_end_matches('/') == target)
+            .collect();
+        Ok(found.is_empty() || found.iter().any(|entry| entry.is_dir == Some(true)))
     }
 
     pub(super) async fn delete(&self, args: Delete, run: Run<'_>) -> Result<ToolOutput> {
-        let path = file(&args.file_path)?;
-        // Python's `_delete_target_may_have_descendants`: only a path the
-        // backend confirms to be a plain file has nothing below it. Its
-        // listing of a file is the file alone, never so for a directory.
-        let has_descendants = !self.permissions.is_empty()
-            && self.backend.files(&path, 1, run).await? != std::slice::from_ref(&path);
-        // Python's `_delete_permission_error`. Rules asking for approval were
-        // checked before the call, for the whole subtree.
-        let patterns = self.permissions.delete_deny_patterns(&path, has_descendants);
+        let path = match validated(&args.file_path) {
+            Ok(path) => path,
+            Err(output) => return Ok(*output),
+        };
+        let has_descendants = self.may_have_descendants(&path, run).await?;
+        // Python's `_delete_permission_error`.
+        let target = match VirtualPath::parse(&path) {
+            Ok(target) => target,
+            Err(e) => return Ok(ToolOutput::error(format!("Error: {}", reason(e)))),
+        };
+        let patterns = self.permissions.delete_deny_patterns(&target, has_descendants);
         if !patterns.is_empty() {
-            return Err(Error::Tool(format!(
+            return Ok(ToolOutput::error(format!(
                 "Error: permission denied for write on {path} (matches deny rule(s): {})",
                 patterns.join(", ")
             )));
         }
-        // The name it resolves to, a link itself included.
         if !self.permissions.is_empty() {
-            let Ok(real) = self.backend.real_path(&path) else {
-                return Err(Error::Tool(format!("Error: cannot resolve {path}")));
+            let Ok(real) = self.backend.real_path(&target) else {
+                return Ok(ToolOutput::error(format!("Error: cannot resolve {path}")));
             };
-            if real != path
+            if real != target
                 && !self.permissions.delete_deny_patterns(&real, has_descendants).is_empty()
             {
-                return Err(Error::Tool(format!(
+                return Ok(ToolOutput::error(format!(
                     "Error: permission denied for write on {path} (resolves to {real})"
                 )));
             }
         }
-        let update = match self.backend.delete(&path, run).await {
-            Err(error) if FileOperationError::of(&error) == FileOperationError::FileNotFound => {
-                return Err(Error::Tool(format!("Error: File '{path}' not found")));
-            }
-            other => other?,
-        };
-        Ok(ToolOutput::from(format!("Deleted {path}")).with_update(update))
-    }
-
-    /// Readable files below a directory, filtered by a pattern.
-    async fn find(
-        &self,
-        dir: &VirtualPath,
-        pattern: Option<&str>,
-        run: Run<'_>,
-    ) -> Result<Vec<VirtualPath>> {
-        let pattern = match pattern {
-            Some(pattern) => {
-                let absolute = format!("/{}", pattern.trim_start_matches('/'));
-                Some(glob(&absolute, false)?.compile_matcher())
-            }
-            None => None,
-        };
-        let matches = |file: &VirtualPath| {
-            pattern.as_ref().is_none_or(|pattern| {
-                file.within(dir).is_some_and(|inner| pattern.is_match(inner.as_str()))
-            })
-        };
-        let mut files = self.backend.files(dir, MAX_FILES, run).await?;
-        files.retain(|file| self.allowed(Operation::Read, file) && matches(file));
-        Ok(files)
+        let result = self.backend.delete_file(&path, run).await?;
+        if let Some(error) = result.error {
+            return Ok(ToolOutput::error(error));
+        }
+        let deleted = result.path.unwrap_or(path);
+        Ok(ToolOutput::from(format!("Deleted {deleted}")).with_update(result.update))
     }
 
     pub(super) async fn glob_files(&self, args: GlobFiles, run: Run<'_>) -> Result<ToolOutput> {
-        let dir = VirtualPath::parse(&args.path)?;
-        let files = self.find(&dir, Some(&args.pattern), run).await?;
-        let mut page = Page::default();
-        let complete = files.iter().all(|file| page.push(file.as_str()));
-        Ok(page.finish(complete, "no files match").into())
+        let permission_path = match validated(args.path.as_deref().unwrap_or("/")) {
+            Ok(path) => path,
+            Err(output) => return Ok(*output),
+        };
+        let parsed = VirtualPath::parse(&permission_path);
+        if let Ok(parsed) = &parsed
+            && self.permissions.check(Operation::Read, parsed) == Access::Deny
+        {
+            let hint = if args.path.is_none() { GLOB_PATHLESS_DENIED_HINT } else { "" };
+            return Ok(ToolOutput::error(format!(
+                "Error: permission denied for read on {permission_path}{hint}"
+            )));
+        }
+        let resolved = match &parsed {
+            Ok(parsed) => self.resolved_permission_error(Operation::Read, parsed),
+            Err(_) if self.permissions.is_empty() => None,
+            Err(_) => Some(format!("Error: cannot resolve {permission_path}")),
+        };
+        if let Some(error) = resolved {
+            return Ok(ToolOutput::error(error));
+        }
+        let backend_path = args.path.as_ref().map(|_| permission_path.as_str());
+        let search = self.backend.glob(&args.pattern, backend_path, run);
+        let result = match tokio::time::timeout(
+            std::time::Duration::from_secs_f64(GLOB_TIMEOUT),
+            search,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                return Ok(ToolOutput::error(format!(
+                    "Error: glob timed out after {GLOB_TIMEOUT:?}s. Try a more specific pattern or \
+                     a narrower path."
+                )));
+            }
+        };
+        let result = match result {
+            Ok(result) => result,
+            Err(Error::Tool(e) | Error::InvalidInput(e)) => {
+                return Ok(ToolOutput::error(format!("Error: glob failed: {e}")));
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(error) = result.error {
+            return Ok(ToolOutput::error(format!("Error: {error}")));
+        }
+        let scope = parsed.ok().and_then(|dir| self.bulk_scope(&dir, Some(&args.pattern)));
+        let paths = result
+            .matches
+            .unwrap_or_default()
+            .into_iter()
+            .map(|info| info.path)
+            .filter(|found| !self.denied(Operation::Read, found, scope.as_deref()))
+            .collect();
+        Ok(format_glob_tool_result(paths, result.truncated, result.truncation_reason).into())
     }
 
     pub(super) async fn grep(&self, args: Grep, run: Run<'_>) -> Result<ToolOutput> {
-        if args.pattern.is_empty() {
-            return Err(Error::Tool("`pattern` is empty".into()));
-        }
-        let dir = VirtualPath::parse(&args.path)?;
-        let mut page = Page::default();
-        let mut complete = true;
-        'files: for file in self.find(&dir, args.glob.as_deref(), run).await? {
-            // Files that are not text or too large are skipped.
-            let content = match self.backend.read(&file, run).await {
-                Ok(Some(content)) if content.contains(&args.pattern) => content,
-                Ok(_) | Err(Error::Tool(_)) => continue,
-                Err(error) => return Err(error),
-            };
-            let lines =
-                content.lines().enumerate().filter(|(_, line)| line.contains(&args.pattern));
-            match args.output_mode {
-                GrepOutput::FilesWithMatches => complete = page.push(file.as_str()),
-                GrepOutput::Count => complete = page.push(&format!("{file}: {}", lines.count())),
-                GrepOutput::Content => {
-                    for (number, line) in lines {
-                        complete = page.push(&format!("{file}:{}: {}", number + 1, shorten(line)));
-                        if !complete {
-                            break 'files;
-                        }
-                    }
+        let path = match &args.path {
+            Some(path) => {
+                let path = match validated(path) {
+                    Ok(path) => path,
+                    Err(output) => return Ok(*output),
+                };
+                if let Some(error) = self.permission_error(Operation::Read, &path) {
+                    return Ok(ToolOutput::error(error));
                 }
+                Some(path)
             }
-            if !complete {
-                break;
-            }
+            None => None,
+        };
+        if args.max_count == Some(0) {
+            return Err(Error::InvalidInput("max_count: Input should be greater than 0".into()));
         }
-        Ok(page.finish(complete, "no matches").into())
+        let max_count = args.max_count.map(|count| count as usize).or(self.grep_max_count);
+        let options = GrepOptions { max_count, ignore_case: args.ignore_case };
+        let result = self
+            .backend
+            .grep(&args.pattern, path.as_deref(), args.glob.as_deref(), options, run)
+            .await?;
+        let result = crate::backends::protocol::apply_grep_max_count(result, max_count);
+        let matches = result.matches.clone().unwrap_or_default();
+        let had_matches = !matches.is_empty();
+        let scope = VirtualPath::parse(path.as_deref().unwrap_or("/"))
+            .ok()
+            .and_then(|dir| self.bulk_scope(&dir, None));
+        let filtered = matches
+            .into_iter()
+            .filter(|found| !self.denied(Operation::Read, &found.path, scope.as_deref()))
+            .collect();
+        let result = GrepResult { matches: Some(filtered), ..result };
+        Ok(format_grep_tool_result(
+            result,
+            args.output_mode,
+            &args.pattern,
+            had_matches,
+            args.ignore_case,
+        ))
     }
 }
 
-/// Python's error for a missing file, `Error: File '...' not found`.
-fn not_found(path: &VirtualPath) -> Error {
-    Error::Tool(format!("Error: File '{path}' not found"))
+/// The text of an error.
+fn reason(error: Error) -> String {
+    match error {
+        Error::Tool(message) | Error::InvalidInput(message) => message,
+        error => error.to_string(),
+    }
 }
 
-/// Python's `EMPTY_OLD_STRING_ERROR`.
-const EMPTY_OLD_STRING_ERROR: &str =
-    "Error: old_string cannot be empty. Provide the exact text to replace.";
-
-/// Python's `perform_string_replacement`: the new content and the number of
-/// replacements, or the error text for the model.
-fn replace_string(
-    content: &str,
-    old: &str,
-    new: &str,
-    replace_all: bool,
-) -> std::result::Result<(String, usize), String> {
-    if old.is_empty() {
-        return Err(EMPTY_OLD_STRING_ERROR.to_owned());
-    }
-    let occurrences = content.matches(old).count();
-    if occurrences == 0 {
-        // A trailing newline the file lacks at its end.
-        if let Some(stripped) = old.strip_suffix('\n')
-            && !stripped.is_empty()
-            && content.ends_with(stripped)
-        {
-            let count = content.matches(stripped).count();
-            if count == 1 {
-                return Err("Error: old_string ends with a newline, but the file does not end \
-                            with a newline. Retry with the trailing newline removed from \
-                            old_string (and from new_string if it also ends with a newline)."
-                    .to_owned());
-            }
-            return Err(format!(
-                "Error: old_string ends with a newline, but the file does not end with a \
-                 newline. With the trailing newline removed, old_string would appear {count} \
-                 times in the file. Retry with the trailing newline removed and add surrounding \
-                 context so the match is unique."
-            ));
-        }
-        return Err(format!("Error: String not found in file: '{old}'"));
-    }
-    if occurrences > 1 && !replace_all {
-        return Err(format!(
-            "Error: String '{old}' appears {occurrences} times in file. Use replace_all=True to \
-             replace all instances, or provide a more specific string with surrounding context."
-        ));
-    }
-    Ok((content.replace(old, new), occurrences))
-}
-
-/// A path that can be a file.
-fn file(path: &str) -> Result<VirtualPath> {
-    let path = VirtualPath::parse(path)?;
-    if path == VirtualPath::root() {
-        return Err(Error::Tool("the path names no file".into()));
-    }
-    Ok(path)
-}
-
-/// Data field holding media read in this turn until the model sees them.
+/// Data field that once held media read in a turn; cleared by subagents.
 pub(crate) const IMAGES: &str = "images";
-const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
-const MAX_MEDIA_BYTES: usize = 20 * 1024 * 1024;
-
-/// Media type of a file that `read_file` shows instead of reading as text.
-fn media_type(path: &VirtualPath) -> Option<&'static str> {
-    let name = path.as_str().to_ascii_lowercase();
-    let extension = name.rsplit_once('.')?.1.to_owned();
-    Some(match extension.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "heic" => "image/heic",
-        "heif" => "image/heif",
-        "wav" => "audio/wav",
-        "mp3" => "audio/mpeg",
-        "aiff" => "audio/aiff",
-        "aac" => "audio/aac",
-        "ogg" => "audio/ogg",
-        "flac" => "audio/flac",
-        "mp4" => "video/mp4",
-        "mpeg" | "mpg" => "video/mpeg",
-        "mov" => "video/quicktime",
-        "avi" => "video/x-msvideo",
-        "flv" => "video/x-flv",
-        "webm" => "video/webm",
-        "wmv" => "video/x-ms-wmv",
-        "3gp" | "3gpp" => "video/3gpp",
-        _ => return None,
-    })
-}
-
-/// Whether the type is recognized from the content.
-fn sniffed(media_type: &str) -> bool {
-    matches!(media_type, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
-}
-
-fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        Some("image/png")
-    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
-    }
-}

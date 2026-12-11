@@ -79,12 +79,18 @@ async fn questions_are_answered_in_order() {
     // Continuing without an answer asks again instead of skipping the question.
     let again = graph.run(Input::Continue, &thread()).await.unwrap();
     assert_eq!(open(&again), open(&first));
-    assert!(graph.run(by_id(&[]), &thread()).await.is_err());
+    // As in Python, answers by identifier that name no open interrupt are
+    // ignored: the question is asked again.
+    let ignored = graph.run(by_id(&[]), &thread()).await.unwrap();
+    assert_eq!(open(&ignored), open(&first));
     let answer = |value| Input::Resume(Answers::One(value));
     let second = graph.run(answer(json!("Ada")), &thread()).await.unwrap();
     assert_eq!(open(&second)[0].value, json!({"age of": "Ada"}));
-    // An old identifier no longer counts.
-    assert!(graph.run(by_id(&[(&open(&first)[0], json!("Eve"))]), &thread()).await.is_err());
+    // An old identifier no longer counts. As in Python, the answer that
+    // named no interrupt stays saved with the step until the step is done,
+    // so the next question without an answer takes it again: "Ada" is no age.
+    let stale = graph.run(by_id(&[(&open(&first)[0], json!("Eve"))]), &thread()).await;
+    assert!(stale.unwrap_err().to_string().contains("unexpected answer"));
     // A wrong answer fails the run, as Python's `response_schema` raises,
     // without getting the thread stuck: the question stays open.
     let refused = graph.run(answer(json!("old")), &thread()).await.unwrap_err();
@@ -95,7 +101,9 @@ async fn questions_are_answered_in_order() {
     assert_eq!(state.interrupts[0].response_schema, None);
     let done = graph.run(answer(json!(36)), &thread()).await.unwrap();
     assert_eq!((done.status, done.state.0), (Status::Done, vec!["in".into(), "Ada 36".into()]));
-    assert!(graph.run(answer(json!(1)), &thread()).await.is_err());
+    // With no interrupt open, Python takes the answer and carries on.
+    let after = graph.run(answer(json!(1)), &thread()).await.unwrap();
+    assert_eq!(after.status, Status::Done);
 }
 
 #[tokio::test]
@@ -151,7 +159,13 @@ async fn nested_graphs_pause_and_continue_without_repeating_work() {
     let first = open(&graph.invoke("in".into(), &thread()).await.unwrap());
     assert_eq!(first.iter().map(|q| &q.value).collect::<Vec<_>>(), [&json!("a?"), &json!("b?")]);
     let one = Input::Resume(Answers::One(json!("A")));
-    assert!(graph.run(one, &thread()).await.is_err());
+    let Err(Error::Value(message)) = graph.run(one, &thread()).await else { panic!() };
+    assert_eq!(
+        message,
+        "When there are multiple pending interrupts, you must specify the interrupt id when \
+         resuming. Docs: \
+         https://docs.langchain.com/oss/python/langgraph/interrupts#handling-multiple-interrupts."
+    );
     let second = graph.run(by_id(&[(&first[1], json!("B"))]), &thread()).await.unwrap();
     assert_eq!(open(&second), first[..1]);
     let done = graph.run(by_id(&[(&first[0], json!("A"))]), &thread()).await.unwrap();
@@ -177,8 +191,11 @@ async fn finished_siblings_are_not_repeated_after_a_failure() {
         .compile_with(saved())
         .unwrap();
     assert!(graph.invoke("in".into(), &thread()).await.is_err());
+    // Python's live state: what the finished sibling wrote shows, and only
+    // the failed task is next.
     let state = graph.get_state(&thread()).await.unwrap().unwrap();
-    assert_eq!(state.state.0, ["in"]);
+    assert_eq!(state.state.0, ["in", "good"]);
+    assert_eq!(state.next, ["bad"]);
     assert_eq!(state.errors.len(), 1);
     broken.store(false, Ordering::SeqCst);
     let done = graph.run(Input::Continue, &thread()).await.unwrap();
@@ -360,7 +377,8 @@ async fn nodes_see_their_triggers_and_path_like_python() {
             async move {
                 let path = ctx.path().clone();
                 seen.lock().unwrap().push(("plan".into(), json!(ctx.triggers()), path));
-                Ok(Command::goto(vec![Goto::send("w", 1)?, Goto::send("w", 2)?]))
+                // The argument of a send is the input of the node: here its state.
+                Ok(Command::goto(vec![Goto::send("w", ["1"])?, Goto::send("w", ["2"])?]))
             }
         })
         .add_node("w", record(&seen))
@@ -619,17 +637,91 @@ async fn reapplied_results_are_reported_like_cached_ones() {
     for item in items {
         if let StreamItem::Event(event) = item.unwrap() {
             let kind = match event.kind {
-                EventKind::Started => "started".to_owned(),
-                EventKind::TaskStart(_) => "debug start".to_owned(),
-                EventKind::TaskResult(_) => "debug result".to_owned(),
+                EventKind::TaskStart(_) => "started".to_owned(),
+                EventKind::Debug(debug) if debug.kind == "task" => "debug start".to_owned(),
+                EventKind::Debug(debug) if debug.kind == "task_result" => "debug result".to_owned(),
                 EventKind::Update(value) => format!("update {value}"),
                 EventKind::CachedUpdate(value) => format!("cached {value}"),
-                EventKind::Ended => "ended".to_owned(),
+                EventKind::TaskResult(_) => "ended".to_owned(),
                 _ => continue,
             };
             seen.entry(event.node).or_default().push(kind);
         }
     }
     assert_eq!(seen["a"], ["started", "debug start", "cached \"a:yes\""]);
-    assert_eq!(seen["b"], ["started", "debug start", "debug result", "update \"b:ok\"", "ended"]);
+    assert_eq!(seen["b"], ["started", "debug start", "update \"b:ok\"", "ended", "debug result"]);
+}
+
+#[tokio::test]
+async fn strict_resumes_reject_unknown_and_ambiguous_answers() {
+    let effects = Arc::new(AtomicUsize::new(0));
+    let graph = nested(&effects);
+    let first = open(&graph.invoke("in".into(), &thread()).await.unwrap());
+    let strict = thread().with_strict_resume(true);
+    let reason = |error: Error| match error {
+        Error::UnknownInterrupt { reason, pending_ids, .. } => (reason, pending_ids.len()),
+        other => panic!("{other}"),
+    };
+    let one = Input::Resume(Answers::One(json!("A")));
+    assert_eq!(reason(graph.run(one, &strict).await.unwrap_err()), ("ambiguous".into(), 2));
+    let empty = Input::Resume(Answers::ById(BTreeMap::new()));
+    assert_eq!(reason(graph.run(empty, &strict).await.unwrap_err()), ("empty_map".into(), 2));
+    let unknown = "0123456789abcdef0123456789abcdef".to_owned();
+    let stale = Input::Resume(Answers::ById(BTreeMap::from([(unknown, json!("x"))])));
+    assert_eq!(reason(graph.run(stale, &strict).await.unwrap_err()), ("not_pending".into(), 2));
+    // An object keyed by interrupt ids is a map of answers, as in Python.
+    let map: serde_json::Map<String, Value> = first
+        .iter()
+        .map(|q| (q.id.clone(), json!(q.value.as_str().unwrap().to_uppercase())))
+        .collect();
+    let done = graph.run(Input::Resume(Answers::One(Value::Object(map))), &strict).await.unwrap();
+    assert_eq!(done.state.0[1], r#"["a?", "effect", "A?"] ["b?", "effect", "B?"]"#);
+}
+
+#[tokio::test]
+async fn a_checkpoint_without_channel_versions_is_not_forked() {
+    // Python's `forks` needs `is_resuming`: going back to a checkpoint with
+    // no channel versions saves no fork checkpoint.
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Fields {
+        log: Vec<String>,
+    }
+    impl State for Fields {
+        type Update = String;
+
+        fn apply(&mut self, update: String) -> Result<()> {
+            self.log.push(update);
+            Ok(())
+        }
+    }
+    let saver: Arc<dyn CheckpointSaver> = Arc::new(InMemorySaver::new());
+    let graph = StateGraph::<Fields>::new()
+        .add_node("a", |_, _| async { Ok("a".to_owned()) })
+        .add_edge(START, "a")
+        .compile_with(CompileOptions {
+            checkpointer: Some(Arc::clone(&saver)),
+            ..Default::default()
+        })
+        .unwrap();
+    let empty = checkpoint::Checkpoint::empty();
+    let metadata = checkpoint::CheckpointMetadata {
+        source: Some(Source::Loop),
+        step: Some(0),
+        ..Default::default()
+    };
+    let _ = saver
+        .put(&CheckpointConfig::new("t"), &empty, &metadata, &empty.channel_versions)
+        .await
+        .unwrap();
+    let _ = graph.run(Input::Continue, &thread().at_checkpoint(&empty.id)).await.unwrap();
+    let all = saver
+        .list(
+            Some(&CheckpointConfig { thread_id: "t".into(), ..Default::default() }),
+            &ListOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(all.iter().all(|t| t.metadata.source != Some(Source::Fork)), "{all:?}");
+    assert_eq!(all.len(), 1);
 }

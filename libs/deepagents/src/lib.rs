@@ -12,6 +12,8 @@
 
 mod agent;
 pub mod backends;
+#[cfg(feature = "code-interpreter")]
+pub mod code_interpreter;
 pub mod execute;
 #[cfg(feature = "dynamic-subagents")]
 mod js;
@@ -20,9 +22,9 @@ mod path;
 mod permissions;
 pub mod profiles;
 
-pub use agent::{DeepAgentBuilder, create_deep_agent};
+pub use agent::{DeepAgentBuilder, create_deep_agent, create_deep_agent_from};
 pub use backends::Backend;
-pub use middleware::{AsyncSubAgents, RubricInput, RubricMiddleware, SubAgent};
+pub use middleware::{AsyncSubAgent, AsyncSubAgents, RubricInput, RubricMiddleware, SubAgent};
 pub use path::VirtualPath;
 pub use permissions::{Access, Operation, Permission, Permissions};
 pub use profiles::{GeneralPurposeSubAgent, HarnessProfile, register_harness_profile};

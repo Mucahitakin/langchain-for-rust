@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::agents::nodes::Parts;
-use crate::agents::structured::{RETRIES_KEY, ResponseFormat, Structured, StructuredSetup};
+use crate::agents::structured::{ResponseFormat, Structured, StructuredSetup};
 use crate::agents::{AgentState, AgentTool, AgentUpdate, StateSchema, ToolOutput};
 
 /// Where a hook sends the agent instead of the usual next step, Python's
@@ -194,13 +194,28 @@ impl From<AgentUpdate> for Hook {
     }
 }
 
+/// Gives a middleware as [`Any`](std::any::Any), so code that holds it as
+/// `dyn Middleware` can tell its type, as Python's `isinstance`. Every
+/// middleware has it. Call it on the middleware, not on the `Arc` holding
+/// it: `(*middleware).as_any()`.
+pub trait AsAny: std::any::Any {
+    /// The middleware as `Any`, for `downcast_ref`.
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+impl<T: std::any::Any> AsAny for T {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 /// Changes how an agent works. Every method has a default that does nothing.
 ///
 /// `before_*` hooks run in the order the middleware was added, `after_*` hooks in
 /// reverse, and the first middleware wraps around the others. Hooks can run again
 /// after a failure or an interrupt.
 #[async_trait]
-pub trait Middleware: Send + Sync {
+pub trait Middleware: AsAny + Send + Sync {
     /// The name of this middleware, Python's `AgentMiddleware.name`: its hooks
     /// run in graph nodes named `"{name}.before_agent"`,
     /// `"{name}.before_model"`, `"{name}.after_model"`, and
@@ -605,6 +620,9 @@ impl NextModel<'_> {
         &self,
         error: &langchain_core::Error,
     ) -> Option<AiMessage> {
+        if let langchain_core::Error::StructuredOutputValidation { ai_message, .. } = error {
+            return Some(AiMessage::clone(ai_message));
+        }
         let invalid = self.invalid.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let message = error.to_string();
         invalid.as_ref().filter(|(m, _)| *m == message).map(|(_, reply)| reply.clone())
@@ -670,7 +688,21 @@ impl NextModel<'_> {
             reply.name = Some(name.to_owned());
         }
         // Python's `_handle_model_output`.
-        let retries = request.state.data.get(RETRIES_KEY).and_then(Value::as_u64).unwrap_or(0);
+        // Python keeps no count. The refused answers of this run are its
+        // replies since the last user message that called a
+        // structured-output tool, as a valid call ends the run.
+        let messages = &request.state.messages;
+        let since = messages
+            .iter()
+            .rposition(|m| matches!(m, Message::Human { .. }))
+            .map_or(0, |at| at + 1);
+        let refused = messages[since..]
+            .iter()
+            .filter(|m| {
+                matches!(m, Message::Ai(reply) if reply.tool_calls().any(|call| self.structured.offers(&call.name)))
+            })
+            .count();
+        let retries = u64::try_from(refused).unwrap_or(u64::MAX);
         let mut invalid = false;
         let handled = match self.structured.handle(&effective, &reply, retries, &mut invalid) {
             Ok(handled) => handled,
@@ -682,10 +714,7 @@ impl NextModel<'_> {
                 return Err(error);
             }
         };
-        let mut updates = Vec::new();
-        if handled.refused {
-            updates.push(AgentUpdate::default().with_data(RETRIES_KEY, (retries + 1).into()));
-        }
+        let updates = Vec::new();
         let mut result = vec![Message::Ai(reply)];
         result.extend(handled.messages.into_iter().map(Message::Tool));
         let structured_response =

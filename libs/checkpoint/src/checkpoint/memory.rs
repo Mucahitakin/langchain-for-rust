@@ -8,9 +8,10 @@ use async_trait::async_trait;
 use langchain_core::{Error, Result};
 use serde_json::Value;
 
+use super::maintenance::{self, Stored};
 use super::{
     ChannelVersions, Checkpoint, CheckpointConfig, CheckpointMetadata, CheckpointSaver,
-    CheckpointTuple, ListOptions, PendingWrite, write_index,
+    CheckpointTuple, ListOptions, PendingWrite, PruneStrategy, write_index,
 };
 use crate::serializer::{JsonPlusSerializer, Serializer};
 
@@ -18,12 +19,14 @@ type Typed = (String, Vec<u8>);
 /// (thread, namespace, checkpoint).
 type CheckpointKey = (String, String, String);
 
+#[derive(Clone)]
 struct Saved {
     checkpoint: Typed,
     metadata: Typed,
     parent: Option<String>,
 }
 
+#[derive(Clone)]
 struct StoredWrite {
     task_id: String,
     channel: String,
@@ -298,6 +301,172 @@ impl CheckpointSaver for InMemorySaver {
         storage.checkpoints.remove(thread_id);
         storage.writes.retain(|key, _| key.0 != thread_id);
         storage.blobs.retain(|key, _| key.0 != thread_id);
+        Ok(())
+    }
+
+    /// Deletes the checkpoints whose metadata has one of `run_ids` as
+    /// `run_id`, in every thread and namespace, with their writes and the
+    /// channel values no other checkpoint uses.
+    async fn delete_for_runs(&self, run_ids: &[String]) -> Result<()> {
+        if run_ids.is_empty() {
+            return Ok(());
+        }
+        let mut storage = self.storage();
+        let mut doomed = Vec::new();
+        for (thread, namespaces) in &storage.checkpoints {
+            for (ns, saved) in namespaces {
+                for (id, entry) in saved {
+                    let metadata: CheckpointMetadata = self.load(&entry.metadata)?;
+                    if metadata.run_id.as_ref().is_some_and(|run| run_ids.contains(run)) {
+                        doomed.push((thread.clone(), ns.clone(), id.clone()));
+                    }
+                }
+            }
+        }
+        self.remove(&mut storage, &doomed)
+    }
+
+    /// Copies every checkpoint, write and channel value of a thread, in all
+    /// namespaces, to another thread. A source without checkpoints copies
+    /// nothing.
+    async fn copy_thread(&self, source_thread_id: &str, target_thread_id: &str) -> Result<()> {
+        let mut storage = self.storage();
+        let Some(namespaces) = storage.checkpoints.get(source_thread_id).cloned() else {
+            return Ok(());
+        };
+        let target = storage.checkpoints.entry(target_thread_id.to_owned()).or_default();
+        for (ns, saved) in namespaces {
+            target.entry(ns).or_default().extend(saved);
+        }
+        let writes: Vec<_> = storage
+            .writes
+            .iter()
+            .filter(|(key, _)| key.0 == source_thread_id)
+            .map(|((_, ns, id), writes)| {
+                ((target_thread_id.to_owned(), ns.clone(), id.clone()), writes.clone())
+            })
+            .collect();
+        for (key, copied) in writes {
+            storage.writes.entry(key).or_default().extend(copied);
+        }
+        let blobs: Vec<_> = storage
+            .blobs
+            .iter()
+            .filter(|(key, _)| key.0 == source_thread_id)
+            .map(|((_, ns, channel, version), blob)| {
+                (
+                    (target_thread_id.to_owned(), ns.clone(), channel.clone(), version.clone()),
+                    blob.clone(),
+                )
+            })
+            .collect();
+        storage.blobs.extend(blobs);
+        Ok(())
+    }
+
+    /// Python `PostgresSaver.prune`'s strategies: [`PruneStrategy::Delete`]
+    /// deletes the threads; [`PruneStrategy::KeepLatest`] keeps the latest
+    /// checkpoint of each namespace (see [`maintenance::keep_latest`]) with
+    /// its writes and channel values, unsets the parent of a kept checkpoint
+    /// whose parent goes, and refuses, pruning nothing, if a thread uses a
+    /// `DeltaChannel`.
+    async fn prune(&self, thread_ids: &[String], strategy: PruneStrategy) -> Result<()> {
+        let mut storage = self.storage();
+        if strategy == PruneStrategy::Delete {
+            for thread in thread_ids {
+                storage.checkpoints.remove(thread);
+            }
+            storage.writes.retain(|key, _| !thread_ids.contains(&key.0));
+            storage.blobs.retain(|key, _| !thread_ids.contains(&key.0));
+            return Ok(());
+        }
+        let mut delta = Vec::new();
+        let mut plans = Vec::new();
+        for thread in thread_ids {
+            let Some(namespaces) = storage.checkpoints.get(thread) else { continue };
+            let mut stored = Vec::new();
+            for (ns, saved) in namespaces {
+                for (id, entry) in saved {
+                    let checkpoint = self.tuple(&storage, thread, ns, id, entry)?;
+                    if maintenance::uses_delta(&checkpoint.checkpoint, &checkpoint.metadata) {
+                        delta.push(thread.clone());
+                    }
+                    stored.push(Stored::of(
+                        ns,
+                        &checkpoint.checkpoint,
+                        &checkpoint.metadata,
+                        entry.parent.as_deref(),
+                    ));
+                }
+            }
+            let plan = maintenance::keep_latest(&stored, |ns, id| {
+                storage.writes.get(&(thread.clone(), ns.to_owned(), id.to_owned())).is_some_and(
+                    |writes| writes.values().any(|write| write.channel == super::TASKS),
+                )
+            });
+            plans.push((thread.clone(), stored, plan));
+        }
+        maintenance::refuse_delta(delta)?;
+        for (thread, stored, plan) in plans {
+            let doomed: Vec<_> = stored
+                .iter()
+                .filter(|c| !plan.keeps(&c.ns, &c.id))
+                .map(|c| (thread.clone(), c.ns.clone(), c.id.clone()))
+                .collect();
+            self.remove(&mut storage, &doomed)?;
+            for ns in &plan.calls {
+                storage.writes.retain(|key, _| !(key.0 == thread && key.1 == *ns));
+                storage.blobs.retain(|key, _| !(key.0 == thread && key.1 == *ns));
+                if let Some(namespaces) = storage.checkpoints.get_mut(&thread) {
+                    namespaces.remove(ns);
+                }
+            }
+            // Python `PRUNE_PARENTS_SQL`.
+            if let Some(namespaces) = storage.checkpoints.get_mut(&thread) {
+                for saved in namespaces.values_mut() {
+                    let ids: Vec<String> = saved.keys().cloned().collect();
+                    for entry in saved.values_mut() {
+                        if entry.parent.as_ref().is_some_and(|p| !ids.contains(p)) {
+                            entry.parent = None;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl InMemorySaver {
+    /// Deletes checkpoints with their writes, then the channel values that
+    /// no checkpoint of their namespace uses any more.
+    fn remove(&self, storage: &mut Storage, doomed: &[CheckpointKey]) -> Result<()> {
+        let mut touched = std::collections::BTreeSet::new();
+        for (thread, ns, id) in doomed {
+            storage.writes.remove(&(thread.clone(), ns.clone(), id.clone()));
+            if let Some(saved) = storage.checkpoints.get_mut(thread).and_then(|n| n.get_mut(ns)) {
+                saved.remove(id);
+                touched.insert((thread.clone(), ns.clone()));
+            }
+        }
+        for (thread, ns) in touched {
+            let mut used = std::collections::BTreeSet::new();
+            if let Some(saved) = storage.checkpoints.get(&thread).and_then(|n| n.get(&ns)) {
+                for entry in saved.values() {
+                    let checkpoint: Checkpoint = self.load(&entry.checkpoint)?;
+                    used.extend(checkpoint.channel_versions);
+                }
+            }
+            storage.blobs.retain(|key, _| {
+                key.0 != thread || key.1 != ns || used.contains(&(key.2.clone(), key.3.clone()))
+            });
+            if let Some(namespaces) = storage.checkpoints.get_mut(&thread) {
+                namespaces.retain(|_, saved| !saved.is_empty());
+                if namespaces.is_empty() {
+                    storage.checkpoints.remove(&thread);
+                }
+            }
+        }
         Ok(())
     }
 }

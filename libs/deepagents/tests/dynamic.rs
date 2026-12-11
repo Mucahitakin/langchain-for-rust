@@ -110,7 +110,7 @@ async fn a_question_pauses_the_script_and_finished_subagents_are_not_run_again()
     let outcome = agent.decide([(id.clone(), vec![Decision::Approve])], &thread).await.unwrap();
     assert_eq!(outcome.finish, Finish::Completed);
     assert_eq!(results(outcome.messages())[0], "AB");
-    assert_eq!(outcome.state.data["files"], json!({"/b": "B"}));
+    assert_eq!(contents(&outcome.state.data["files"]), json!({"/b": "B"}));
     // "one" was answered once; the rerun used the saved answer.
     assert_eq!(worker.requests().len(), 3);
 }

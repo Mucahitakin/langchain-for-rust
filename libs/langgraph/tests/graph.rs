@@ -63,7 +63,7 @@ async fn nodes_reached_by_several_edges_run_once_but_sends_run_each() {
         .add_node("plan", |_, _| async {
             Ok(Command::goto(vec![Goto::send("work", 1)?, Goto::send("work", 2)?]))
         })
-        .add_node("work", |_, ctx: Context| async move { Ok(format!("w{}", ctx.arg::<u32>()?)) })
+        .add_node_with_input("work", |n: u32, _| async move { Ok(format!("w{n}")) })
         .add_edge(START, "a")
         .add_edge(START, "b")
         .add_edge("a", "plan")
@@ -89,23 +89,31 @@ async fn routes_can_loop_and_are_limited() {
 #[tokio::test]
 async fn mistakes_are_found() {
     let a = || node(Built::new(), "a", 0);
-    for broken in [
-        a(),
-        a().add_edge(START, "x"),
-        a().add_edge(START, "a").add_edge("x", "a"),
-        node(a(), "a", 0).add_edge(START, "a"),
-        node(a(), END, 0).add_edge(START, "a"),
-        a().add_edge(START, "a").add_join(["a", "x"], "a"),
-        a().add_edge(START, "a").add_conditional_edges("a", |_: &Log| "a", ["x"]),
+    // Python's `ValueError`s, with its messages.
+    for (broken, expected) in [
+        (a(), "Graph must have an entrypoint: add at least one edge from START to another node"),
+        (a().add_edge(START, "x"), "Found edge ending at unknown node `x`"),
+        (a().add_edge(START, "a").add_edge("x", "a"), "Found edge starting at unknown node 'x'"),
+        (node(a(), "a", 0).add_edge(START, "a"), "Node `a` already present."),
+        (node(a(), END, 0).add_edge(START, "a"), "Node `__end__` is reserved."),
+        (a().add_edge(START, "a").add_join(["a", "x"], "a"), "Need to add_node `x` first"),
+        (
+            a().add_edge(START, "a").add_conditional_edges("a", |_: &Log| "a", ["x"]),
+            "At 'a' node, 'condition' branch found unknown target 'x'",
+        ),
     ] {
-        assert!(matches!(broken.compile(), Err(Error::Config(_))));
+        let Err(Error::Value(message)) = broken.compile() else { panic!("{expected}") };
+        assert_eq!(message, expected);
     }
     let undeclared = a().add_edge(START, "a").add_conditional_edges("a", |_: &Log| "a", [END]);
     assert!(undeclared.compile().unwrap().invoke("".into(), &RunConfig::default()).await.is_err());
     let unknown = Built::new()
         .add_node("a", |_, _| async { Ok(Command::goto("nowhere")) })
         .add_edge(START, "a");
-    assert!(unknown.compile().unwrap().invoke("".into(), &RunConfig::default()).await.is_err());
+    // As in Python, a goto to a node that does not exist writes to a channel
+    // that does not exist, which is ignored with a warning.
+    let out = unknown.compile().unwrap().invoke("".into(), &RunConfig::default()).await.unwrap();
+    assert_eq!(out.state.0, [""]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -186,10 +194,12 @@ async fn streams_everything_in_order_and_ends() {
                 let kind = match &event.kind {
                     EventKind::State(value) => format!("state {value}"),
                     EventKind::Update(value) => format!("update {value}"),
-                    EventKind::Message(chunk) => format!("message {}", chunk.text()),
+                    EventKind::Message { message: StreamMessage::Chunk(chunk), .. } => {
+                        format!("message {}", chunk.text())
+                    }
                     EventKind::Custom(value) => format!("custom {value}"),
-                    EventKind::Started => "started".into(),
-                    EventKind::Ended => "ended".into(),
+                    EventKind::TaskStart(_) => "started".into(),
+                    EventKind::TaskResult(_) => "ended".into(),
                     other => panic!("unexpected {other:?}"),
                 };
                 format!("{at}{} {kind}", event.node)
@@ -241,23 +251,22 @@ async fn failed_node_goes_to_its_error_handler_and_attempts_are_counted() {
             },
         )
         .add_node("never", |_, _| async { Ok("never".to_owned()) })
-        .add_node("handle", |_, ctx: Context| async move {
-            let failure: serde_json::Value = ctx.arg()?;
-            Ok(format!("{} failed: {}", failure["node"], failure["error"]))
-        })
         .add_edge(START, "flaky")
         .add_edge("flaky", "never")
-        .on_error("flaky", "handle");
+        .on_error("flaky", |_, _, failure: NodeError| async move {
+            Ok(format!("{} failed: {}", failure.node, failure.error))
+        });
     let log = logged(graph).await;
     assert_eq!(log.len(), 2, "{log:?}");
     // The third attempt failed with its own number.
-    assert!(log[1].starts_with("\"flaky\" failed:") && log[1].contains("3ms"), "{log:?}");
+    assert!(log[1].starts_with("flaky failed:") && log[1].contains("3ms"), "{log:?}");
 
     let unknown = Built::new()
         .add_node("a", |_, _| async { Ok(String::new()) })
         .add_edge(START, "a")
-        .on_error("a", "missing");
-    assert!(unknown.compile().is_err());
+        .on_error("missing", |_, _, _| async { Ok(String::new()) });
+    let Err(Error::Value(message)) = unknown.compile() else { panic!() };
+    assert_eq!(message, "Need to add_node `missing` first");
 }
 
 #[tokio::test(start_paused = true)]
@@ -315,26 +324,17 @@ fn draws_mermaid() {
         .add_edge("b c", "end")
         .compile()
         .unwrap();
-    let chart = graph.draw_mermaid();
-    assert!(chart.starts_with(
-        "graph TD;
+    let options = langgraph::drawing::MermaidOptions { with_styles: false, ..Default::default() };
+    assert_eq!(
+        graph.get_graph(false).draw_mermaid_with(&options).unwrap(),
+        r"graph TD;
+	__start__ --> a;
+	a -.-> __end__;
+	a -.-> b\20c;
+	b\20c --> end;
+	end --> __end__;
 "
-    ));
-    for line in [
-        "n_____start____([<p>__start__</p>]):::first",
-        "n_b_20_c(\"b c\")",
-        "n_____end____([<p>__end__</p>]):::last",
-        "n_____start____ --> n_a;",
-        "n_a -.-> n_b_20_c;",
-        "n_a -.-> n_____end____;",
-        "n_b_20_c --> n_end;",
-    ] {
-        assert!(
-            chart.contains(line),
-            "missing {line} in
-{chart}"
-        );
-    }
+    );
 }
 
 #[tokio::test]

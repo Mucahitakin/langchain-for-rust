@@ -320,6 +320,7 @@ fn error_text(error: &Error) -> String {
         | Error::Parse(text)
         | Error::LimitExceeded(text)
         | Error::Tool(text) => text.clone(),
+        Error::StructuredOutputValidation { message, .. } => message.clone(),
         other => other.to_string(),
     }
 }
@@ -335,6 +336,7 @@ fn error_kind(error: &Error) -> &'static str {
         Error::Config(_) => "Config",
         Error::Template(_) => "Template",
         Error::Parse(_) => "Parse",
+        Error::StructuredOutputValidation { .. } => "StructuredOutputValidationError",
         Error::Provider { .. } => "Provider",
         Error::Transport { .. } => "Transport",
         Error::Timeout(_) => "Timeout",

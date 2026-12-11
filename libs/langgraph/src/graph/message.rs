@@ -27,7 +27,7 @@ pub fn remove_all_messages() -> Message {
 /// - Otherwise a message of `right` whose id is already in the list replaces
 ///   that message in place, and any other is appended.
 /// - A [`RemoveMessage`] removes the message with its id. Removing an id
-///   that is in neither list is an [`Error::InvalidInput`], like Python's
+///   that is in neither list is an [`Error::Value`], like Python's
 ///   `ValueError`. A message added again after its removal in the same
 ///   `right` is kept.
 ///
@@ -65,7 +65,7 @@ pub fn add_messages_into(left: &mut Vec<Message>, right: Vec<Message>) -> Result
         let id = message.id().unwrap_or_default();
         if matches!(message, Message::Remove(_)) {
             if !known.contains(id) {
-                return Err(Error::InvalidInput(format!(
+                return Err(Error::Value(format!(
                     "Attempting to delete a message with an ID that doesn't exist ('{id}')"
                 )));
             }
@@ -103,6 +103,72 @@ pub fn add_messages_into(left: &mut Vec<Message>, right: Vec<Message>) -> Result
     Ok(())
 }
 
+/// The reducer of a [`DeltaChannel`](crate::channels::DeltaChannel) of
+/// messages, LangGraph's (experimental) `_messages_delta_reducer`: all the
+/// writes of a batch in one pass, so that replaying them in other batches
+/// gives the same list.
+///
+/// Each write is a list of messages or one message. The messages after the
+/// last [`REMOVE_ALL_MESSAGES`] replace everything before; a message without
+/// an id is appended, a [`RemoveMessage`] removes the message with its id
+/// (if there is one: unlike [`add_messages`], an unknown id is not an
+/// error), and a message with a known id replaces that message. Ids are not
+/// assigned here: as in Python, writes get theirs before they are saved.
+pub fn messages_delta_reducer(state: Vec<Message>, writes: Vec<Vec<Message>>) -> Vec<Message> {
+    let mut messages: Vec<Message> = writes.into_iter().flatten().collect();
+    let mut state = state;
+    if let Some(index) = messages
+        .iter()
+        .rposition(|m| matches!(m, Message::Remove(m) if m.id == REMOVE_ALL_MESSAGES))
+    {
+        state = Vec::new();
+        messages = messages.split_off(index + 1);
+    }
+    let mut index: HashMap<String, usize> =
+        state.iter().enumerate().filter_map(|(at, m)| Some((m.id()?.to_owned(), at))).collect();
+    let mut result: Vec<Option<Message>> = state.into_iter().map(Some).collect();
+    for message in messages {
+        let Some(id) = message.id().map(str::to_owned) else {
+            result.push(Some(message));
+            continue;
+        };
+        if matches!(message, Message::Remove(_)) {
+            if let Some(at) = index.remove(&id)
+                && let Some(slot) = result.get_mut(at)
+            {
+                *slot = None;
+            }
+        } else if let Some(slot) = index.get(&id).and_then(|at| result.get_mut(*at)) {
+            *slot = Some(message);
+        } else {
+            index.insert(id, result.len());
+            result.push(Some(message));
+        }
+    }
+    result.into_iter().flatten().collect()
+}
+
+/// [`messages_delta_reducer`] on JSON values, as a
+/// [`DeltaChannel`](crate::channels::DeltaChannel) holds them: a write that
+/// is not a list is one message.
+pub fn messages_delta_reducer_json(
+    state: serde_json::Value,
+    writes: Vec<serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let parse = |value: serde_json::Value| -> Result<Vec<Message>> {
+        match value {
+            serde_json::Value::Null => Ok(Vec::new()),
+            serde_json::Value::Array(_) => serde_json::from_value(value),
+            one => serde_json::from_value(one).map(|message| vec![message]),
+        }
+        .map_err(|e| Error::InvalidInput(format!("not messages: {e}")))
+    };
+    let state = parse(state)?;
+    let writes = writes.into_iter().map(parse).collect::<Result<Vec<_>>>()?;
+    serde_json::to_value(messages_delta_reducer(state, writes))
+        .map_err(|e| Error::InvalidInput(e.to_string()))
+}
+
 /// Python's `if m.id is None: m.id = str(uuid.uuid4())`: only a missing id
 /// is replaced; an empty one is kept, as is the id of a [`RemoveMessage`],
 /// which always has one.
@@ -129,6 +195,23 @@ mod tests {
     }
 
     // The cases of LangGraph's tests/test_messages.py.
+
+    #[test]
+    fn delta_reducer_is_batching_invariant() {
+        let state = vec![human("a", "1"), ai("b", "2")];
+        let first = vec![ai("b2", "2"), Message::Remove(RemoveMessage::new("1"))];
+        let second = vec![human("c", "3"), Message::Remove(RemoveMessage::new("9"))];
+        let apart = messages_delta_reducer(
+            messages_delta_reducer(state.clone(), vec![first.clone()]),
+            vec![second.clone()],
+        );
+        let together = messages_delta_reducer(state, vec![first, second]);
+        assert_eq!(apart, together);
+        assert_eq!(together.iter().map(Message::text).collect::<Vec<_>>(), ["b2", "c"]);
+        let cleared =
+            messages_delta_reducer(together, vec![vec![remove_all_messages(), human("d", "4")]]);
+        assert_eq!(cleared.len(), 1);
+    }
 
     #[test]
     fn add_single_message() {

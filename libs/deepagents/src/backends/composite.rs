@@ -7,7 +7,11 @@ use async_trait::async_trait;
 use langchain::agents::AgentUpdate;
 use langchain::{Error, Result};
 
-use super::base::{Backend, Entry, Run};
+use super::base::{Backend, Entry, Run, glob_files, search_files};
+use super::protocol::{
+    DeleteResult, EditResult, FileInfo, GlobResult, GrepOptions, GrepResult, LsResult, ReadResult,
+    WriteResult,
+};
 use super::sandbox::{
     FileDownloadResponse, FileOperationError, FileUploadResponse, SandboxBackend,
 };
@@ -67,6 +71,17 @@ impl CompositeBackend {
     /// Backends mounted strictly below a directory.
     fn below(&self, dir: &VirtualPath) -> impl Iterator<Item = &(VirtualPath, Arc<dyn Backend>)> {
         self.routes.iter().filter(move |(route, _)| route != dir && route.within(dir).is_some())
+    }
+
+    /// The one backend that holds everything below `path`, if no other is
+    /// mounted below it: the backend, its mount, and the path inside it.
+    fn single(&self, path: &str) -> Option<(&Arc<dyn Backend>, VirtualPath, String)> {
+        let path = VirtualPath::parse(path).ok()?;
+        if self.below(&path).next().is_some() {
+            return None;
+        }
+        let (backend, mount, inner) = self.find(&path);
+        Some((backend, mount, inner.as_str().to_owned()))
     }
 
     /// Whether a path reported by the backend at `mount` really belongs to it.
@@ -171,6 +186,189 @@ impl Backend for CompositeBackend {
         &self.artifacts_root
     }
 
+    /// Python's `CompositeBackend.ls`: the routed backend's entries, with
+    /// the mounted directories below the path.
+    async fn ls(&self, path: &str, run: Run<'_>) -> Result<LsResult> {
+        let Ok(dir) = VirtualPath::parse(path) else {
+            return Ok(LsResult {
+                error: Some(format!("Path '{path}': invalid_path")),
+                entries: None,
+            });
+        };
+        let (backend, mount, inner) = self.find(&dir);
+        let mut result = backend.ls(inner.as_str(), run).await?;
+        if let Some(entries) = &mut result.entries {
+            for entry in entries.iter_mut() {
+                entry.path = remount(&mount, &entry.path);
+            }
+            entries.retain(|entry| {
+                VirtualPath::parse(entry.path.trim_end_matches('/'))
+                    .is_ok_and(|path| self.visible(&path, &mount))
+            });
+            for (route, _) in self.below(&dir) {
+                if let Some(rest) = route.within(&dir) {
+                    let name = rest.relative().split('/').next().unwrap_or_default();
+                    let shown = format!("{}/", dir.join(name)?);
+                    if !entries.iter().any(|entry| entry.path == shown) {
+                        entries.push(FileInfo::new(shown, true, 0, String::new()));
+                    }
+                }
+            }
+            entries.sort_by(|a, b| a.path.cmp(&b.path));
+        }
+        Ok(result)
+    }
+
+    async fn read_file(
+        &self,
+        path: &str,
+        offset: i64,
+        limit: i64,
+        run: Run<'_>,
+    ) -> Result<ReadResult> {
+        let Ok(file) = VirtualPath::parse(path) else {
+            return Ok(ReadResult::error(format!("File '{path}' not found")));
+        };
+        let (backend, _, inner) = self.find(&file);
+        backend.read_file(inner.as_str(), offset, limit, run).await
+    }
+
+    async fn write_file(&self, path: &str, content: String, run: Run<'_>) -> Result<WriteResult> {
+        let Ok(file) = VirtualPath::parse(path) else {
+            return Ok(WriteResult::error(format!("Error writing file '{path}': invalid path")));
+        };
+        let (backend, _, inner) = self.find(&file);
+        let mut result = backend.write_file(inner.as_str(), content, run).await?;
+        if result.error.is_none() {
+            result.path = Some(path.to_owned());
+        }
+        Ok(result)
+    }
+
+    async fn edit(
+        &self,
+        path: &str,
+        old: &str,
+        new: &str,
+        replace_all: bool,
+        run: Run<'_>,
+    ) -> Result<EditResult> {
+        let Ok(file) = VirtualPath::parse(path) else {
+            return Ok(EditResult::error(format!("Error: File '{path}' not found")));
+        };
+        let (backend, _, inner) = self.find(&file);
+        let mut result = backend.edit(inner.as_str(), old, new, replace_all, run).await?;
+        if result.error.is_none() {
+            result.path = Some(path.to_owned());
+        }
+        Ok(result)
+    }
+
+    async fn delete_file(&self, path: &str, run: Run<'_>) -> Result<DeleteResult> {
+        let Ok(file) = VirtualPath::parse(path) else {
+            return Ok(DeleteResult {
+                error: Some(format!("Error: File '{path}' not found")),
+                ..DeleteResult::default()
+            });
+        };
+        if self.below(&file).next().is_some() {
+            return Ok(DeleteResult {
+                error: Some(format!(
+                    "Error deleting '{path}': this directory holds other storage; empty that first"
+                )),
+                ..DeleteResult::default()
+            });
+        }
+        let (backend, _, inner) = self.find(&file);
+        if inner == VirtualPath::root() {
+            return Ok(DeleteResult {
+                error: Some(format!(
+                    "Error deleting '{path}': this directory cannot be deleted as a whole"
+                )),
+                ..DeleteResult::default()
+            });
+        }
+        let mut result = backend.delete_file(inner.as_str(), run).await?;
+        if result.error.is_none() {
+            result.path = Some(path.to_owned());
+        }
+        Ok(result)
+    }
+
+    /// One backend searches what it holds; a search over several reads
+    /// their files.
+    async fn grep(
+        &self,
+        pattern: &str,
+        path: Option<&str>,
+        glob: Option<&str>,
+        options: GrepOptions,
+        run: Run<'_>,
+    ) -> Result<GrepResult> {
+        if let Some((backend, mount, inner)) = self.single(path.unwrap_or("/")) {
+            let mut result = backend.grep(pattern, Some(&inner), glob, options, run).await?;
+            if let Some(matches) = &mut result.matches {
+                for found in matches.iter_mut() {
+                    found.path = remount(&mount, &found.path);
+                }
+            }
+            return Ok(result);
+        }
+        search_files(self, pattern, path, glob, options, run).await
+    }
+
+    async fn glob(&self, pattern: &str, path: Option<&str>, run: Run<'_>) -> Result<GlobResult> {
+        if let Some((backend, mount, inner)) = self.single(path.unwrap_or("/")) {
+            let mut result = backend.glob(pattern, Some(&inner), run).await?;
+            if let Some(matches) = &mut result.matches {
+                for found in matches.iter_mut() {
+                    found.path = remount(&mount, &found.path);
+                }
+            }
+            return Ok(result);
+        }
+        glob_files(self, pattern, path, run).await
+    }
+
+    /// Python's `CompositeBackend.upload_files`: each file to its backend,
+    /// the responses in the order of the files.
+    async fn upload(
+        &self,
+        files: Vec<(VirtualPath, Vec<u8>)>,
+        run: Run<'_>,
+    ) -> Result<(Vec<FileUploadResponse>, AgentUpdate)> {
+        let mut responses = Vec::with_capacity(files.len());
+        let mut update = AgentUpdate::default();
+        for (path, content) in files {
+            let (backend, _, inner) = self.find(&path);
+            let (mut done, change) = backend.upload(vec![(inner, content)], run).await?;
+            update.merge(change);
+            let error = done.pop().and_then(|response| response.error);
+            responses.push(FileUploadResponse { path, error });
+        }
+        Ok((responses, update))
+    }
+
+    /// Python's `CompositeBackend.download_files`.
+    async fn download(
+        &self,
+        paths: &[VirtualPath],
+        run: Run<'_>,
+    ) -> Result<Vec<FileDownloadResponse>> {
+        let mut responses = Vec::with_capacity(paths.len());
+        for path in paths {
+            let (backend, _, inner) = self.find(path);
+            let mut done = backend.download(std::slice::from_ref(&inner), run).await?;
+            let response = done.pop().unwrap_or(FileDownloadResponse {
+                path: inner,
+                content: None,
+                error: Some(FileOperationError::Failed),
+            });
+            responses.push(FileDownloadResponse { path: path.clone(), ..response });
+        }
+        Ok(responses)
+    }
+
     /// Resolved by the backend the path is routed to, below its mount.
     fn real_path(&self, path: &VirtualPath) -> Result<VirtualPath> {
         let (backend, mount, inner) = self.find(path);
@@ -180,6 +378,18 @@ impl Backend for CompositeBackend {
     /// A sandbox if the default backend is one; commands run there.
     fn as_sandbox(&self) -> Option<&dyn SandboxBackend> {
         self.default.as_sandbox().map(|_| self as &dyn SandboxBackend)
+    }
+}
+
+/// A path reported by the backend mounted at `mount`, as the composite
+/// shows it.
+fn remount(mount: &VirtualPath, path: &str) -> String {
+    if *mount == VirtualPath::root() {
+        path.to_owned()
+    } else if path == "/" {
+        format!("{mount}/")
+    } else {
+        format!("{mount}{path}")
     }
 }
 

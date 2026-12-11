@@ -5,13 +5,16 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use langchain_core::{Error, Result};
-use langgraph_checkpoint::ThreadKey;
+use langgraph_checkpoint::checkpoint::progress::{PUSH, task_namespace, task_path_str};
+use langgraph_checkpoint::checkpoint::task_id;
+use langgraph_checkpoint::{CHECKPOINT_VERSION, RETURN, Task as Scheduled, TaskProgress};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::graph::{END, Graph, NodeOptions, START, State, StateGraph};
-use crate::runtime::{Context, Scope, Sink, Status, StreamMode, Trace, to_json};
+use crate::pregel::{CallOutcome, Start};
+use crate::runtime::{Context, Scope, Sink, StreamMode, Trace, to_json};
 
 /// Marks the names of task calls among the calls of a node. Names of graph
 /// calls never contain it, because [`Context::invoke`] escapes `%`.
@@ -22,26 +25,28 @@ pub(crate) fn is_task_call(name: &str) -> bool {
     name.contains(MARK)
 }
 
-/// Input and result of one task call.
+/// Input and result of one task call: the argument of the call, and its
+/// `RETURN` write.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct TaskState {
-    started: bool,
-    input: Value,
     #[serde(default)]
+    input: Value,
+    #[serde(default, rename = "__return__")]
     output: Value,
 }
 
-impl State for TaskState {
-    /// The first update is the input, the second one the result.
-    type Update = Value;
+/// The result of a task call, written to Python's `RETURN` channel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TaskReturn {
+    #[serde(rename = "__return__")]
+    value: Value,
+}
 
-    fn apply(&mut self, update: Value) -> Result<()> {
-        if self.started {
-            self.output = update;
-        } else {
-            self.started = true;
-            self.input = update;
-        }
+impl State for TaskState {
+    type Update = TaskReturn;
+
+    fn apply(&mut self, update: TaskReturn) -> Result<()> {
+        self.output = update.value;
         Ok(())
     }
 }
@@ -113,7 +118,7 @@ where
                 async move {
                     let input = I::deserialize(&state.input)
                         .map_err(|e| Error::InvalidInput(format!("unexpected task input: {e}")))?;
-                    to_json(&work(input, ctx).await?)
+                    Ok(TaskReturn { value: to_json(&work(input, ctx).await?)? })
                 }
             })
             .add_edge(START, &name)
@@ -129,6 +134,11 @@ where
 
     /// Calls the task as part of the node or task that `ctx` belongs to.
     ///
+    /// As in Python, the call is a task of the graph that runs `ctx`, with
+    /// Python's identifier: its writes (`__return__` with the result, or
+    /// its questions and their answers) are saved with the checkpoint the
+    /// caller runs at, and a caller that runs again gets the saved result.
+    ///
     /// The position of the call is taken now, not when the future is first
     /// polled, so start calls in the same order on every run. Futures of
     /// several calls can be joined to run them at the same time. If the task
@@ -143,57 +153,105 @@ where
         let graph = self.graph.clone();
         let ctx = ctx.clone();
         async move {
-            let (scope, input) = prepared?;
-            let handoff = Arc::clone(&scope.handoff);
+            let (scope, start) = prepared?;
+            let id = start.tasks.first().map(|task| task.id.clone()).unwrap_or_default();
             // Boxed because tasks can call tasks to any depth.
-            let output = Box::pin(graph.run_nested(input, scope)).await?;
-            if handoff.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
-                return Err(Error::InvalidInput(
-                    "a task cannot hand over to a parent graph".into(),
-                ));
-            }
-            match output.status {
-                Status::Done => O::deserialize(&output.state.output)
-                    .map_err(|e| Error::Parse(format!("saved task result does not fit: {e}"))),
-                Status::Interrupted(open) => {
+            let outcome =
+                Box::pin(crate::pregel::run_call(&graph.0, &start, &scope, ctx.remaining_steps))
+                    .await?;
+            match outcome {
+                CallOutcome::Finished(update) => {
+                    let value = update.map(|update| update.value).unwrap_or(Value::Null);
+                    // Kept for the caller if it runs again in this step.
+                    if scope.saver.is_some() {
+                        let result = serde_json::json!({
+                            "update": { RETURN: value },
+                            "goto": [],
+                        });
+                        let done = TaskProgress { result: Some(result), ..TaskProgress::default() };
+                        scope.calls.lock().unwrap_or_else(PoisonError::into_inner).insert(id, done);
+                    }
+                    O::deserialize(&value)
+                        .map_err(|e| Error::Parse(format!("saved task result does not fit: {e}")))
+                }
+                CallOutcome::Interrupted(open) => {
                     ctx.cell().pending.extend(open);
                     Err(Error::Interrupted)
                 }
-                Status::Paused => Err(Error::Interrupted),
             }
         }
     }
 
-    /// Takes the next position among the calls of `ctx` and sets up the run.
-    fn prepare(&self, ctx: &Context, input: &I) -> Result<(Arc<Scope>, Value)> {
+    /// Takes the next position among the calls of `ctx` and sets up the
+    /// call: Python's `prepare_push_task_functional`.
+    fn prepare(&self, ctx: &Context, input: &I) -> Result<(Arc<Scope>, Start<TaskState>)> {
         let input = to_json(input)?;
         let escaped = self.name.replace('%', "%25").replace('|', "%7C");
-        let name = {
+        let index = {
             let mut cell = ctx.cell();
             let index = cell.children.iter().filter(|name| name.contains(MARK)).count();
-            let name = format!("{escaped}{MARK}{index}");
-            cell.children.insert(name.clone());
-            name
+            cell.children.insert(format!("{escaped}{MARK}{index}"));
+            index
         };
         let scope = &ctx.scope;
-        let namespace = format!("{}|{}:{name}", scope.namespace, ctx.task.id);
-        let key =
-            scope.key.as_ref().map(|key| ThreadKey { namespace: namespace.clone(), ..key.clone() });
-        // The state of a task is internal; its result is reported as an update.
+        // Python's `checkpoint_ns` of the call, `caller|name`, and its
+        // identifier.
+        let caller_ns = ctx.checkpoint_ns();
+        let call_ns = task_namespace(&caller_ns, &self.name);
+        let step = ctx.step.to_string();
+        let caller_path = task_path_str(&ctx.path);
+        let index_text = index.to_string();
+        let id = task_id(
+            CHECKPOINT_VERSION,
+            &ctx.checkpoint_id,
+            &[&call_ns, &step, &self.name, PUSH, &caller_path, &index_text],
+        );
+        let path = Arc::new(serde_json::json!([PUSH, *ctx.path, index, true]));
+        let saved = scope
+            .calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+        // The events of a call are those of the caller's graph; its state
+        // and checkpoints are not shown.
         let sink = scope.sink.as_ref().map(|sink| Sink {
-            sender: sink.sender.clone(),
-            modes: sink.modes.iter().copied().filter(|mode| *mode != StreamMode::Values).collect(),
+            modes: sink
+                .modes
+                .iter()
+                .copied()
+                .filter(|mode| !matches!(mode, StreamMode::Values | StreamMode::Checkpoints))
+                .collect(),
+            functional_task: true,
+            ..sink.clone()
         });
         let child = Scope {
-            key,
-            namespace,
+            private: Arc::clone(&self.graph.0.private),
+            schema: self.graph.0.schema.clone(),
+            joins: Arc::new(crate::pregel::join_triggers(&self.graph.0.joins)),
+            node_metadata: Arc::clone(&self.graph.0.node_metadata),
             nested: true,
             sink,
             handoff: Arc::new(Mutex::new(None)),
+            call_ns: Some(Arc::from(caller_ns.as_str())),
             // The task is reported as a run of its node, not of its graph.
             trace: ctx.trace.as_ref().map(Trace::quiet),
             ..Scope::clone(scope)
         };
-        Ok((Arc::new(child), input))
+        let layout = crate::pregel::Layout::of(&child);
+        let mut task =
+            Scheduled::new(self.name.clone(), Some(serde_json::json!({ "input": input })));
+        task.id = id;
+        let start = Start::for_call(
+            &layout,
+            &ctx.checkpoint_id,
+            ctx.step,
+            task,
+            saved,
+            path,
+            ctx.resuming,
+        )?;
+        Ok((Arc::new(child), start))
     }
 }

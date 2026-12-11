@@ -14,11 +14,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 /// Key of [`AgentState::data`](super::AgentState::data) holding the structured
-/// answer as `{"name": schema name, "value": answer}`.
+/// answer itself, as Python's `structured_response`; the name of its schema
+/// is [`AgentState::response_name`](super::AgentState::response_name).
 pub(crate) const RESPONSE_KEY: &str = "structured_response";
-/// Key of [`AgentState::data`](super::AgentState::data) counting failed
-/// structured answers in the current run.
-pub(crate) const RETRIES_KEY: &str = "structured_output_retries";
 
 type Check = Arc<dyn Fn(&Value) -> std::result::Result<(), String> + Send + Sync>;
 type Handler = Arc<dyn Fn(&StructuredOutputError) -> Result<String> + Send + Sync>;
@@ -280,8 +278,6 @@ pub(crate) struct Handled {
     pub messages: Vec<ToolMessage>,
     /// The answer, with the name of its schema.
     pub response: Option<(String, Value)>,
-    /// Whether an answer was refused, which counts as a retry.
-    pub refused: bool,
 }
 
 /// What the agent was made with, Python's `initial_response_format`, and
@@ -376,7 +372,9 @@ impl StructuredSetup {
 
     /// Python's `_handle_model_output`: the structured answer of a reply,
     /// if any, with the results that follow it. `retries` counts refusals
-    /// earlier in the run, for [`ToolStrategy::with_max_retries`]. `invalid`
+    /// earlier in the run (its replies since the last user message that
+    /// called a structured-output tool), for
+    /// [`ToolStrategy::with_max_retries`]. `invalid`
     /// is set when the error is Python's `StructuredOutputValidationError`.
     pub fn handle(
         &self,
@@ -410,7 +408,7 @@ impl StructuredSetup {
                     Err(error) => {
                         let problem = StructuredOutputError::Invalid { name: display, error };
                         *invalid = true;
-                        Err(Error::Parse(problem.to_string()))
+                        Err(Error::structured_output_validation(problem.to_string(), reply.clone()))
                     }
                 }
             }
@@ -443,7 +441,6 @@ impl StructuredSetup {
                                         content,
                                     )],
                                     response: Some((call.name.clone(), call.args.clone())),
-                                    refused: false,
                                 });
                             }
                             Some(Err(error)) => {
@@ -465,10 +462,19 @@ impl StructuredSetup {
                         "structured output failed too often: {problem}"
                     )));
                 }
-                let content = strategy.handle_error(&problem).inspect_err(|_| {
-                    // Only Python's own error is `StructuredOutputValidationError`.
-                    *invalid &= matches!(strategy.on_error, OnError::Fail);
-                })?;
+                let content = match strategy.handle_error(&problem) {
+                    Ok(content) => content,
+                    Err(error) => {
+                        // Only Python's own error is `StructuredOutputValidationError`.
+                        *invalid &= matches!(strategy.on_error, OnError::Fail);
+                        return Err(match error {
+                            Error::Parse(message) if *invalid => {
+                                Error::structured_output_validation(message, reply.clone())
+                            }
+                            other => other,
+                        });
+                    }
+                };
                 *invalid = false;
                 // Python's `ToolMessage(content=error_message, ...)`, whose
                 // status stays "success".
@@ -478,7 +484,7 @@ impl StructuredSetup {
                         ToolMessage::new(call.id.clone(), call.name.clone(), content.clone())
                     })
                     .collect();
-                Ok(Handled { messages, response: None, refused: true })
+                Ok(Handled { messages, response: None })
             }
         }
     }
@@ -699,11 +705,6 @@ impl Structured {
             _ => Vec::new(),
         }
     }
-}
-
-/// The value stored under [`RESPONSE_KEY`].
-pub(crate) fn stored(name: &str, value: Value) -> Value {
-    json!({ "name": name, "value": value })
 }
 
 /// Checks `value` against the subset of JSON Schema that structured output

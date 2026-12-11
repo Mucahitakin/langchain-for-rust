@@ -67,7 +67,11 @@ libs/
     ├── neo4j/        Neo4jGraph, Neo4jVector, sohbet geçmişi, GraphCypherQAChain (HTTP Query API)
     ├── cloudflare/   Workers AI sohbet, embedding, rerank; Vectorize, D1, AI Search
     ├── apify/  exa/  Apify aktörleri ve dataset'leri; Exa arama
-    └── daytona/  runloop/  e2b/   deepagents için sandbox sağlayıcıları
+    ├── daytona/  runloop/  e2b/   deepagents için sandbox sağlayıcıları
+    ├── vercel/  databricks/       Vercel Sandbox ve Databricks sandbox'ları (REST)
+    ├── agentcore/    Bedrock AgentCore Code Interpreter (SigV4 + AWS event stream)
+    ├── modal/        Modal sandbox'ları (gRPC kontrol düzlemi + komut yönlendiricisi, tonic)
+    └── openshell/    NVIDIA OpenShell sandbox'ları (gRPC, tonic)
 ```
 
 ## Hangisi ne zaman?
@@ -138,7 +142,7 @@ let graph = StateGraph::<MyState>::new()
     .add_node("recover", recover)
     .on_error("fetch", "recover") // denemeler bitince hata buraya gider
     .compile()?;
-println!("{}", graph.draw_mermaid());
+println!("{}", graph.get_graph(false).draw_mermaid()?);
 ```
 
 Dinamik alt agent'lar (`deepagents` crate'inde `dynamic-subagents` özelliği): model, alt
@@ -467,7 +471,8 @@ Bunlar da yalnızca sahte sunucuyla test edildi.
   `SelfQueryRetriever` (vektör depoları için çeviriciler), `MultiVectorRetriever`,
   `TimeWeightedVectorStoreRetriever`, `MergerRetriever`, sıkıştırıcılar, `LLMListwiseRerank`.
 - **Entegrasyonlar:** Neo4j, Cloudflare, Apify, Exa, Figma, GitBook, Google Scholar/Trends/Lens/
-  Jobs/Finance/Places/Search, SearchApi; Daytona, Runloop ve E2B sandbox'ları.
+  Jobs/Finance/Places/Search, SearchApi; Daytona, Runloop, E2B,
+  Vercel, Databricks, Modal, Bedrock AgentCore ve NVIDIA OpenShell sandbox'ları.
 
 Gerçek sunucuya karşı test edilenler (Docker): Postgres (pgvector), MongoDB, Redis, Neo4j ve
 Shell'in Docker modu. Model sağlayıcıları ve bulut servisleri sahte sunucuyla test edilir.
@@ -506,15 +511,44 @@ Shell'in Docker modu. Model sağlayıcıları ve bulut servisleri sahte sunucuyl
 - **İnceleme:** her alanın kodu Python kaynağıyla satır satır karşılaştırılıp ~80 fark düzeltildi;
   ayrıntılar [docs/python-parity-gaps.md](docs/python-parity-gaps.md) "Durum" bölümünde.
 
+## Python eşitliği turu 5: agent durumu
+
+- **Kanal başına durum:** `create_agent` durumu Python gibi her anahtar için ayrı bir kanaldır.
+  `messages` `add_messages` ile birleşir, `jump_to` geçicidir, `run_model_call_count` gibi anahtarlar
+  `UntrackedValue` olur (sürüm alır, değeri kaydedilmez). Reducer'lı kanallar şemadaki tipin boş
+  değeriyle (`0`, `{}`, `[]`, `""`) başlar. Bildirilmemiş anahtarlara yazılanlar Python gibi atılır;
+  middleware'ler yazdıkları anahtarları `state_schema` ile bildirmelidir.
+- **Güncellemeler:** düz anahtarlar son yazılan değerle değiştirilir, okunan durumla birleştirilmez.
+  `structured_response` cevabın kendisidir. `tools` düğümüne Python'un `Send("tools", [tool_call])`
+  biçimi gider. Bir aracın `goto END` komutu Python gibi koşuyu bitirmez.
+- **DeltaChannel:** quickjs anlık görüntüsü, deepagents `files` ve derin agent `messages` kanalları.
+- **Eski checkpoint'ler:** bu sürümden önce Rust agent'larının kaydettiği checkpoint'ler (`data`,
+  `run`, `thread`, `finish` alanlı tek kanal) okunamaz. 1.0 öncesi bir biçim değişikliğidir; eski
+  thread'ler yeniden başlatılmalıdır.
+
+## Python eşitliği turu 6: LangGraph, kalıcılık ve Deep Agents
+
+- **LangGraph:** Python kanal modeli, düşük seviye Pregel API'si, alt graf düğümleri, giriş/çıkış
+  şemaları, zaman aşımı politikaları, `get_graph()` çizimi, v3 akış projeksiyonları. Sürüm
+  numaraları ve `versions_seen` Python'la aynı yazılır.
+- **Kalıcılık:** checkpoint'ler Python biçimindedir (msgpack ext tipleri, xxh3 interrupt id'leri,
+  `@task` PUSH write'ları); `EncryptedSerializer`, thread kopyalama/silme/budama; katı resume.
+- **Deep Agents:** QuickJS kod yorumlayıcısı (Python'un wasm'ı, aynı anlık görüntü biçimi), video,
+  `compact_conversation`, profiller ve skills; Modal, Vercel, AgentCore, Databricks, OpenShell.
+- **`dcode` CLI** (`libs/deepagents-cli`) ve **ACP sunucusu** (`libs/deepagents-acp`): Python'daki
+  Deep Agents Code'un Rust karşılığı — headless ve tam ekran arayüz, hook'lar, onay modları,
+  maliyet takibi (genai-prices verisi), `/mcp`, `/plugins`, `/auth`, `/offload`, prompt önbelleği
+  uyarıları.
+
 ## Henüz yok
 
 - **langgraph:** Python v3 akışının `run.values` / `run.messages` / alt graf görünümleri; düğüm
-  içinde yazılan `branch:to:X` kayıtları (kenarlar adım sonunda çözülür); DeltaChannel.
+  içinde yazılan `branch:to:X` kayıtları (kenarlar adım sonunda çözülür).
 - **langchain:** LangSmith'e gönderim (izleme `tracing` ve `CallbackHandler` ile yapılır).
   Kütüphane URL indirmez: Python'un indirip gömdüğü Google URL'leri `fileData` olarak gider.
 - **Metin bölme:** NLTK, spaCy ve Konlpy bölücüleri (saf Rust karşılığı yok).
 - **langchain-community:** Cloudflare Browser Run, Apify'ın yeni yardımcıları; tarayıcı gerektiren
   yükleyiciler eklenmeyecek.
-- **deepagents:** Modal ve NVIDIA OpenShell (gRPC), AgentCore, Vercel ve Databricks sandbox'ları.
-  Arka plan alt agent'ları aynı süreçte çalışır; Agent Server üzerinden uzak çalıştırma yoktur.
+- **deepagents:** Arka plan alt agent'ları aynı süreçte çalışır; Agent Server üzerinden uzak
+  çalıştırma yoktur.
 - **Bedrock** şimdilik yok. Sunucu, Studio ve LangSmith gibi platform ürünleri kapsam dışıdır.

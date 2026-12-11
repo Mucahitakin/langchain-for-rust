@@ -14,7 +14,10 @@ use langchain::core::messages::AiMessageChunk;
 use langchain::testing::FakeChatModel;
 use langchain::tools::FnTool;
 use langchain::*;
-use langgraph::{Event, EventKind, RunConfig, RunOutput, Status, StreamItem, StreamMode};
+use langgraph::{
+    Event, EventKind, ProtocolEvent, RunConfig, RunOutput, Status, StreamItem, StreamMessage,
+    StreamMode,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -47,47 +50,73 @@ fn output_pii(strategy: PiiStrategy) -> Pii {
     Pii::new(PiiKind::Email, strategy).unwrap().apply_to_output(true)
 }
 
-/// The events of a v3 stream, and its output.
-async fn run(agent: &Agent) -> Result<(Vec<Event>, Option<AgentState>)> {
+/// A v3 run of the agent.
+fn start(agent: &Agent) -> langgraph::GraphRunStream<AgentState> {
     let input = Agent::input(vec![Message::human("hi")]);
-    let mut stream = agent.stream_events_v3(input, &RunConfig::default(), &[]);
-    let (mut events, mut output) = (Vec::new(), None);
-    while let Some(item) = stream.next().await {
-        match item? {
-            StreamItem::Event(event) => events.push(event),
-            StreamItem::Output(done) => output = Some(done.state),
-        }
-    }
-    Ok((events, output))
+    agent.stream_events_v3(input, &RunConfig::default(), &[]).unwrap()
 }
 
-async fn events(agent: &Agent) -> Result<Vec<Event>> {
-    Ok(run(agent).await?.0)
+/// The main event log of a v3 run.
+async fn events(agent: &Agent) -> Result<Vec<ProtocolEvent>> {
+    let run = start(agent);
+    run.events().unwrap().collect::<Vec<_>>().await.into_iter().collect()
 }
 
-fn texts(events: &[Event]) -> Vec<String> {
-    let chunks = events.iter().filter_map(|event| match &event.kind {
-        EventKind::Message(chunk) => Some(chunk),
-        _ => None,
-    });
-    chunks.map(AiMessageChunk::text).collect()
+/// The protocol events of model output in the log.
+fn message_events(events: &[ProtocolEvent]) -> Vec<&serde_json::Value> {
+    events.iter().filter(|e| e.method == "messages").map(|e| &e.data[0]).collect()
+}
+
+/// Streamed text deltas, as they went out.
+fn texts(events: &[ProtocolEvent]) -> Vec<String> {
+    message_events(events)
+        .into_iter()
+        .filter(|e| e["event"] == "content-block-delta" && e["delta"]["type"] == "text-delta")
+        .map(|e| e["delta"]["text"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Whole text blocks, as their finish carries them.
+fn finished(events: &[ProtocolEvent]) -> Vec<String> {
+    message_events(events)
+        .into_iter()
+        .filter(|e| e["event"] == "content-block-finish" && e["content"]["type"] == "text")
+        .map(|e| e["content"]["text"].as_str().unwrap().to_owned())
+        .collect()
 }
 
 #[tokio::test]
 async fn streamed_text_is_redacted_even_when_split_across_chunks() {
     let reply = long_reply();
+    let redacted = reply.replace(EMAIL, "[REDACTED_EMAIL]");
     let agent = redacting(output_pii(PiiStrategy::Redact), model(vec![Ok(AiMessage::new(&reply))]));
     let events = events(&agent).await.unwrap();
     let texts = texts(&events);
-    // The ends of nodes were seen, but are not passed on, as in Python.
-    assert!(events.iter().all(|event| !matches!(event.kind, EventKind::Ended)));
+    // Tasks events feed LangGraph's projections and are not kept.
+    assert!(events.iter().all(|event| event.method != "tasks"));
     assert!(texts.iter().all(|text| !text.contains('@')), "{texts:?}");
-    assert_eq!(texts.concat(), reply.replace(EMAIL, "[REDACTED_EMAIL]"));
-    // Text further back than the lookback streams before the call ends, and
-    // the last 128 characters come out together at the end.
-    let first = texts.iter().position(|text| !text.is_empty()).unwrap();
-    assert!(first < texts.len() - 1, "{texts:?}");
-    assert_eq!(texts.last().unwrap().chars().count(), 128);
+    // Text further back than the lookback streams before the call ends; the
+    // last 128 characters are held back, and the finish carries it all.
+    let sent = texts.concat();
+    assert!(!sent.is_empty());
+    assert_eq!(sent.chars().count(), redacted.chars().count() - 128);
+    assert!(redacted.starts_with(&sent));
+    assert_eq!(finished(&events), [redacted]);
+}
+
+#[tokio::test]
+async fn the_messages_projection_shows_the_redacted_reply() {
+    let reply = long_reply();
+    let redacted = reply.replace(EMAIL, "[REDACTED_EMAIL]");
+    let agent = redacting(output_pii(PiiStrategy::Redact), model(vec![Ok(AiMessage::new(&reply))]));
+    let run = start(&agent);
+    let mut messages = run.messages().unwrap().subscribe().unwrap();
+    let first = messages.next().await.unwrap().unwrap();
+    let deltas: Vec<String> = first.text().stream().map(Result::unwrap).collect().await;
+    // The held-back tail comes from the finish, as Python's
+    // `ChatModelStream` takes it.
+    assert_eq!(deltas.concat(), redacted);
+    assert_eq!(first.output().await.unwrap().unwrap().text(), redacted);
 }
 
 #[tokio::test]
@@ -97,13 +126,8 @@ async fn short_replies_come_out_whole_at_the_end_of_the_call() {
         model(vec![Ok(AiMessage::new(format!("mail {EMAIL}")))]),
     );
     let events = events(&agent).await.unwrap();
-    let texts = texts(&events);
-    assert_eq!(texts.concat(), "mail alice@****.com");
-    assert_eq!(texts.last().unwrap(), "mail alice@****.com");
-    // The held-back text comes before the state after the model's step.
-    let last_text = events.iter().rposition(|e| matches!(e.kind, EventKind::Message(_)));
-    let last_state = events.iter().rposition(|e| matches!(e.kind, EventKind::State(_)));
-    assert!(last_text.unwrap() < last_state.unwrap());
+    assert_eq!(texts(&events).concat(), "");
+    assert_eq!(finished(&events), ["mail alice@****.com"]);
 }
 
 #[tokio::test]
@@ -120,18 +144,14 @@ async fn tool_events_and_state_snapshots_are_redacted() {
     let pii = Pii::new(PiiKind::Email, PiiStrategy::Redact).unwrap().apply_to_tool_results(true);
     let agent = redacting(pii, model(replies));
     let events = events(&agent).await.unwrap();
-    assert!(events.iter().all(|event| !format!("{event:?}").contains(EMAIL)), "{events:#?}");
-    let started = events.iter().find_map(|event| match &event.kind {
-        EventKind::ToolStarted(call) => Some(call.args.clone()),
-        _ => None,
-    });
-    assert_eq!(started.unwrap(), json!({ "text": "to [REDACTED_EMAIL]" }));
-    let ended = events.iter().find_map(|event| match &event.kind {
-        EventKind::ToolEnded(result) => Some(result.content.clone()),
-        _ => None,
-    });
-    assert_eq!(ended.unwrap(), "to [REDACTED_EMAIL]");
-    assert!(events.iter().any(|event| matches!(event.kind, EventKind::State(_))));
+    assert!(events.iter().all(|event| !event.to_json().to_string().contains(EMAIL)), "{events:#?}");
+    let tools: Vec<&serde_json::Value> =
+        events.iter().filter(|e| e.method == "tools").map(|e| &e.data).collect();
+    assert_eq!(tools[0]["event"], "tool-started");
+    assert_eq!(tools[0]["input"], json!({ "text": "to [REDACTED_EMAIL]" }));
+    let ended = tools.iter().find(|tool| tool["event"] == "tool-finished").unwrap();
+    assert_eq!(ended["output"]["content"], "to [REDACTED_EMAIL]");
+    assert!(events.iter().any(|event| event.method == "values"));
 }
 
 #[tokio::test]
@@ -142,6 +162,11 @@ async fn blocking_fails_the_stream() {
     );
     let error = events(&agent).await.unwrap_err();
     assert!(error.to_string().contains("Detected 1 instance(s) of email"), "{error}");
+    let run = start(&redacting(
+        output_pii(PiiStrategy::Block),
+        model(vec![Ok(AiMessage::new(format!("mail {EMAIL}")))]),
+    ));
+    assert!(run.output().await.is_err());
 }
 
 #[tokio::test]
@@ -187,49 +212,60 @@ async fn only_v3_streams_are_redacted() {
     let input = Agent::input(vec![Message::human("hi")]);
     let items: Vec<_> =
         agent.stream(input, &RunConfig::default(), &[StreamMode::Messages]).collect().await;
-    let events: Vec<Event> = items
+    let chunks: String = items
         .into_iter()
         .filter_map(|item| match item.unwrap() {
-            StreamItem::Event(event) => Some(event),
-            StreamItem::Output(_) => None,
+            StreamItem::Event(Event {
+                kind: EventKind::Message { message: StreamMessage::Chunk(chunk), .. },
+                ..
+            }) => Some(chunk.text()),
+            _ => None,
         })
         .collect();
-    assert_eq!(texts(&events).concat(), reply);
+    assert_eq!(chunks, reply);
 }
 
-/// Hides every state snapshot's text.
+/// Hides every state snapshot's text, before LangGraph's projections.
 struct Blank;
 
 impl langgraph::StreamTransformer for Blank {
-    fn event(&mut self, mut event: Event) -> Result<Vec<Event>> {
-        if let EventKind::State(state) = &mut event.kind {
-            *state = json!("hidden");
+    fn before_builtins(&self) -> bool {
+        true
+    }
+
+    fn init(&mut self) -> Vec<(String, langgraph::Projection)> {
+        Vec::new()
+    }
+
+    fn process(&mut self, event: &mut ProtocolEvent) -> Result<bool> {
+        if event.method == "values" {
+            event.data = json!("hidden");
         }
-        Ok(vec![event])
+        Ok(true)
     }
 }
 
 #[tokio::test]
 async fn the_output_is_the_run_s_own_but_the_snapshots_are_transformed() {
-    let blank: langgraph::StreamTransformerFactory = Arc::new(|| Box::new(Blank));
+    let blank: langgraph::StreamTransformerFactory =
+        Arc::new(|_: &[String]| Box::new(Blank) as Box<dyn langgraph::StreamTransformer>);
     let agent = Agent::builder(model(vec![Ok(AiMessage::new("hello"))]))
         .transformer(blank)
         .build()
         .unwrap();
-    let (events, output) = run(&agent).await.unwrap();
-    // Python's `run.output`, which `AgentOutcome` needs as the run left it.
-    let outcome = AgentOutcome::from(RunOutput { state: output.unwrap(), status: Status::Done });
+    let run = start(&agent);
+    // Python's `run.values`.
+    let values: Vec<serde_json::Value> =
+        run.values().unwrap().subscribe().unwrap().map(Result::unwrap).collect().await;
+    assert!(!values.is_empty() && values.iter().all(|state| *state == json!("hidden")));
+    // Python's `run.output` is what the graph streamed, before transformers.
+    let output = run.output().await.unwrap().unwrap();
+    assert_eq!(output["messages"][1]["content"][0]["text"], "hello", "{output}");
+    // The typed state, for `AgentOutcome`.
+    let done = run.result().await.unwrap().unwrap();
+    let outcome = AgentOutcome::from(RunOutput { state: done.state, status: Status::Done });
     assert_eq!(outcome.text(), "hello");
     assert_eq!(outcome.finish, Finish::Completed);
-    // Python's `run.values`.
-    let states: Vec<&serde_json::Value> = events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::State(state) => Some(state),
-            _ => None,
-        })
-        .collect();
-    assert!(!states.is_empty() && states.iter().all(|state| **state == json!("hidden")));
 }
 
 #[tokio::test]
@@ -257,6 +293,7 @@ async fn an_agent_inside_another_streams_through_the_outer_one_s_transformers() 
     let plain = Agent::builder(model(replies())).agent_tool(ask()).build().unwrap();
     let seen = events(&plain).await.unwrap();
     assert!(texts(&seen).concat().contains(EMAIL), "{seen:#?}");
+    assert!(seen.iter().any(|event| event.method == "messages" && !event.namespace.is_empty()));
     // With the transformer on the outer agent, the inner one's text is redacted.
     let outer = Agent::builder(model(replies()))
         .agent_tool(ask())
@@ -265,6 +302,6 @@ async fn an_agent_inside_another_streams_through_the_outer_one_s_transformers() 
         .unwrap();
     let seen = events(&outer).await.unwrap();
     assert!(seen.iter().any(|event| !event.namespace.is_empty()));
-    let texts = texts(&seen).concat();
+    let texts = finished(&seen).concat();
     assert!(!texts.contains(EMAIL) && texts.contains("[REDACTED_EMAIL]"), "{texts}");
 }

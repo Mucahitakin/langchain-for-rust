@@ -163,6 +163,78 @@ const PRUNE_DELETE_THREADS: &[&str] = &[
     "DELETE FROM checkpoint_writes WHERE thread_id = ANY($1)",
 ];
 
+/// Python `PRUNE_DELTA_THREADS_SQL`: the threads that use a `DeltaChannel`,
+/// with update counters in their metadata (or LangGraph.js's
+/// `delta_writes_versioned`) or a snapshot: an inline `true` with a blob
+/// behind it.
+const PRUNE_DELTA_THREADS: &str = "
+SELECT thread_id FROM checkpoints
+WHERE thread_id = ANY($1) AND (
+    metadata ? 'counters_since_delta_snapshot'
+    OR metadata ? 'delta_writes_versioned'
+)
+UNION
+SELECT c.thread_id
+FROM checkpoints c
+CROSS JOIN LATERAL jsonb_each(c.checkpoint -> 'channel_values') AS v
+CROSS JOIN LATERAL (
+    SELECT 1 FROM checkpoint_blobs b
+    WHERE b.thread_id = c.thread_id
+    AND b.checkpoint_ns = c.checkpoint_ns
+    AND b.channel = v.key
+    AND b.version = c.checkpoint -> 'channel_versions' ->> v.key
+    LIMIT 1
+) AS snapshot
+WHERE c.thread_id = ANY($1) AND v.value = 'true'::jsonb";
+
+/// The checkpoints of runs, for `delete_for_runs`.
+const RUN_CHECKPOINTS: &str = "
+DELETE FROM checkpoints WHERE metadata ->> 'run_id' = ANY($1)
+RETURNING thread_id, checkpoint_ns, checkpoint_id";
+
+/// The writes of deleted checkpoints, for `delete_for_runs`.
+const RUN_WRITES: &str = "
+DELETE FROM checkpoint_writes w
+USING unnest($1::text[], $2::text[], $3::text[]) AS d(thread_id, checkpoint_ns, checkpoint_id)
+WHERE w.thread_id = d.thread_id AND w.checkpoint_ns = d.checkpoint_ns
+AND w.checkpoint_id = d.checkpoint_id";
+
+/// The blobs no checkpoint of their namespace uses, in the namespaces of
+/// deleted checkpoints, for `delete_for_runs`.
+const RUN_BLOBS: &str = "
+DELETE FROM checkpoint_blobs b
+USING unnest($1::text[], $2::text[]) AS d(thread_id, checkpoint_ns)
+WHERE b.thread_id = d.thread_id AND b.checkpoint_ns = d.checkpoint_ns
+AND NOT EXISTS (
+    SELECT 1 FROM checkpoints c
+    WHERE c.thread_id = b.thread_id AND c.checkpoint_ns = b.checkpoint_ns
+    AND c.checkpoint -> 'channel_versions' ->> b.channel = b.version
+)";
+
+/// `copy_thread`: the rows of thread `$1` again under thread `$2`,
+/// replacing rows the target has with the same keys.
+const COPY_THREAD: &[&str] = &[
+    "INSERT INTO checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
+        type, checkpoint, metadata)
+    SELECT $2, checkpoint_ns, checkpoint_id, parent_checkpoint_id, type, checkpoint, metadata
+    FROM checkpoints WHERE thread_id = $1
+    ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id) DO UPDATE SET
+        parent_checkpoint_id = EXCLUDED.parent_checkpoint_id, type = EXCLUDED.type,
+        checkpoint = EXCLUDED.checkpoint, metadata = EXCLUDED.metadata",
+    "INSERT INTO checkpoint_blobs (thread_id, checkpoint_ns, channel, version, type, blob)
+    SELECT $2, checkpoint_ns, channel, version, type, blob
+    FROM checkpoint_blobs WHERE thread_id = $1
+    ON CONFLICT (thread_id, checkpoint_ns, channel, version) DO UPDATE SET
+        type = EXCLUDED.type, blob = EXCLUDED.blob",
+    "INSERT INTO checkpoint_writes (thread_id, checkpoint_ns, checkpoint_id, task_id, task_path,
+        idx, channel, type, blob)
+    SELECT $2, checkpoint_ns, checkpoint_id, task_id, task_path, idx, channel, type, blob
+    FROM checkpoint_writes WHERE thread_id = $1
+    ON CONFLICT (thread_id, checkpoint_ns, checkpoint_id, task_id, idx) DO UPDATE SET
+        task_path = EXCLUDED.task_path, channel = EXCLUDED.channel, type = EXCLUDED.type,
+        blob = EXCLUDED.blob",
+];
+
 /// Python `PRUNE_HEADS_SQL`: per namespace, the latest checkpoint, the
 /// parent it reads its pending sends from when it predates format 4, and
 /// the root graph's checkpoint its subgraph call started from, with whether
@@ -510,7 +582,13 @@ fn split_checkpoint(
     let mut blobs = BlobColumns::default();
     let mut kept = Map::new();
     for (channel, value) in std::mem::take(&mut stored.channel_values) {
-        if inline(&value) {
+        // Python marks a `_DeltaSnapshot` with an inline `true` and stores
+        // the snapshot as a blob.
+        let snapshot = langgraph_checkpoint::serializer::is_delta_snapshot(&value);
+        if snapshot {
+            kept.insert(channel.clone(), Value::Bool(true));
+        }
+        if !snapshot && inline(&value) {
             kept.insert(channel, value);
         } else if let Some(version) = new_versions.get(&channel) {
             check_text("channel name", &channel, 0, MAX_ID)?;
@@ -899,6 +977,51 @@ impl CheckpointSaver for PostgresSaver {
         Ok(())
     }
 
+    /// Deletes the checkpoints whose metadata has one of `run_ids` as
+    /// `run_id`, in every thread and namespace, with their writes and the
+    /// blobs no other checkpoint of their namespace uses, in one
+    /// transaction.
+    async fn delete_for_runs(&self, run_ids: &[String]) -> Result<()> {
+        if run_ids.is_empty() {
+            return Ok(());
+        }
+        let mut client = self.client().await?;
+        let transaction = client.transaction().await.map_err(database)?;
+        let rows = transaction.query(RUN_CHECKPOINTS, &[&run_ids]).await.map_err(database)?;
+        let (mut threads, mut namespaces, mut ids) = (Vec::new(), Vec::new(), Vec::new());
+        for row in &rows {
+            threads.push(row.try_get::<_, String>(0).map_err(database)?);
+            namespaces.push(row.try_get::<_, String>(1).map_err(database)?);
+            ids.push(row.try_get::<_, String>(2).map_err(database)?);
+        }
+        if !ids.is_empty() {
+            transaction
+                .execute(RUN_WRITES, &[&threads, &namespaces, &ids])
+                .await
+                .map_err(database)?;
+            let pairs: BTreeSet<(String, String)> = threads.into_iter().zip(namespaces).collect();
+            let (threads, namespaces): (Vec<String>, Vec<String>) = pairs.into_iter().unzip();
+            transaction.execute(RUN_BLOBS, &[&threads, &namespaces]).await.map_err(database)?;
+        }
+        transaction.commit().await.map_err(database)
+    }
+
+    /// Copies every checkpoint, blob and write of a thread, in all
+    /// namespaces, to another thread, in one transaction. A source without
+    /// checkpoints copies nothing.
+    async fn copy_thread(&self, source_thread_id: &str, target_thread_id: &str) -> Result<()> {
+        check_key(target_thread_id, "")?;
+        let mut client = self.client().await?;
+        let transaction = client.transaction().await.map_err(database)?;
+        for sql in COPY_THREAD {
+            transaction
+                .execute(*sql, &[&source_thread_id, &target_thread_id])
+                .await
+                .map_err(database)?;
+        }
+        transaction.commit().await.map_err(database)
+    }
+
     /// Python `prune`. [`PruneStrategy::Delete`] removes every checkpoint,
     /// write and blob of the threads in one transaction.
     /// [`PruneStrategy::KeepLatest`] keeps the latest checkpoint of each
@@ -909,7 +1032,8 @@ impl CheckpointSaver for PostgresSaver {
     /// checkpoint it started from is saved and not kept. Each thread is
     /// pruned in its own `REPEATABLE READ` transaction; one that another
     /// transaction changes meanwhile fails with a retryable error, leaving the
-    /// threads before it pruned.
+    /// threads before it pruned. As in Python, `KeepLatest` refuses threads
+    /// that use a `DeltaChannel`: if any does, nothing is pruned.
     async fn prune(&self, thread_ids: &[String], strategy: PruneStrategy) -> Result<()> {
         if thread_ids.is_empty() {
             return Ok(());
@@ -924,6 +1048,7 @@ impl CheckpointSaver for PostgresSaver {
                 transaction.commit().await.map_err(database)
             }
             PruneStrategy::KeepLatest => {
+                refuse_delta(&client, thread_ids).await?;
                 for thread_id in thread_ids {
                     let transaction = client
                         .build_transaction()
@@ -931,6 +1056,9 @@ impl CheckpointSaver for PostgresSaver {
                         .start()
                         .await
                         .map_err(database)?;
+                    // Catches a thread that started using a DeltaChannel
+                    // after the check of the batch.
+                    refuse_delta(&transaction, std::slice::from_ref(thread_id)).await?;
                     keep_latest(&transaction, thread_id).await?;
                     transaction.commit().await.map_err(database)?;
                 }
@@ -938,6 +1066,15 @@ impl CheckpointSaver for PostgresSaver {
             }
         }
     }
+}
+
+/// Python `_refuse_delta_threads`: `keep_latest` rebuilds nothing, so it
+/// refuses threads that use a `DeltaChannel`.
+async fn refuse_delta(client: &impl GenericClient, thread_ids: &[String]) -> Result<()> {
+    let rows = client.query(PRUNE_DELTA_THREADS, &[&thread_ids]).await.map_err(database)?;
+    let threads =
+        rows.iter().map(|row| row.try_get(0).map_err(database)).collect::<Result<Vec<String>>>()?;
+    langgraph_checkpoint::checkpoint::maintenance::refuse_delta(threads)
 }
 
 /// Python `_keep_latest` for one thread, without its `DeltaChannel` check.

@@ -159,12 +159,13 @@ fn a_mismatched_field_is_named() {
 
 #[test]
 fn updates_merge_with_replace_semantics() {
+    // As in Python, a key without a reducer takes the last value written.
     let mut first = AgentUpdate::default().set("tags", json!({"a": "1"})).unwrap();
     first.merge(AgentUpdate::default().with_data("tags", json!({"b": "2"})));
     let mut state = AgentState::default();
     state.data.insert("tags".into(), json!({"old": "x"}));
     langgraph::State::apply(&mut state, first).unwrap();
-    assert_eq!(state.data["tags"], json!({"a": "1", "b": "2"}));
+    assert_eq!(state.data["tags"], json!({"b": "2"}));
 }
 
 #[test]

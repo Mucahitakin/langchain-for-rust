@@ -1,0 +1,210 @@
+# Succeed when flag $argv[2] takes a required value at path $argv[1].
+function __dcode_needs_value
+    switch $argv[1]
+        case ''
+            switch $argv[2]
+                case '-a' '--agent' '-M' '--model' '--model-params' '--summarization-model' '--max-retries' '--profile-override' '--auto-classifier-model' '-m' '--message' '-s' '--skill' '--startup-cmd' '-n' '--non-interactive' '--max-turns' '--timeout' '--goal' '--rubric' '--rubric-model' '--rubric-max-iterations' '--recursion-limit' '--sandbox-id' '--sandbox-snapshot-name' '--sandbox-setup' '-S' '--shell-allow-list' '--mcp-config' '-e' '--extension' '--interpreter-tools' '--allow-fs-tools' '--install' '--uninstall'
+                    return 0
+            end
+        case 'agents reset'
+            switch $argv[2]
+                case '--agent' '--target'
+                    return 0
+            end
+        case 'skills list'
+            switch $argv[2]
+                case '--agent'
+                    return 0
+            end
+        case 'skills create'
+            switch $argv[2]
+                case '--agent'
+                    return 0
+            end
+        case 'skills info'
+            switch $argv[2]
+                case '--agent'
+                    return 0
+            end
+        case 'skills delete'
+            switch $argv[2]
+                case '--agent'
+                    return 0
+            end
+        case 'mcp login'
+            switch $argv[2]
+                case '--mcp-config'
+                    return 0
+            end
+        case 'auth set'
+            switch $argv[2]
+                case '--from-env' '--project' '--base-url'
+                    return 0
+            end
+        case 'threads list'
+            switch $argv[2]
+                case '--agent' '-n' '--limit' '--sort' '--branch'
+                    return 0
+            end
+        case 'completion'
+            switch $argv[2]
+                case '--prog'
+                    return 0
+            end
+    end
+    return 1
+end
+
+# Succeed when the command path before the cursor equals $argv[1].
+function __dcode_at
+    set -l tokens (commandline -opc)
+    set -e tokens[1]
+    set -l cmd ''
+    set -l skip 0
+    for w in $tokens
+        if test $skip -eq 1
+            set skip 0
+            continue
+        end
+        switch $w
+            case '--'
+                break
+            case '-*'
+                __dcode_needs_value "$cmd" $w; and set skip 1
+                continue
+        end
+        switch $cmd
+            case ''
+                switch $w
+                    case 'help'
+                        set cmd 'help'
+                    case 'agents'
+                        set cmd 'agents'
+                    case 'skills'
+                        set cmd 'skills'
+                    case 'mcp'
+                        set cmd 'mcp'
+                    case 'plugin' 'plugins'
+                        set cmd 'plugin'
+                    case 'config'
+                        set cmd 'config'
+                    case 'auth'
+                        set cmd 'auth'
+                    case 'threads'
+                        set cmd 'threads'
+                    case 'update'
+                        set cmd 'update'
+                    case 'doctor'
+                        set cmd 'doctor'
+                    case 'tools'
+                        set cmd 'tools'
+                    case 'install'
+                        set cmd 'install'
+                    case 'uninstall'
+                        set cmd 'uninstall'
+                    case 'completion'
+                        set cmd 'completion'
+                end
+            case 'agents'
+                switch $w
+                    case 'list' 'ls'
+                        set cmd 'agents list'
+                    case 'reset'
+                        set cmd 'agents reset'
+                end
+            case 'skills'
+                switch $w
+                    case 'list' 'ls'
+                        set cmd 'skills list'
+                    case 'create'
+                        set cmd 'skills create'
+                    case 'info'
+                        set cmd 'skills info'
+                    case 'delete'
+                        set cmd 'skills delete'
+                    case 'trust'
+                        set cmd 'skills trust'
+                end
+            case 'skills trust'
+                switch $w
+                    case 'list' 'ls'
+                        set cmd 'skills trust list'
+                    case 'revoke'
+                        set cmd 'skills trust revoke'
+                    case 'clear'
+                        set cmd 'skills trust clear'
+                end
+            case 'mcp'
+                switch $w
+                    case 'login'
+                        set cmd 'mcp login'
+                    case 'config'
+                        set cmd 'mcp config'
+                end
+            case 'plugin'
+                switch $w
+                    case 'list' 'ls'
+                        set cmd 'plugin list'
+                    case 'install'
+                        set cmd 'plugin install'
+                    case 'reinstall'
+                        set cmd 'plugin reinstall'
+                    case 'uninstall'
+                        set cmd 'plugin uninstall'
+                    case 'update'
+                        set cmd 'plugin update'
+                    case 'enable'
+                        set cmd 'plugin enable'
+                    case 'disable'
+                        set cmd 'plugin disable'
+                    case 'marketplace'
+                        set cmd 'plugin marketplace'
+                end
+            case 'plugin marketplace'
+                switch $w
+                    case 'list' 'ls'
+                        set cmd 'plugin marketplace list'
+                    case 'add'
+                        set cmd 'plugin marketplace add'
+                    case 'remove'
+                        set cmd 'plugin marketplace remove'
+                end
+            case 'config'
+                switch $w
+                    case 'get'
+                        set cmd 'config get'
+                    case 'path'
+                        set cmd 'config path'
+                end
+            case 'auth'
+                switch $w
+                    case 'list' 'ls'
+                        set cmd 'auth list'
+                    case 'set'
+                        set cmd 'auth set'
+                    case 'remove' 'rm' 'delete'
+                        set cmd 'auth remove'
+                    case 'status'
+                        set cmd 'auth status'
+                    case 'path'
+                        set cmd 'auth path'
+                end
+            case 'threads'
+                switch $w
+                    case 'list' 'ls'
+                        set cmd 'threads list'
+                    case 'delete'
+                        set cmd 'threads delete'
+                end
+            case 'tools'
+                switch $w
+                    case 'install'
+                        set cmd 'tools install'
+                    case 'list'
+                        set cmd 'tools list'
+                end
+        end
+    end
+    test "$cmd" = "$argv[1]"
+end
+

@@ -9,40 +9,59 @@ publish.workspace = true
 
 [features]
 # Scripts that start subagents, run by the Boa JavaScript engine.
-dynamic-subagents = ["dep:boa_engine", "dep:futures"]
-# Lets `read_file` read the text of PDF files.
-pdf = ["dep:langchain-document-loaders", "langchain-document-loaders/pdf"]
+dynamic-subagents = ["dep:boa_engine"]
+# A JavaScript interpreter tool, Python's `langchain_quickjs`: the QuickJS
+# WebAssembly engine of Python's `quickjs_rs` (`quickjs-guest/`), run by wasmtime.
+code-interpreter = ["dep:bsdiff", "dep:bzip2", "dep:hmac", "dep:wasmtime"]
+# Python's `FireworksPromptCachingMiddleware`, added to every agent as when
+# `langchain-fireworks` is installed.
+fireworks = ["dep:langchain-community", "langchain-community/fireworks"]
 
 [dependencies]
 async-trait.workspace = true
 base64 = "0.22"
 boa_engine = { version = "0.22", default-features = false, optional = true }
+bsdiff = { version = "0.2", optional = true }
+bzip2 = { version = "0.6", optional = true }
 cap-std = "4"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 fancy-regex = { version = "0.19", default-features = false, features = ["std", "unicode", "perf"] }
 fastrand.workspace = true
-futures = { workspace = true, optional = true }
+futures.workspace = true
 globset = { version = "0.4", default-features = false }
+hmac = { version = "0.13", optional = true }
+jpeg-encoder = "0.7"
 langchain.workspace = true
-langchain-document-loaders = { workspace = true, optional = true }
+langchain-community = { workspace = true, optional = true }
 langgraph.workspace = true
+reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync"] }
+tracing.workspace = true
+wasmtime = { version = "51", default-features = false, features = [
+    "cranelift",
+    "parallel-compilation",
+    "runtime",
+    "std",
+], optional = true }
+yaml-rust2 = { version = "0.10", default-features = false }
 
 [dev-dependencies]
 futures.workspace = true
 langchain = { workspace = true, features = ["anthropic", "ollama", "openai"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock.workspace = true
 
 [[test]]
 name = "dynamic"
 required-features = ["dynamic-subagents"]
 
 [[test]]
-name = "pdf"
-required-features = ["pdf"]
+name = "code_interpreter"
+required-features = ["code-interpreter"]
 
 [lints]
 workspace = true

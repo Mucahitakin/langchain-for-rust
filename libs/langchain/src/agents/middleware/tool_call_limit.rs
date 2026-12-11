@@ -113,7 +113,10 @@ impl Middleware for ToolCallLimit {
             "properties": {THREAD_COUNT_KEY: counts, RUN_COUNT_KEY: counts},
         });
         Ok(Some(
-            StateSchema::from_json_schema(schema)?.private(THREAD_COUNT_KEY).private(RUN_COUNT_KEY),
+            StateSchema::from_json_schema(schema)?
+                .private(THREAD_COUNT_KEY)
+                .private(RUN_COUNT_KEY)
+                .untracked(RUN_COUNT_KEY),
         ))
     }
 
@@ -152,10 +155,17 @@ impl Middleware for ToolCallLimit {
         let blocked_count = u64::try_from(blocked.len()).unwrap_or(u64::MAX);
         // Blocked calls count for the run, which attempted them, not the thread.
         let run = run + blocked_count;
+        // Python writes the whole maps: `{**counts, count_key: n}`.
+        let with = |field: &str, n: u64| {
+            let mut counts =
+                state.data.get(field).and_then(Value::as_object).cloned().unwrap_or_default();
+            counts.insert(key.clone(), json!(n));
+            Value::Object(counts)
+        };
         let counts = |thread: u64| -> AgentUpdate {
             AgentUpdate::default()
-                .with_data(THREAD_COUNT_KEY, json!({ key.clone(): thread }))
-                .with_data(RUN_COUNT_KEY, json!({ key.clone(): run }))
+                .with_data(THREAD_COUNT_KEY, with(THREAD_COUNT_KEY, thread))
+                .with_data(RUN_COUNT_KEY, with(RUN_COUNT_KEY, run))
         };
         if blocked.is_empty() {
             if allowed > 0 {

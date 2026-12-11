@@ -55,11 +55,13 @@ async fn profiles_apply_by_provider_and_model() {
             },
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     register_harness_profile(
         "prof-a:m1",
         HarnessProfile { base_system_prompt: Some("BASE-M1".into()), ..Default::default() },
-    );
+    )
+    .unwrap();
     let model = fake(vec![says("ok")]);
     let wrapped = Arc::new(Wrapped::new(model.clone()).named("prof-a", "m1"));
     let agent = create_deep_agent(wrapped).system("USER").build().unwrap();
@@ -109,7 +111,8 @@ async fn subagents_get_the_profile_prompts_over_their_own() {
             system_prompt_suffix: Some("SUFFIX-S".into()),
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     let task = |to: &str| calls(&[("task", json!({"subagent_type": to, "description": "x"}))]);
     let model =
         fake(vec![task("general-purpose"), says("gp"), task("helper"), says("h"), says("ok")]);
@@ -145,7 +148,7 @@ async fn profiles_can_drop_parts_but_not_the_file_system() {
             enabled: Some(false),
             ..Default::default()
         },
-        ..excluded(&["TodoListMiddleware", "patch_tool_calls"])
+        ..excluded(&["TodoListMiddleware", "PatchToolCallsMiddleware"])
     };
     let built = create_deep_agent(model.clone()).planning().harness_profile(no_gp).build();
     let _ = built.unwrap().run("go").await.unwrap();
@@ -217,6 +220,7 @@ async fn the_completion_callback_hears_the_end() {
 fn media(request: &langchain::ChatRequest) -> Vec<ContentBlock> {
     let blocks = request.messages.iter().flat_map(|message| match message {
         Message::Human { content, .. } => content.clone(),
+        Message::Tool(result) => result.content_blocks.clone(),
         _ => Vec::new(),
     });
     blocks.filter(|block| block.data().is_some()).collect()
@@ -224,16 +228,21 @@ fn media(request: &langchain::ChatRequest) -> Vec<ContentBlock> {
 
 #[tokio::test]
 async fn audio_is_read_or_described_by_what_the_model_accepts() {
-    let script = || {
-        vec![
-            calls(&[("write_file", json!({"file_path": "/song.mp3", "content": "ID3 fake"}))]),
-            calls(&[("read_file", json!({"file_path": "/song.mp3"}))]),
-            says("ok"),
-        ]
-    };
+    // As in Python, `read_file` sends the file's bytes in a block of the tool
+    // message; a model that cannot read it gets a note instead.
+    let dir = TempDir::new();
+    std::fs::write(dir.0.join("song.mp3"), "ID3 fake").unwrap();
+    let backend = || Arc::new(FilesystemBackend::new(&dir.0).unwrap());
+    let script = || vec![calls(&[("read_file", json!({"file_path": "/song.mp3"}))]), says("ok")];
     let model = fake(script());
-    let _ = create_deep_agent(model.clone()).build().unwrap().run("go").await.unwrap();
-    let request = &model.requests()[2];
+    let _ = create_deep_agent(model.clone())
+        .backend(backend())
+        .build()
+        .unwrap()
+        .run("go")
+        .await
+        .unwrap();
+    let request = &model.requests()[1];
     assert!(media(request).is_empty());
     let texts: Vec<String> = request.messages.iter().map(Message::text).collect();
     let note = "[audio/mpeg content of 8 bytes was left out: this model cannot read it]";
@@ -241,8 +250,9 @@ async fn audio_is_read_or_described_by_what_the_model_accepts() {
 
     let model = fake(script());
     let listener = Arc::new(Wrapped::new(model.clone()).accepting("audio/mpeg"));
-    let _ = create_deep_agent(listener).build().unwrap().run("go").await.unwrap();
-    let found = media(&model.requests()[2]);
+    let _ =
+        create_deep_agent(listener).backend(backend()).build().unwrap().run("go").await.unwrap();
+    let found = media(&model.requests()[1]);
     let data = base64::engine::general_purpose::STANDARD.encode("ID3 fake");
     assert_eq!(found, [ContentBlock::from_base64("audio/mpeg", data)]);
 }

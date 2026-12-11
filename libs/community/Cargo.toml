@@ -129,7 +129,7 @@ file-history = ["dep:async-trait", "dep:fastrand", "dep:langchain-core", "dep:se
 # Firestore chat message history over the Firestore REST API, with Google
 # credentials from `langchain-google-vertexai`.
 firestore = ["rest", "dep:fastrand", "dep:langchain-google-vertexai"]
-fireworks = ["openai-compatible"]
+fireworks = ["openai-compatible", "dep:tokio"]
 # HNSW vector store in process memory, persisted to a file.
 hnsw = ["dep:async-trait", "dep:fastrand", "dep:langchain-core", "dep:serde", "dep:serde_json"]
 huggingface = ["openai-compatible", "native"]
