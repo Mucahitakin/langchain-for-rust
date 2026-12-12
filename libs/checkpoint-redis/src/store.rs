@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use async_trait::async_trait;
+use langchain_core::utils::python::{float_value, json_dumps, non_finite_float};
 use langchain_core::{Error, Result, SecretString};
 use langgraph_checkpoint::store::index::{
     best_score, list_namespaces_in, literal_prefix, matches_filter, rank,
@@ -95,6 +96,12 @@ return 1
 /// `store_expiry` instead of RediSearch indexes, so filters and similarity
 /// are computed in Rust over the items under the searched prefix, with the
 /// semantics every other store has (Python ranks with RediSearch KNN).
+///
+/// Python's `json.dumps` writes `NaN` and the infinities, which RedisJSON
+/// refuses after the old item was deleted. So here too: putting a value that
+/// holds one fails **and the item already under the key is lost**, so check
+/// values that may hold one before putting them. A vector that holds one
+/// fails as well, and leaves the item without it and without a time to live.
 ///
 /// Expiry: by default Redis deletes expired items by itself, as in Python;
 /// the store's clock must then be the real time.
@@ -313,6 +320,23 @@ fn parse_item_key(item: &str) -> Option<(Vec<String>, String)> {
     Some((namespace, unsafe_id(key)))
 }
 
+/// redisvl's `RedisVLError` for a document RedisJSON does not accept.
+fn load_error(token: &str) -> Error {
+    Error::InvalidInput(format!("Failed to load data: Redis JSON cannot hold {token}"))
+}
+
+/// The first non-finite float of `value`.
+fn non_finite(value: &Value) -> Option<&Value> {
+    if non_finite_float(value).is_some() {
+        return Some(value);
+    }
+    match value {
+        Value::Array(items) => items.iter().find_map(non_finite),
+        Value::Object(map) => map.values().find_map(non_finite),
+        _ => None,
+    }
+}
+
 fn corrupt() -> Error {
     Error::Parse("stored item is not readable".into())
 }
@@ -411,9 +435,15 @@ impl Store for RedisStore {
         options: PutOptions,
     ) -> Result<()> {
         validate_put(self, namespace, &value, options.ttl)?;
-        let vectors = self.config.embed_value(&value, &options.index).await?;
+        if let Some(float) = non_finite(&value) {
+            self.delete_item(namespace, key).await?;
+            return Err(load_error(&json_dumps(float)));
+        }
+        let mut vectors = self.config.embed_value(&value, &options.index).await?;
+        let refused = vectors.iter().flatten().find(|x| !x.is_finite()).copied();
+        vectors.retain(|vector| vector.iter().all(|x| x.is_finite()));
         let now = self.config.now();
-        let ttl = self.config.ttl_ms(options.ttl);
+        let ttl = self.config.ttl_ms(options.ttl).filter(|_| refused.is_none());
         let script = Script::new(PUT);
         let mut invocation = script.key(self.item_key(namespace, key));
         invocation.key(self.vectors_key(namespace, key)).key(self.keys_key(namespace));
@@ -442,7 +472,7 @@ impl Store for RedisStore {
             invocation.arg(blob);
         }
         self.connection.run_script::<i64>(&invocation).await?;
-        Ok(())
+        refused.map_or(Ok(()), |x| Err(load_error(&json_dumps(&float_value(f64::from(x))))))
     }
 
     async fn get(&self, namespace: &[String], key: &str) -> Result<Option<Item>> {
@@ -591,6 +621,14 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn non_finite_floats_are_found_and_named() {
+        let value = serde_json::json!({"a": [1.5, {"b": {"$python_float": "-Infinity"}}]});
+        let error = load_error(&json_dumps(non_finite(&value).unwrap()));
+        assert!(error.to_string().contains("cannot hold -Infinity"), "{error}");
+        assert!(non_finite(&serde_json::json!({"a": [1.5, null]})).is_none());
+    }
 
     #[test]
     fn keys_round_trip() {

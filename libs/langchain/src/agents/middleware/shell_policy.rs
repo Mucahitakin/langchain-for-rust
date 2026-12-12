@@ -274,8 +274,10 @@ impl CodexSandboxExecutionPolicy {
 /// `/`. Only variables set with [`Shell::env`](super::Shell::env) reach the
 /// container (as `-e`); the `docker` CLI itself gets the environment of this
 /// process, so that it finds its daemon and configuration. The default image
-/// is `python:3.12-alpine3.19`, which has no bash, so the default shell for
-/// this policy is `/bin/sh`.
+/// is `python:3.12-alpine3.19`, which has no bash: as in Python, the default
+/// shell `/bin/bash` fails in it, so give
+/// [`shell_command(["/bin/sh"])`](super::Shell::shell_command) or an image with
+/// bash.
 ///
 /// How safe this is depends on the Docker daemon (rootless mode, `AppArmor` or
 /// `SELinux`) and on what [`extra_run_arg`](Self::extra_run_arg) adds. A
@@ -577,12 +579,11 @@ impl ExecutionPolicy {
         }
     }
 
-    /// The default shell for this policy when none is given.
+    /// The default shell when none is given: Python's `("/bin/bash",)`
+    /// whatever the policy and platform (on Windows it is not found, and
+    /// the session fails to start as Python's `FileNotFoundError` makes it).
     pub(super) fn default_shell(&self) -> Vec<String> {
-        match self {
-            Self::Docker(_) => vec!["/bin/sh".into()],
-            Self::Host(_) | Self::CodexSandbox(_) => host_shell(),
-        }
+        vec!["/bin/bash".into()]
     }
 
     /// How to start a shell, Python's `spawn`.
@@ -650,6 +651,7 @@ impl ExecutionPolicy {
 }
 
 /// `cmd.exe` on Windows, otherwise bash without start-up files, or `sh`.
+#[cfg(test)]
 pub(super) fn host_shell() -> Vec<String> {
     if cfg!(windows) {
         let program = std::env::var("ComSpec").unwrap_or_else(|_| {

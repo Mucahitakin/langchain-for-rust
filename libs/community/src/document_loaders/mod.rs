@@ -81,6 +81,8 @@ pub mod s3;
 pub mod sitemap;
 #[cfg(feature = "unstructured")]
 pub mod unstructured;
+#[cfg(feature = "unstructured-email")]
+mod unstructured_auto;
 #[cfg(any(feature = "unstructured-excel", feature = "unstructured-email"))]
 pub mod unstructured_elements;
 #[cfg(feature = "unstructured-email")]
@@ -91,6 +93,8 @@ pub mod unstructured_excel;
 pub mod unstructured_html;
 #[cfg(any(feature = "unstructured-excel", feature = "unstructured-email"))]
 mod unstructured_lang_tables;
+#[cfg(any(feature = "unstructured-excel", feature = "unstructured-email"))]
+pub mod unstructured_nlp;
 #[cfg(feature = "web")]
 pub mod web_base;
 #[cfg(feature = "youtube")]

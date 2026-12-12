@@ -1,0 +1,6 @@
+{
+  "lang": "en",
+  "name": "test_model",
+  "version": "1.0.0",
+  "spacy_version": ">=3.8.0,<3.9.0"
+}

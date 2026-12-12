@@ -34,9 +34,9 @@
 //!
 //! Differences from Python: query values are bound as text parameters
 //! that PostgreSQL parses with the type it infers for each placeholder,
-//! as psycopg does for strings; metadata columns are read through
-//! `to_jsonb`, so dates and times arrive as ISO strings rather than Python
-//! `datetime` objects; an [`InlineEmbeddings`] given with
+//! as psycopg does for strings; metadata columns hold
+//! asyncpg's values, with what JSON lacks in text form (a `datetime` is its
+//! `isoformat()`, a `timedelta` its `str()`, `bytes` base64); an [`InlineEmbeddings`] given with
 //! [`PGVectorStore::with_inline_embeddings`] stands for an embedding
 //! service with `embed_query_inline_template` (texts and queries embedded
 //! in the SQL); the per-call `hybrid_search_config` / `fts_query` keyword
@@ -47,6 +47,7 @@ mod filter;
 mod hybrid;
 mod indexes;
 mod param;
+mod values;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -826,7 +827,7 @@ impl PGVectorStore {
             .iter()
             .map(|(name, kind)| match kind {
                 Kind::Text => format!("\"{name}\"::text AS \"{name}\""),
-                Kind::Json => format!("to_jsonb(\"{name}\") AS \"{name}\""),
+                Kind::Json => values::select(name),
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -940,9 +941,10 @@ impl PGVectorStore {
                     .try_get::<_, Option<String>>(i)
                     .map_err(database)?
                     .map_or(Value::Null, Value::String),
-                Kind::Json => {
-                    row.try_get::<_, Option<Value>>(i).map_err(database)?.unwrap_or(Value::Null)
-                }
+                Kind::Json => row
+                    .try_get::<_, Option<Value>>(i)
+                    .map_err(database)?
+                    .map_or(Value::Null, |v| values::read(&v)),
             };
             values.push(value);
         }
@@ -1368,9 +1370,10 @@ impl PGVectorStore {
                         .try_get::<_, Option<String>>(i)
                         .map_err(database)?
                         .map_or(Value::Null, Value::String),
-                    Kind::Json => {
-                        row.try_get::<_, Option<Value>>(i).map_err(database)?.unwrap_or(Value::Null)
-                    }
+                    Kind::Json => row
+                        .try_get::<_, Option<Value>>(i)
+                        .map_err(database)?
+                        .map_or(Value::Null, |v| values::read(&v)),
                 };
                 let text = value.as_str().unwrap_or_default().to_owned();
                 let is_json_column = Some(name) == self.metadata_json_column.as_ref();
@@ -1497,7 +1500,11 @@ impl VectorStore for PGVectorStore {
         rows.iter()
             .map(|row| {
                 let mut metadata = match &self.metadata_json_column {
-                    Some(_) => match row.try_get::<_, Option<Value>>(n + 2).map_err(database)? {
+                    Some(_) => match row
+                        .try_get::<_, Option<Value>>(n + 2)
+                        .map_err(database)?
+                        .map(|v| values::read(&v))
+                    {
                         Some(Value::Object(map)) => map,
                         _ => Map::new(),
                     },
@@ -1505,7 +1512,7 @@ impl VectorStore for PGVectorStore {
                 };
                 for (i, column) in self.metadata_columns.iter().enumerate() {
                     let v: Option<Value> = row.try_get(i).map_err(database)?;
-                    metadata.insert(column.clone(), v.unwrap_or(Value::Null));
+                    metadata.insert(column.clone(), v.map_or(Value::Null, |v| values::read(&v)));
                 }
                 let id: Option<String> = row.try_get(n).map_err(database)?;
                 let content: Option<String> = row.try_get(n + 1).map_err(database)?;

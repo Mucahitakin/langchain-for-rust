@@ -392,7 +392,8 @@ impl FnAgentTool {
         O: Into<ToolOutput>,
     {
         let handler: Handler = Box::new(move |args, runtime| {
-            let call = serde_json::from_value::<A>(args).map(|args| function(args, runtime));
+            let call = langchain_core::utils::python::from_value::<A>(args)
+                .map(|args| function(args, runtime));
             Box::pin(async move {
                 let call = call.map_err(|e| {
                     Error::InvalidInput(format!("arguments do not match the schema: {e}"))

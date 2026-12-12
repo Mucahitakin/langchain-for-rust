@@ -8,7 +8,7 @@
 //! whose `text_as_html` is the table as `unstructured` renders it.
 
 use std::collections::BTreeSet;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek};
 use std::path::PathBuf;
 
 use async_trait::async_trait;
@@ -20,12 +20,34 @@ use super::excel_pandas::{
     Cell, Dtype, cell_text, format_column, header_labels, infer_column, py_float_repr, value_str,
 };
 use super::unstructured_elements::{
-    Element, LanguageOptions, UnstructuredMode, apply_metadata, classify, escape_html,
-    file_metadata, to_documents,
+    Element, LanguageOptions, UnstructuredMode, apply_metadata, classify, env_limit, escape_html,
+    file_metadata, thousands, to_documents,
 };
 
 const XLSX_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
-const XLS_TYPE: &str = "application/vnd.ms-excel";
+const OLE_SIGNATURE: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+/// `_reject_encrypted_workbook`: an OLE file that holds an encrypted OOXML
+/// package, or a workbook stream with a `FilePass` record after its `BOF`.
+fn is_encrypted(data: &[u8]) -> bool {
+    if !data.starts_with(OLE_SIGNATURE) {
+        return false;
+    }
+    let Ok(mut file) = cfb::CompoundFile::open(Cursor::new(data)) else { return false };
+    if file.is_stream("/EncryptionInfo") {
+        return true;
+    }
+    let Ok(mut stream) = file.open_stream("/Workbook") else { return false };
+    let mut header = [0; 4];
+    if stream.read_exact(&mut header).is_err() {
+        return false;
+    }
+    let length = i64::from(u16::from_le_bytes([header[2], header[3]]));
+    let mut next = [0; 2];
+    stream.seek_relative(length).is_ok()
+        && stream.read_exact(&mut next).is_ok()
+        && u16::from_le_bytes(next) == 0x2f
+}
 
 /// Loads Excel files (`.xlsx`, `.xls`) as `unstructured` does.
 #[derive(Debug, Clone)]
@@ -163,19 +185,19 @@ fn subtables(sheet: &Sheet) -> Vec<(usize, usize, usize, usize)> {
 }
 
 /// Renders rows as `_TableRowRenderer`: `<table>` with one `<tr>` per row
-/// (`<th>` cells for the header row), empty cells as `<td/>`; the text is
-/// every row's non-empty cells joined by spaces.
-fn render(rows: &[Vec<String>], header: Option<&[String]>) -> (String, String) {
+/// (`HtmlTable` makes the cells of the header row `<td>` too), empty cells
+/// as `<td/>`; the text is every row's non-empty cells joined by spaces.
+pub(crate) fn render(rows: &[Vec<String>], header: Option<&[String]>) -> (String, String) {
     let mut html = String::from("<table>");
     let mut texts = Vec::new();
-    let mut row_html = |cells: &[String], tag: &str| {
+    let mut row_html = |cells: &[String]| {
         html.push_str("<tr>");
         let mut row_text = Vec::new();
         for cell in cells {
             if cell.is_empty() {
-                html.push_str(&format!("<{tag}/>"));
+                html.push_str("<td/>");
             } else {
-                html.push_str(&format!("<{tag}>{}</{tag}>", escape_html(cell)));
+                html.push_str(&format!("<td>{}</td>", escape_html(cell)));
                 row_text.push(cell.clone());
             }
         }
@@ -186,13 +208,49 @@ fn render(rows: &[Vec<String>], header: Option<&[String]>) -> (String, String) {
         }
     };
     if let Some(header) = header {
-        row_html(header, "th");
+        row_html(header);
     }
     for row in rows {
-        row_html(row, "td");
+        row_html(row);
     }
     html.push_str("</table>");
     (texts.join(" "), html)
+}
+
+/// `_check_worksheet_cell_count` for a sheet: the cells it spans, which
+/// must not exceed `limit` together with the `before` of the other sheets.
+fn checked_span(
+    sheet: &[Vec<Cell>],
+    compact: bool,
+    before: u64,
+    limit: i64,
+    name: &str,
+) -> Result<u64> {
+    let (mut rows, mut columns, mut empty) = (0_u64, 0_u64, 0_u64);
+    for row in sheet {
+        if row.is_empty() {
+            empty += 1;
+            continue;
+        }
+        if compact {
+            empty = empty.min(if rows > 0 { 1 } else { 2 });
+        }
+        rows += empty + 1;
+        empty = 0;
+        columns = columns.max(row.len() as u64);
+        if i64::try_from(before + rows * columns).is_ok_and(|total| total <= limit) {
+            continue;
+        }
+        let limit =
+            format!("{}{}", if limit < 0 { "-" } else { "" }, thousands(limit.unsigned_abs()));
+        return Err(Error::InvalidInput(format!(
+            "Spreadsheet exceeds the maximum of {limit} worksheet cells (XLSX_MAX_CELLS): \
+             worksheet '{name}' spans at least {} rows x {} columns.",
+            thousands(rows),
+            thousands(columns)
+        )));
+    }
+    Ok(rows * columns)
 }
 
 impl UnstructuredExcelLoader {
@@ -246,16 +304,27 @@ impl UnstructuredExcelLoader {
 
     /// The elements of the workbook, as `partition_xlsx`.
     pub fn elements(&self, data: Vec<u8>) -> Result<Vec<Element>> {
-        let filetype = if data.starts_with(b"PK\x03\x04") {
-            XLSX_TYPE
-        } else if data.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
-            XLS_TYPE
-        } else {
-            return Err(Error::Parse("the file is not an Excel workbook".into()));
-        };
+        // -- `@apply_metadata(FileType.XLSX)`: the XLSX type for `.xls` files too --
+        self.elements_with_metadata(data, &file_metadata(&self.file_path, XLSX_TYPE))
+    }
+
+    /// `partition_xlsx`, with the file metadata `file_meta`.
+    pub(crate) fn elements_with_metadata(
+        &self,
+        data: Vec<u8>,
+        file_meta: &serde_json::Map<String, Value>,
+    ) -> Result<Vec<Element>> {
+        if is_encrypted(&data) {
+            return Err(Error::InvalidInput("XLSX file is password protected.".into()));
+        }
+        if !data.starts_with(b"PK\x03\x04") && !data.starts_with(OLE_SIGNATURE) {
+            return Err(Error::InvalidInput("Not a valid XLSX or XLS file.".into()));
+        }
+        let is_xlsx = !data.starts_with(OLE_SIGNATURE);
         let mut workbook = open_workbook_auto_from_rs(Cursor::new(data))
             .map_err(|e| Error::Parse(format!("Excel workbook: {e}")))?;
-        let file_meta = file_metadata(&self.file_path, filetype);
+        let limit = env_limit("XLSX_MAX_CELLS", 5_000_000)?;
+        let mut spanned = 0;
         let mut elements = Vec::new();
         for (index, name) in workbook.sheet_names().into_iter().enumerate() {
             let range = workbook
@@ -275,6 +344,9 @@ impl UnstructuredExcelLoader {
             while cells.last().is_some_and(Vec::is_empty) {
                 cells.pop();
             }
+            // -- pandas reads a sheet without its longer runs of empty rows --
+            let compact = self.find_subtable && is_xlsx;
+            spanned += checked_span(&cells, compact, spanned, limit, &name)?;
             let width = cells.iter().map(Vec::len).max().unwrap_or(0);
             for row in &mut cells {
                 row.resize(width, Cell::Empty);
@@ -320,13 +392,13 @@ impl UnstructuredExcelLoader {
                 } else {
                     single.iter().rev().take_while(|s| **s).count()
                 };
-                let line = |row: usize| {
-                    let mut element = classify(&sheet.single_cell_text(row, c0..c1 + 1));
+                let line = |row: usize| -> Result<Element> {
+                    let mut element = classify(&sheet.single_cell_text(row, c0..c1 + 1))?;
                     element.metadata = meta.clone();
-                    element
+                    Ok(element)
                 };
                 for row in r0..r0 + leading {
-                    elements.push(line(row));
+                    elements.push(line(row)?);
                 }
                 let core = r0 + leading..r1 + 1 - trailing;
                 if !core.is_empty() {
@@ -334,14 +406,11 @@ impl UnstructuredExcelLoader {
                     elements.push(table(sheet.texts(core, c0..c1 + 1), header));
                 }
                 for row in r1 + 1 - trailing..=r1 {
-                    elements.push(line(row));
+                    elements.push(line(row)?);
                 }
             }
         }
-        // -- `@apply_metadata(FileType.XLSX)`: the XLSX type for `.xls` files too --
-        let mut common = serde_json::Map::new();
-        common.insert("filetype".into(), Value::from(XLSX_TYPE));
-        apply_metadata(&mut elements, &self.languages, &common);
+        apply_metadata(&mut elements, &self.languages, file_meta);
         Ok(elements)
     }
 }
@@ -358,5 +427,30 @@ impl BaseLoader for UnstructuredExcelLoader {
             .await
             .map_err(|e| Error::Parse(format!("the Excel parser failed: {e}")))??;
         Ok(to_documents(elements, self.mode, &self.file_path.to_string_lossy()))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_the_cells_of_a_sheet_without_long_empty_runs() {
+        let row = |width: usize| vec![Cell::Int(1); width];
+        let mut sheet: Vec<Vec<Cell>> = vec![Vec::new(); 5];
+        sheet.push(row(2));
+        sheet.extend(vec![Vec::new(); 4]);
+        sheet.push(row(3));
+        assert_eq!(checked_span(&sheet, true, 0, 15, "S").unwrap(), 15);
+        assert_eq!(checked_span(&sheet, false, 0, 99, "S").unwrap(), 33);
+        let error = checked_span(&sheet, true, 1000, 1014, "S").unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "maximum of 1,014 worksheet cells (XLSX_MAX_CELLS): worksheet 'S' spans at least \
+                 5 rows x 3 columns."
+            ),
+            "{error}"
+        );
     }
 }

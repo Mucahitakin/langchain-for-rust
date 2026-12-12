@@ -32,8 +32,8 @@ use crate::execute::{ExecuteResponse, UnsandboxedShell};
 /// it, with [`with_command_approval`](Self::with_command_approval) or
 /// [`approve_tools`](crate::DeepAgentBuilder::approve_tools)`(["execute"])`
 /// (Python's `interrupt_on`). As with Python's default `inherit_env=False`,
-/// commands get only the variables set with [`env`](Self::env) (and, on
-/// Windows, `SystemRoot`, without which no program starts there) unless you
+/// commands get only the variables set with [`env`](Self::env) (on Windows
+/// too: Python adds no `SystemRoot`, so programs needing it fail) unless you
 /// ask for more with [`allow_env`](Self::allow_env) or
 /// [`inherit_env`](Self::inherit_env). Use it only in development
 /// environments that you can afford to lose.

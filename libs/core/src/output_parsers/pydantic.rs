@@ -46,7 +46,7 @@ impl<T: DeserializeOwned + JsonSchema> PydanticOutputParser<T> {
 }
 
 fn validate<T: DeserializeOwned>(value: Value) -> Result<T> {
-    serde_json::from_value::<T>(value.clone()).map_err(|e| {
+    crate::utils::python::from_value::<T>(value.clone()).map_err(|e| {
         Error::Parse(format!(
             "Failed to parse {} from completion {}. Got: {e}",
             short_type_name::<T>(),

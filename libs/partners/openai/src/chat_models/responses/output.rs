@@ -379,7 +379,7 @@ pub(super) fn to_v1(block: Value) -> Vec<Value> {
             if let Some(arguments) =
                 block.get("arguments").and_then(Value::as_str).filter(|a| !a.is_empty())
             {
-                match serde_json::from_str::<Value>(arguments) {
+                match langchain_core::output_parsers::loads_strict(arguments) {
                     Ok(args) => {
                         call.insert("args".into(), args);
                     }
@@ -557,7 +557,7 @@ pub(super) fn function_call_block(
     // (`_convert_to_v1_from_responses` copies an invalid call too).
     let extras = call_extras(item, &["status", "namespace", "async"]);
     let error = match langchain_core::output_parsers::loads(arguments) {
-        Ok(args @ Value::Object(_)) => {
+        Ok(args) if langchain_core::utils::python::is_dict(&args) => {
             return ContentBlock::ToolCall(langchain_core::ToolCall {
                 id: call_id,
                 name,

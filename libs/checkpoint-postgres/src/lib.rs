@@ -176,7 +176,26 @@ fn check_json(value: &Value) -> langchain_core::Result<()> {
             "PostgreSQL JSONB cannot store the NUL character (\\u0000)".into(),
         ));
     }
+    // psycopg sends what `json.dumps` writes, `NaN`, which `jsonb` refuses.
+    if let Some(float) = non_finite(value) {
+        return Err(Error::InvalidInput(format!(
+            "invalid input syntax for type json\nDETAIL:  Token \"{}\" is invalid.",
+            langchain_core::utils::python::json_dumps(float)
+        )));
+    }
     Ok(())
+}
+
+/// The first non-finite float of `value`.
+fn non_finite(value: &Value) -> Option<&Value> {
+    if langchain_core::utils::python::non_finite_float(value).is_some() {
+        return Some(value);
+    }
+    match value {
+        Value::Array(items) => items.iter().find_map(non_finite),
+        Value::Object(map) => map.values().find_map(non_finite),
+        _ => None,
+    }
 }
 
 /// Saturating conversion; PostgreSQL integers are signed.
@@ -196,6 +215,8 @@ mod tests {
         assert!(has_nul(&json!({"a": ["b", {"c": "d\u{0}"}]})));
         assert!(has_nul(&json!({"a\u{0}": 1})));
         assert!(check_json(&json!("x\u{0}")).is_err());
+        let error = check_json(&json!({"a": {"$python_float": "NaN"}})).unwrap_err();
+        assert!(error.to_string().contains("Token \"NaN\" is invalid"), "{error}");
     }
 
     #[test]

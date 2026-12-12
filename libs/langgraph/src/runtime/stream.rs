@@ -534,7 +534,7 @@ impl Sink {
 }
 
 pub(crate) fn to_json(value: &impl Serialize) -> langchain_core::Result<Value> {
-    serde_json::to_value(value)
+    langchain_core::utils::python::to_value(value)
         .map_err(|e| langchain_core::Error::InvalidInput(format!("value is not JSON: {e}")))
 }
 

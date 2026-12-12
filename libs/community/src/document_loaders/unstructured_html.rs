@@ -13,6 +13,7 @@
 //! Tables become `Table` elements with `text_as_html`, images `Image`
 //! elements, `<pre>` `CodeSnippet`s and display math `UncategorizedText`.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use serde_json::Value;
@@ -162,6 +163,8 @@ fn html_escape(text: &str) -> String {
 
 struct Partitioner<'a> {
     dom: &'a Dom,
+    /// The first error of the text classifiers, which stops the rest.
+    error: RefCell<Option<langchain_core::Error>>,
 }
 
 impl Partitioner<'_> {
@@ -475,12 +478,15 @@ impl Partitioner<'_> {
         } else {
             py_split_join(&joined)
         };
-        if segments.is_empty() || normalized.is_empty() {
+        if segments.is_empty() || normalized.is_empty() || self.error.borrow().is_some() {
             return;
         }
         let (category, text) = match cls {
             Some(cls) => (cls, normalized),
-            None => match derive_element_type_from_text(&normalized) {
+            None => match derive_element_type_from_text(&normalized).unwrap_or_else(|error| {
+                *self.error.borrow_mut() = Some(error);
+                None
+            }) {
                 None => return,
                 Some("ListItem") => {
                     let cleaned = clean_bullets(&normalized);
@@ -769,7 +775,7 @@ fn normalize_katex(dom: &mut Dom, root: usize) {
         let Some(math) = dom.descendants(mathml).into_iter().find(|d| dom.tag(*d) == "math") else {
             continue;
         };
-        if (Partitioner { dom }).latex(math).is_none() {
+        if (Partitioner { dom, error: RefCell::new(None) }).latex(math).is_none() {
             continue;
         }
         dom.remove(visual);
@@ -816,7 +822,9 @@ pub fn partition_html(html: &str, options: HtmlOptions) -> langchain_core::Resul
         .find(|e| dom.tag(*e) == "main")
         .or_else(|| descendants.iter().copied().find(|e| dom.tag(*e) == "body"))
         .unwrap_or(root);
-    Ok(Partitioner { dom: &dom }.iter_elements(main))
+    let partitioner = Partitioner { dom: &dom, error: RefCell::new(None) };
+    let elements = partitioner.iter_elements(main);
+    partitioner.error.into_inner().map_or(Ok(elements), Err)
 }
 
 #[cfg(test)]

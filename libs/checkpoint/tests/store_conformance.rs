@@ -28,3 +28,8 @@ async fn each<F: AsyncFn(&dyn Store, &AtomicU64)>(config: impl Fn() -> StoreConf
 }
 
 include!("common/store_checks.rs");
+
+#[tokio::test]
+async fn nul_in_filters() {
+    each(StoreConfig::default, async |store, _| nul_filters_match(store).await).await;
+}

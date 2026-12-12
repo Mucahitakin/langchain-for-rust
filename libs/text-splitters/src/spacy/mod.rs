@@ -1,15 +1,50 @@
-//! `SpacyTextSplitter` over a port of spaCy's blank English pipeline with
-//! the rule-based `sentencizer` (spaCy 3.8.21): the English tokenizer
-//! (`spacy/tokenizer.pyx` with the English prefixes, suffixes, infixes,
-//! tokenizer exceptions and `URL_MATCH`) and `Sentencizer.predict`.
+//! `SpacyTextSplitter` over a port of spaCy's English pipelines (spaCy
+//! 3.8.21).
 //!
-//! Trained pipelines such as the default `en_core_web_sm` cannot run here:
-//! loading one fails with spaCy's `E050` error, as `spacy.load` does when
-//! the model package is not installed.
+//! The blank pipeline has the English tokenizer (`spacy/tokenizer.pyx` with
+//! the English prefixes, suffixes, infixes, tokenizer exceptions and
+//! `URL_MATCH`) and, optionally, the rule-based `sentencizer`.
+//!
+//! With the `spacy-models` feature, trained pipelines such as the default
+//! `en_core_web_sm` are loaded from an installed model package or a model
+//! directory, and their `tok2vec`, `tagger`, `parser` and `senter` run in
+//! Rust. Packages are searched in the folders of the
+//! `LANGCHAIN_SPACY_MODELS` environment variable, on `PYTHONPATH`, in the
+//! site-packages of the active virtual or conda environment and of the
+//! `python` on `PATH`, in the user site-packages and in the per-user data
+//! folder `langchain-rust/spacy-models`. Components that set neither tags
+//! nor sentence boundaries (`ner`, `lemmatizer`, `attribute_ruler`, ...)
+//! are not run.
 
 mod char_classes;
 mod exceptions;
 mod tokenizer;
+
+#[cfg(feature = "spacy-models")]
+mod arch;
+#[cfg(feature = "spacy-models")]
+mod config;
+#[cfg(feature = "spacy-models")]
+mod hash;
+#[cfg(feature = "spacy-install")]
+mod install;
+#[cfg(feature = "spacy-models")]
+mod lexeme;
+#[cfg(feature = "spacy-models")]
+mod model;
+#[cfg(feature = "spacy-models")]
+mod msgpack;
+#[cfg(feature = "spacy-models")]
+mod parser;
+#[cfg(feature = "spacy-models")]
+mod symbols;
+#[cfg(feature = "spacy-models")]
+mod thinc;
+
+#[cfg(feature = "spacy-install")]
+pub use install::SpacyModelWheel;
+#[cfg(feature = "spacy-models")]
+pub use model::spacy_models_dir;
 
 use langchain_core::{Error, Result};
 use unicode_general_category::get_general_category;
@@ -87,6 +122,13 @@ fn model_not_found(name: &str) -> Error {
     ))
 }
 
+/// Whether `spacy.load` raises this error as an `OSError` (no such model,
+/// or a model directory without its `meta.json` or `config.cfg`).
+pub fn is_spacy_os_error(error: &Error) -> bool {
+    let text = error.to_string();
+    ["[E050]", "[E052]", "[E053]", "[E941]"].iter().any(|code| text.contains(code))
+}
+
 /// `lex_attrs.is_punct`: every character is in a Unicode `P*` category.
 fn is_punct(text: &str) -> bool {
     use unicode_general_category::GeneralCategory as G;
@@ -105,14 +147,32 @@ fn is_punct(text: &str) -> bool {
 }
 
 /// A processed text: the tokens and, when the pipeline sets them, the
-/// sentence starts (`Token.sent_start == 1`).
-#[derive(Debug, Clone)]
+/// sentence starts (`Token.sent_start == 1`), tags and dependencies.
+#[derive(Debug, Clone, Default)]
 pub struct SpacyDoc {
     tokens: Vec<Token>,
     sent_starts: Option<Vec<bool>>,
+    tags: Option<Vec<String>>,
+    heads: Option<Vec<usize>>,
+    deps: Option<Vec<String>>,
 }
 
 impl SpacyDoc {
+    /// `[token.tag_ for token in doc]`, when the pipeline has a tagger.
+    pub fn tags(&self) -> Option<Vec<&str>> {
+        self.tags.as_ref().map(|tags| tags.iter().map(String::as_str).collect())
+    }
+
+    /// `[token.head.i for token in doc]`, when the pipeline has a parser.
+    pub fn heads(&self) -> Option<&[usize]> {
+        self.heads.as_deref()
+    }
+
+    /// `[token.dep_ for token in doc]`, when the pipeline has a parser.
+    pub fn deps(&self) -> Option<Vec<&str>> {
+        self.deps.as_ref().map(|deps| deps.iter().map(String::as_str).collect())
+    }
+
     /// The token texts.
     pub fn tokens(&self) -> Vec<&str> {
         self.tokens.iter().map(|t| t.text.as_str()).collect()
@@ -173,11 +233,14 @@ impl SpacyDoc {
     }
 }
 
-/// `English()`, optionally with the `sentencizer` pipe.
+/// `English()`, optionally with the `sentencizer` pipe, or a trained
+/// English pipeline.
 #[derive(Debug)]
 pub struct SpacyPipeline {
     tokenizer: Tokenizer,
     sentencizer: Option<Vec<String>>,
+    #[cfg(feature = "spacy-models")]
+    model: Option<model::Model>,
     max_length: usize,
 }
 
@@ -192,26 +255,58 @@ impl SpacyPipeline {
             sentencizer: Some(
                 SENTENCIZER_DEFAULT_PUNCT_CHARS.iter().map(|s| (*s).to_owned()).collect(),
             ),
+            #[cfg(feature = "spacy-models")]
+            model: None,
             max_length: SPACY_DEFAULT_MAX_LENGTH,
         })
     }
 
     /// `spacy.load(name)` as `_make_spacy_pipeline_for_splitting` calls it:
     /// `blank:en` is a blank English pipeline (no sentence boundaries); any
-    /// other name needs a model package, which cannot be loaded here, so it
-    /// fails with spaCy's `E050` (or `E941` for the old shortcuts).
+    /// other name is an installed model package or a path to a model
+    /// directory (this needs the `spacy-models` feature).
     ///
     /// # Errors
-    /// For every name except `blank:en`.
+    /// spaCy's `E050` (or `E941` for the old shortcuts) when there is no such
+    /// model, and an error for models that cannot be read or use components
+    /// or layers that are not ported.
     pub fn load(name: &str) -> Result<Self> {
+        Self::load_excluding(name, &[])
+    }
+
+    /// `spacy.load(name, exclude=exclude)`: the named components are not
+    /// loaded.
+    ///
+    /// # Errors
+    /// As [`SpacyPipeline::load`].
+    pub fn load_excluding(name: &str, exclude: &[&str]) -> Result<Self> {
         if name == "blank:en" {
             return Ok(Self {
                 tokenizer: Tokenizer::english()?,
                 sentencizer: None,
+                #[cfg(feature = "spacy-models")]
+                model: None,
                 max_length: SPACY_DEFAULT_MAX_LENGTH,
             });
         }
+        #[cfg(feature = "spacy-models")]
+        if let Some(dir) = model::find(name)? {
+            let (tokenizer, model) = model::load(&dir, exclude)?;
+            return Ok(Self {
+                tokenizer,
+                sentencizer: None,
+                model: Some(model),
+                max_length: SPACY_DEFAULT_MAX_LENGTH,
+            });
+        }
+        #[cfg(not(feature = "spacy-models"))]
+        let _ = exclude;
         Err(model_not_found(name))
+    }
+
+    /// `nlp.max_length`.
+    pub fn max_length(&self) -> usize {
+        self.max_length
     }
 
     /// Sets `nlp.max_length`.
@@ -224,15 +319,27 @@ impl SpacyPipeline {
     /// `nlp(text)`.
     ///
     /// # Errors
-    /// `E088` for texts longer than `max_length` characters.
+    /// `E088` for texts longer than `max_length` characters, and an error
+    /// when a model's weights do not fit together.
     pub fn call(&self, text: &str) -> Result<SpacyDoc> {
         let length = text.chars().count();
         if length > self.max_length {
             return Err(e088(length, self.max_length));
         }
         let tokens = self.tokenizer.tokenize(text)?;
+        #[cfg(feature = "spacy-models")]
+        if let Some(model) = &self.model {
+            let found = model.run(&tokens)?;
+            return Ok(SpacyDoc {
+                tokens,
+                sent_starts: found.sent_starts,
+                tags: found.tags,
+                heads: found.heads,
+                deps: found.deps,
+            });
+        }
         let sent_starts = self.sentencizer.as_ref().map(|punct| predict(&tokens, punct));
-        Ok(SpacyDoc { tokens, sent_starts })
+        Ok(SpacyDoc { tokens, sent_starts, ..SpacyDoc::default() })
     }
 }
 
@@ -277,11 +384,12 @@ impl SpacyTextSplitter {
     ///
     /// As in Python, `pipeline="sentencizer"` builds `English()` with the
     /// `sentencizer` pipe and keeps its default `max_length` (the argument
-    /// only applies to loaded models); any other pipeline goes through
-    /// [`SpacyPipeline::load`].
+    /// only applies to loaded models); any other pipeline is loaded without
+    /// its `ner` and `tagger` by [`SpacyPipeline::load_excluding`].
     ///
     /// # Errors
-    /// When the pipeline cannot be loaded (spaCy's `E050`/`E941`).
+    /// When the pipeline cannot be loaded (spaCy's `E050`/`E941` when the
+    /// model is not installed).
     pub fn new(
         config: SplitterConfig,
         separator: impl Into<String>,
@@ -292,7 +400,7 @@ impl SpacyTextSplitter {
         let pipeline = if pipeline == "sentencizer" {
             SpacyPipeline::english_sentencizer()?
         } else {
-            SpacyPipeline::load(pipeline)?.with_max_length(max_length)
+            SpacyPipeline::load_excluding(pipeline, &["ner", "tagger"])?.with_max_length(max_length)
         };
         Ok(Self { config, separator: separator.into(), strip_whitespace, pipeline })
     }

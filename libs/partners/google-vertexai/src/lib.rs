@@ -80,7 +80,7 @@ impl Target {
         let project = project_name(project)?;
         let location = location_name(location)?;
         let source = Arc::new(credentials.clone());
-        let http = HttpClient::new(PROVIDER, config)?.with_token_source(
+        let http = HttpClient::new(PROVIDER, config)?.with_allow_nan(true).with_token_source(
             "authorization",
             "Bearer ",
             Arc::clone(&source) as _,

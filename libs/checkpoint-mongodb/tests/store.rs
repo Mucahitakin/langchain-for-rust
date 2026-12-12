@@ -75,3 +75,8 @@ async fn layout_matches_python() {
     assert_eq!(ttl.options.as_ref().unwrap().expire_after, Some(Duration::ZERO));
     db.drop_database().await;
 }
+
+#[tokio::test]
+async fn nul_in_filters() {
+    each(StoreConfig::default, async |store, _| nul_filters_match(store).await).await;
+}

@@ -224,7 +224,7 @@ fn from_v1(content: Vec<Value>, model_provider: Option<&str>) -> Vec<Value> {
                     let input = match block.get("args") {
                         Some(Value::String(args)) => {
                             let args = if args.is_empty() { "{}" } else { args };
-                            serde_json::from_str(args).unwrap_or_else(|_| json!({}))
+                            langchain_core::output_parsers::loads_strict(args).unwrap_or_else(|_| json!({}))
                         }
                         other => or_default(other, json!({})),
                     };
@@ -767,7 +767,7 @@ fn tool_input_to_bedrock(input: Option<&Value>) -> Value {
     match input {
         Some(Value::String(text)) if text.is_empty() => json!({}),
         Some(Value::String(text)) => match parse_partial_json(text) {
-            Ok(value @ Value::Object(_)) => value,
+            Ok(value) if langchain_core::utils::python::is_dict(&value) => value,
             _ => json!({}),
         },
         Some(other) => other.clone(),

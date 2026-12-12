@@ -74,8 +74,14 @@ const BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const MAX_MODEL_NAME_CHARS: usize = 256;
 
 /// The key goes in a header: one in the query string would end up in proxy and server logs.
+/// The google-genai SDK encodes bodies with `json.dumps`, which writes `NaN`
+/// and the infinities.
 fn client(api_key: &SecretString, config: HttpConfig) -> Result<HttpClient> {
-    HttpClient::new(PROVIDER, config)?.with_secret("x-goog-api-key", "", api_key)
+    HttpClient::new(PROVIDER, config)?.with_allow_nan(true).with_secret(
+        "x-goog-api-key",
+        "",
+        api_key,
+    )
 }
 
 fn api_key_from_env() -> Result<SecretString> {

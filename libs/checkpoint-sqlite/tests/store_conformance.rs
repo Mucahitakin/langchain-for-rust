@@ -48,3 +48,8 @@ async fn sqlite_store_survives_reopening_the_file() {
         let _ = std::fs::remove_file(file);
     }
 }
+
+#[tokio::test]
+async fn nul_in_filters() {
+    each(StoreConfig::default, async |store, _| nul_filters_match(store).await).await;
+}

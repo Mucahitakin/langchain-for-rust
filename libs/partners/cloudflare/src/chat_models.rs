@@ -827,7 +827,7 @@ fn calls_in_text(content: &str) -> Vec<ContentBlock> {
     if !looks_like_json {
         return Vec::new();
     }
-    let Ok(parsed) = serde_json::from_str::<Value>(content) else {
+    let Ok(parsed) = langchain_core::output_parsers::loads_strict(content) else {
         return Vec::new();
     };
     match &parsed {
@@ -926,7 +926,7 @@ impl ChatCloudflareWorkersAI {
         } else if let Some(raw) = result.get("tool_calls") {
             calls = direct_calls(raw.as_array().map_or(&[], Vec::as_slice), false);
         } else if (content.starts_with('{') || content.starts_with('['))
-            && let Ok(parsed) = serde_json::from_str::<Value>(&content)
+            && let Ok(parsed) = langchain_core::output_parsers::loads_strict(&content)
         {
             match &parsed {
                 Value::Object(object) => {
@@ -1004,7 +1004,7 @@ fn apply_forced_tool_call(message: &mut AiMessage, tool: Option<&str>) {
         text = text.split_once('\n').map_or("", |(_, rest)| rest);
         text = text.rsplit_once("```").map_or(text, |(body, _)| body).trim();
     }
-    let Ok(mut args) = serde_json::from_str::<Value>(text) else { return };
+    let Ok(mut args) = langchain_core::output_parsers::loads_strict(text) else { return };
     if let Value::Array(items) = &mut args
         && items.len() == 1
     {

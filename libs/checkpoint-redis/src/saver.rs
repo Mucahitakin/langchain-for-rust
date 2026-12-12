@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use langchain_core::utils::python::non_finite_to_null;
 use langchain_core::{Error, Result, SecretString};
 use langgraph_checkpoint::checkpoint::{legacy, millis_from_iso};
 use langgraph_checkpoint::{
@@ -338,6 +339,21 @@ struct Wanted {
     key: String,
 }
 
+/// The default serializer: MessagePack with `null` for `NaN` and the
+/// infinities, which is what the `orjson` of Python's
+/// `JsonPlusRedisSerializer` writes.
+struct RedisSerializer;
+
+impl Serializer for RedisSerializer {
+    fn dumps_typed(&self, value: &Value) -> Result<(String, Vec<u8>)> {
+        JsonPlusSerializer.dumps_typed(&non_finite_to_null(value.clone()))
+    }
+
+    fn loads_typed(&self, encoding: &str, data: &[u8]) -> Result<Value> {
+        JsonPlusSerializer.loads_typed(encoding, data)
+    }
+}
+
 /// Both savers: the layout differs only in where checkpoints are kept.
 #[derive(Clone)]
 struct Core {
@@ -348,7 +364,7 @@ struct Core {
 
 impl Core {
     fn new(connection: Connection) -> Self {
-        Self { connection, ttl: None, serde: Arc::new(JsonPlusSerializer) }
+        Self { connection, ttl: None, serde: Arc::new(RedisSerializer) }
     }
 
     /// TTL in whole seconds, rounded up; 0 for none.
@@ -374,7 +390,9 @@ impl Core {
         self.connection.run_pipe::<()>(&pipe).await
     }
 
-    /// Python's checkpoint document as hash fields.
+    /// Python's checkpoint document as hash fields. Whatever the serializer,
+    /// `NaN` and the infinities are `null` in it, as in Python's RedisJSON
+    /// document.
     fn fields(
         &self,
         config: &CheckpointConfig,
@@ -382,9 +400,10 @@ impl Core {
         metadata: &CheckpointMetadata,
         parent: Option<&str>,
     ) -> Result<Vec<(&'static str, Vec<u8>)>> {
-        let value = serde_json::to_value(checkpoint).map_err(corrupt)?;
+        let value = non_finite_to_null(serde_json::to_value(checkpoint).map_err(corrupt)?);
         let (encoding, body) = self.serde.dumps_typed(&value)?;
-        let meta = serde_json::to_vec(metadata).map_err(corrupt)?;
+        let meta = serde_json::to_value(metadata).map_err(corrupt)?;
+        let meta = non_finite_to_null(meta).to_string().into_bytes();
         let mut fields = vec![
             ("thread_id", config.thread_id.clone().into_bytes()),
             ("run_id", metadata.run_id.clone().unwrap_or_default().into_bytes()),
@@ -836,6 +855,10 @@ fn add_fields(invocation: &mut redis::ScriptInvocation<'_>, fields: Vec<(&str, V
 /// `checkpoint_namespaces:*` keys. Metadata filters are evaluated here
 /// with [`CheckpointMetadata::matches`], so any key can be filtered on
 /// (Python only offers `source`, `step`, `run_id` and `thread_id`).
+///
+/// `NaN` and the infinities are stored as `null`, as Python's
+/// `JsonPlusRedisSerializer` stores them. Writes serialized with
+/// [`RedisSaver::with_serde`] hold what that serializer writes.
 ///
 /// Checkpoints written by earlier versions of this crate (whole JSON state,
 /// task progress in `checkpoint_write:{thread}:{ns}:{id}:{task}`, order in
@@ -1348,7 +1371,25 @@ impl CheckpointSaver for ShallowRedisSaver {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn non_finite_floats_are_null() {
+        // JsonPlusRedisSerializer().dumps_typed({"a": [nan, inf, -inf, 1.5]})
+        // is ("json", b'{"a":[null,null,null,1.5]}').
+        let value = json!({"a": [{"$python_float": "NaN"}, {"$python_float": "Infinity"},
+            {"$python_float": "-Infinity"}, 1.5]});
+        let (encoding, data) = RedisSerializer.dumps_typed(&value).unwrap();
+        let read = RedisSerializer.loads_typed(&encoding, &data).unwrap();
+        assert_eq!(read, json!({"a": [null, null, null, 1.5]}));
+        // MessagePack written by Python's other serializers keeps them.
+        let (encoding, data) = JsonPlusSerializer.dumps_typed(&value).unwrap();
+        assert_eq!(RedisSerializer.loads_typed(&encoding, &data).unwrap(), value);
+    }
 
     #[test]
     fn timestamps_come_from_uuid6_identifiers() {

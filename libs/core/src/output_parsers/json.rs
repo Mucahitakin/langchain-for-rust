@@ -39,8 +39,9 @@ impl std::fmt::Display for JsonError {
 /// Python's `json.loads(text, strict=False)`: control characters are allowed
 /// inside strings, and `NaN`, `Infinity` and `-Infinity` are accepted.
 ///
-/// A [`Value`] cannot hold a non-finite float, so those become `null`, the
-/// value pydantic's JSON mode (`ser_json_inf_nan="null"`) writes for them.
+/// A [`Value`] cannot hold a non-finite float, so those become the
+/// [`PYTHON_FLOAT_KEY`](crate::utils::python::PYTHON_FLOAT_KEY) object,
+/// which the writers of Python's JSON turn back into the float.
 pub fn loads(text: &str) -> std::result::Result<Value, JsonError> {
     from_str(&escape_control_characters(text))
 }
@@ -90,8 +91,9 @@ fn escape_control_characters(text: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-/// `NaN`, `Infinity` and `-Infinity` outside strings as `null`. Outside a
-/// string a letter is never valid JSON, so nothing valid changes.
+/// `NaN`, `Infinity` and `-Infinity` outside strings as the
+/// [`PYTHON_FLOAT_KEY`](crate::utils::python::PYTHON_FLOAT_KEY) object.
+/// Outside a string a letter is never valid JSON, so nothing valid changes.
 fn replace_non_finite(text: &str) -> std::borrow::Cow<'_, str> {
     if !(text.contains("NaN") || text.contains("Infinity")) {
         return text.into();
@@ -113,7 +115,10 @@ fn replace_non_finite(text: &str) -> std::borrow::Cow<'_, str> {
         } else if let Some(token) =
             ["NaN", "Infinity", "-Infinity"].into_iter().find(|t| rest.starts_with(t))
         {
-            out.push_str("null");
+            out.push_str(&format!(
+                "{{\"{}\": \"{token}\"}}",
+                crate::utils::python::PYTHON_FLOAT_KEY
+            ));
             rest = &rest[token.len()..];
             continue;
         }
@@ -247,11 +252,16 @@ pub fn parse_and_check_json_markdown(
 ) -> Result<Map<String, Value>> {
     let value = parse_json_markdown(text)
         .map_err(|e| Error::Parse(format!("Got invalid JSON object. Error: {e}")))?;
-    let Value::Object(object) = value else {
-        return Err(Error::Parse(format!(
-            "Expected JSON object (dict), but got: {}. ",
-            python_type_name(&value)
-        )));
+    let object = match value {
+        Value::Object(object) if !object.contains_key(crate::utils::python::PYTHON_FLOAT_KEY) => {
+            object
+        }
+        value => {
+            return Err(Error::Parse(format!(
+                "Expected JSON object (dict), but got: {}. ",
+                python_type_name(&value)
+            )));
+        }
     };
     for key in expected_keys {
         let key = key.as_ref();
@@ -273,6 +283,7 @@ pub(crate) fn python_type_name(value: &Value) -> &'static str {
         Value::Number(_) => "int",
         Value::String(_) => "str",
         Value::Array(_) => "list",
+        Value::Object(_) if !crate::utils::python::is_dict(value) => "float",
         Value::Object(_) => "dict",
     }
 }
@@ -297,7 +308,7 @@ pub(crate) fn reduced_schema_text<T: JsonSchema>() -> String {
 /// [`Value`] the result is exactly Python's.
 ///
 /// Differences from Python: `NaN`, `Infinity` and `-Infinity` become
-/// `null` (see [`loads`]), integers beyond 64 bits become floats, and documents nested deeper than 128 levels
+/// the `{"$python_float": ...}` object (see [`loads`]), integers beyond 64 bits become floats, and documents nested deeper than 128 levels
 /// fail (Python's limit is about 1000).
 #[derive(Debug)]
 pub struct JsonOutputParser<T = Value> {
@@ -364,7 +375,7 @@ impl<T: DeserializeOwned> JsonOutputParser<T> {
 }
 
 fn deserialize<T: DeserializeOwned>(value: Value) -> Result<T> {
-    serde_json::from_value(value).map_err(|e| Error::Parse(e.to_string()))
+    crate::utils::python::from_value(value).map_err(|e| Error::Parse(e.to_string()))
 }
 
 fn embedded(text: &str) -> &str {
@@ -494,13 +505,27 @@ mod tests {
 
     #[test]
     fn loads_accepts_non_finite_numbers_as_python_does() {
+        let text = r#"{"a": NaN, "b": [Infinity, -Infinity], "c": "NaN -Infinity"}"#;
+        let value = loads(text).unwrap();
         assert_eq!(
-            loads(r#"{"a": NaN, "b": [Infinity, -Infinity], "c": "NaN -Infinity"}"#).unwrap(),
-            serde_json::json!({"a": null, "b": [null, null], "c": "NaN -Infinity"})
+            value,
+            serde_json::json!({"a": {"$python_float": "NaN"},
+                "b": [{"$python_float": "Infinity"}, {"$python_float": "-Infinity"}],
+                "c": "NaN -Infinity"})
         );
-        assert_eq!(loads("NaN").unwrap(), Value::Null);
+        // Written back as Python's `json.dumps` writes the floats.
+        assert_eq!(crate::utils::python::json_dumps(&value), text);
+        assert_eq!(crate::messages::python_json_dumps(&value), text);
+        assert_eq!(
+            crate::utils::python::repr_value(&value),
+            "{'a': nan, 'b': [inf, -inf], 'c': 'NaN -Infinity'}"
+        );
+        assert!(crate::utils::python::non_finite_float(&loads("NaN").unwrap()).unwrap().is_nan());
         assert!(loads("NaNa").is_err());
-        assert_eq!(loads_strict("[NaN]").unwrap(), serde_json::json!([null]));
+        assert_eq!(
+            loads_strict("[NaN]").unwrap(),
+            serde_json::json!([crate::utils::python::float_value(f64::NAN)])
+        );
         assert!(loads_strict("\"a\nb\"").is_err());
         assert_eq!(loads("\"a\nb\"").unwrap(), serde_json::json!("a\nb"));
     }

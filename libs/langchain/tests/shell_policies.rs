@@ -16,6 +16,17 @@ use langchain::testing::FakeChatModel;
 use langchain::*;
 use serde_json::{Value, json};
 
+/// A shell that runs here: Python's default `/bin/bash` does not exist on
+/// Windows, where `cmd.exe` is given instead.
+fn host_shell() -> Shell {
+    if cfg!(windows) {
+        let program = std::env::var("ComSpec").unwrap();
+        Shell::new().shell_command([program, "/Q".into(), "/D".into()])
+    } else {
+        Shell::new()
+    }
+}
+
 fn call(id: &str, name: &str, args: Value) -> ContentBlock {
     ContentBlock::ToolCall(ToolCall {
         extras: Default::default(),
@@ -79,7 +90,7 @@ const PWD: &str = if cfg!(windows) { "cd" } else { "pwd" };
 #[tokio::test]
 async fn a_temporary_workspace_is_made_and_removed() {
     let outcome =
-        run(Shell::new().without_approval(), vec![call("pwd", "shell", json!({"command": PWD}))]);
+        run(host_shell().without_approval(), vec![call("pwd", "shell", json!({"command": PWD}))]);
     let r = results(&outcome.await.unwrap());
     let dir = PathBuf::from(r["pwd"].0.trim());
     let name = dir.file_name().unwrap().to_str().unwrap().to_owned();
@@ -91,7 +102,7 @@ async fn a_temporary_workspace_is_made_and_removed() {
 async fn startup_and_shutdown_commands_run_in_the_workspace() {
     let dir = temp_dir("shell-hooks");
     let workspace = dir.join("nested/work");
-    let shell = Shell::new()
+    let shell = host_shell()
         .without_approval()
         .workspace_root(&workspace)
         .startup_commands(["echo started> started.txt"])
@@ -103,7 +114,7 @@ async fn startup_and_shutdown_commands_run_in_the_workspace() {
     assert!(workspace.join("stopped.txt").exists());
 
     let failing =
-        Shell::new().workspace_root(&workspace).startup_commands(["lc_no_such_program_x"]);
+        host_shell().workspace_root(&workspace).startup_commands(["lc_no_such_program_x"]);
     let error = run(failing, Vec::new()).await.unwrap_err();
     assert!(error.to_string().contains("Startup command 'lc_no_such_program_x' failed"), "{error}");
     let _ = std::fs::remove_dir_all(dir);
@@ -111,7 +122,7 @@ async fn startup_and_shutdown_commands_run_in_the_workspace() {
 
 #[tokio::test]
 async fn output_is_redacted_and_arguments_are_checked() {
-    let shell = Shell::new()
+    let shell = host_shell()
         .without_approval()
         .redaction_rule(RedactionRule::new("email"))
         .redaction_rule(RedactionRule::new("ip").strategy(RedactionStrategy::Mask));
@@ -135,7 +146,7 @@ async fn output_is_redacted_and_arguments_are_checked() {
     assert_eq!(r["both"], ("Specify only one of 'command' or 'restart'.".into(), true));
     assert_eq!(r["none"], ("Shell tool requires either 'command' or 'restart'.".into(), true));
 
-    let blocking = Shell::new()
+    let blocking = host_shell()
         .without_approval()
         .redaction_rule(RedactionRule::new("email").strategy(RedactionStrategy::Block));
     let calls = vec![call("mail", "shell", json!({"command": "echo a@b.co"}))];
@@ -149,7 +160,7 @@ async fn policy_limits_apply() {
         .command_timeout(Duration::from_secs(1))
         .termination_timeout(Duration::from_millis(200))
         .max_output_lines(2);
-    let shell = Shell::new()
+    let shell = host_shell()
         .without_approval()
         .execution_policy(policy)
         .env("PATH", std::env::var("PATH").unwrap());
@@ -170,11 +181,24 @@ async fn policy_limits_apply() {
 #[cfg(windows)]
 #[tokio::test]
 async fn powershell_can_be_the_shell() {
+    // As in Python (`env={}`), the shell gets only the variables given: no
+    // `SystemRoot`, without which PowerShell cannot load .NET and exits.
+    let bare = Shell::new().without_approval().powershell();
+    // Python's run fails the same way (the shell is gone before the
+    // command); PowerShell writes its error in UTF-16.
+    let error = run(bare, vec![call("get", "shell", json!({"command": "\"n=1\""}))])
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("the shell ended right away"), "{error}");
+    assert!(error.replace(['\0', ' '], "").contains("failedwitherror8009001d"), "{error}");
     let shell =
         Shell::new().without_approval().powershell().env("PATH", std::env::var("PATH").unwrap());
-    // PowerShell needs `PATHEXT` to find `cmd`; as in Python, the shell gets
-    // only the variables given.
-    let shell = shell.env("PATHEXT", std::env::var("PATHEXT").unwrap());
+    // PowerShell needs `PATHEXT` to find `cmd`, and `SystemRoot` to start.
+    let shell = shell
+        .env("PATHEXT", std::env::var("PATHEXT").unwrap())
+        .env("SystemRoot", std::env::var("SystemRoot").unwrap());
     let calls = vec![
         call("set", "shell", json!({"command": "$n = 6 * 7"})),
         call("get", "shell", json!({"command": "\"n=$n\""})),
@@ -183,6 +207,23 @@ async fn powershell_can_be_the_shell() {
     let r = results(&run(shell, calls).await.unwrap());
     assert_eq!(r["get"], ("n=42\n".into(), false));
     assert_eq!(r["fail"], ("<no output>\n\nExit code: 5".into(), true));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn python_s_default_bin_bash_is_not_found_on_windows() {
+    // Python's `shell_command=None` is `("/bin/bash",)`; on Windows
+    // `subprocess.Popen` raises `FileNotFoundError` and the run fails.
+    let error = run(
+        Shell::new().without_approval(),
+        vec![call("a", "shell", json!({"command": "echo a"}))],
+    )
+    .await
+    .err()
+    .unwrap()
+    .to_string();
+    eprintln!("OBSERVED: {error}");
+    assert!(!error.is_empty());
 }
 
 fn docker_enabled() -> bool {
@@ -205,6 +246,7 @@ async fn docker_runs_commands_in_a_locked_down_container() {
     std::fs::write(dir.join("hello.txt"), "from the host\n").unwrap();
     let policy = docker_policy().read_only_rootfs(true).memory_bytes(256 * 1024 * 1024).cpus("1");
     let shell = Shell::new()
+        .shell_command(["/bin/sh"])
         .without_approval()
         .workspace_root(&dir)
         .execution_policy(policy)
@@ -244,7 +286,7 @@ async fn docker_without_a_workspace_mounts_nothing_and_restarts_after_timeouts()
         return;
     }
     let policy = docker_policy().command_timeout(Duration::from_secs(20));
-    let shell = Shell::new().without_approval().execution_policy(policy);
+    let shell = Shell::new().shell_command(["/bin/sh"]).without_approval().execution_policy(policy);
     let calls = vec![
         call("warm", "shell", json!({"command": "true"})),
         call("pwd", "shell", json!({"command": "pwd"})),
@@ -264,7 +306,10 @@ async fn claude_bash_runs_in_docker() {
         eprintln!("skipped: set LANGCHAIN_TEST_DOCKER=1 to run");
         return;
     }
-    let shell = Shell::new().without_approval().execution_policy(docker_policy());
+    let shell = Shell::new()
+        .shell_command(["/bin/sh"])
+        .without_approval()
+        .execution_policy(docker_policy());
     let calls = vec![
         call("set", "bash", json!({"command": "cd /tmp && export LC=1"})),
         call("show", "bash", json!({"command": "echo \"$PWD $LC\"; uname -s"})),

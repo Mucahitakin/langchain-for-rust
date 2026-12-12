@@ -976,9 +976,7 @@ impl Py {
             Self::Int(text) => {
                 serde_json::from_str(text).unwrap_or_else(|_| Json::String(text.clone()))
             }
-            Self::Float(number) => {
-                serde_json::Number::from_f64(*number).map_or(Json::Null, Json::Number)
-            }
+            Self::Float(number) => langchain::utils::python::float_value(*number),
             Self::Str(text) => Json::String(text.clone()),
             Self::Bytes(bytes) => Json::Array(bytes.iter().map(|byte| json!(byte)).collect()),
             Self::List(items) => Json::Array(items.iter().map(Self::to_json).collect()),

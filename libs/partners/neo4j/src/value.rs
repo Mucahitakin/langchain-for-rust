@@ -16,7 +16,8 @@ use serde_json::{Map, Number, Value};
 ///   are empty maps here;
 /// - a path becomes `[node, type, node, type, node, …]`;
 /// - integers and floats become numbers (NaN and infinities become the
-///   strings `NaN`, `Infinity` and `-Infinity`);
+///   `{"$python_float": ...}` object of
+///   [`float_value`](langchain_core::utils::python::float_value));
 /// - temporal values, durations, points and byte arrays become their text.
 pub(crate) fn from_typed(value: &Value) -> Value {
     let Some(object) = value.as_object() else {
@@ -39,7 +40,7 @@ pub(crate) fn from_typed(value: &Value) -> Value {
         },
         "Float" => match inner {
             Value::String(text) => match text.parse::<f64>() {
-                Ok(number) => Number::from_f64(number).map_or_else(|| inner.clone(), Value::Number),
+                Ok(number) => langchain_core::utils::python::float_value(number),
                 Err(_) => inner.clone(),
             },
             other => other.clone(),
@@ -121,6 +122,10 @@ pub(crate) fn py_repr_rows(fields: &[String], rows: &[Map<String, Value>]) -> St
 }
 
 fn write_repr(out: &mut String, value: &Value) {
+    if let Some(float) = langchain_core::utils::python::non_finite_float(value) {
+        out.push_str(&langchain_core::utils::python::repr_float(float));
+        return;
+    }
     match value {
         Value::Null => out.push_str("None"),
         Value::Bool(true) => out.push_str("True"),
@@ -219,6 +224,7 @@ mod tests {
                 "_properties": {"name": {"$type": "String", "_value": "Ada"},
                                 "age": {"$type": "Integer", "_value": "36"}}}},
             "f": {"$type": "Float", "_value": "1.5"},
+            "nan": {"$type": "Float", "_value": "NaN"},
             "l": {"$type": "List", "_value": [{"$type": "Null", "_value": null},
                                                {"$type": "Boolean", "_value": true}]},
             "d": {"$type": "Date", "_value": "2024-01-02"},
@@ -226,7 +232,8 @@ mod tests {
         }});
         assert_eq!(
             from_typed(&typed),
-            json!({"n": {"name": "Ada", "age": 36}, "f": 1.5, "l": [null, true],
+            json!({"n": {"name": "Ada", "age": 36}, "f": 1.5,
+                   "nan": {"$python_float": "NaN"}, "l": [null, true],
                    "d": "2024-01-02", "r": [{}, "KNOWS", {}]})
         );
     }

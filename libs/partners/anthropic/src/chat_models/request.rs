@@ -1403,8 +1403,8 @@ fn blocks(content: &[ContentBlock], ours: bool, anthropic: bool) -> Result<Vec<B
                 let called = |block: &ContentBlock| matches!(block, ContentBlock::ToolCall(call) if call.id == *id);
                 if !content.iter().any(called) {
                     let args = if args.is_empty() { "{}" } else { args.as_str() };
-                    let input = match serde_json::from_str::<Value>(args) {
-                        Ok(input @ Value::Object(_)) => input,
+                    let input = match langchain_core::output_parsers::loads_strict(args) {
+                        Ok(input) if langchain_core::utils::python::is_dict(&input) => input,
                         _ => json!({}),
                     };
                     later.push(Block::Known(KnownBlock::ToolUse {

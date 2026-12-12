@@ -257,7 +257,9 @@ alloydb = [
 pgvector = [
     "postgres",
     "dep:async-trait",
+    "dep:base64",
     "dep:bytes",
+    "dep:chrono",
     "dep:fastrand",
     "dep:serde_json",
     "dep:tokio",
@@ -422,9 +424,9 @@ sentence-transformers = ["fastembed", "dep:serde_json"]
 # Google Drive loader (langchain-google-community `GoogleDriveLoader`).
 google-drive = ["document-loaders", "rest", "loader-pdf", "dep:langchain-google-vertexai", "dep:tracing"]
 # Unstructured Excel loader (`UnstructuredExcelLoader`), read with calamine.
-unstructured-excel = ["document-loaders", "dep:tokio", "tokio/fs", "dep:calamine", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde", "dep:tracing"]
+unstructured-excel = ["document-loaders", "dep:cfb", "dep:langchain-text-splitters", "dep:tokio", "tokio/fs", "dep:calamine", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde", "dep:tracing"]
 # Unstructured e-mail loader (`UnstructuredEmailLoader`), `.eml` files.
-unstructured-email = ["document-loaders", "dep:tokio", "tokio/fs", "dep:mail-parser", "dep:markup5ever", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde", "dep:tracing"]
+unstructured-email = ["unstructured-excel", "outlook-message", "dep:chardetng", "dep:fancy-regex", "dep:zip", "document-loaders", "dep:langchain-text-splitters", "dep:tokio", "tokio/fs", "dep:mail-parser", "dep:markup5ever", "dep:chrono", "dep:sha2", "dep:regex", "dep:serde", "dep:tracing"]
 unstructured = ["document-loaders", "rest", "dep:lopdf", "dep:tokio", "dep:tracing", "tokio/fs"]
 # File formats of the blob loaders beyond text, Markdown, CSV, JSON and HTML,
 # forwarded to `langchain-document-loaders`.
@@ -522,6 +524,7 @@ langchain-document-loaders = { workspace = true, optional = true }
 langchain-http = { workspace = true, optional = true }
 langchain-google-vertexai = { workspace = true, optional = true }
 langchain-openai = { workspace = true, optional = true }
+langchain-text-splitters = { workspace = true, features = ["spacy-install"], optional = true }
 # Excel workbooks of the Unstructured Excel loader.
 calamine = { version = "0.40", optional = true, default-features = false, features = ["chrono"] }
 # Local ONNX embeddings; ONNX Runtime is loaded dynamically at run time.
@@ -540,6 +543,9 @@ pkcs8 = { version = "0.10", optional = true, features = ["encryption", "std"] }
 # Outlook `.msg` compound files and their code pages.
 cfb = { version = "0.10", optional = true }
 encoding_rs = { version = "0.8", optional = true }
+chardetng = { version = "1", optional = true }
+fancy-regex = { version = "0.19", optional = true }
+zip = { version = "9.9", optional = true, default-features = false, features = ["deflate-flate2"] }
 # Client-side page batches of PDFs for the Unstructured API.
 lopdf = { version = "0.48", optional = true, default-features = false }
 # Atom feeds of the arXiv API, read with serde.

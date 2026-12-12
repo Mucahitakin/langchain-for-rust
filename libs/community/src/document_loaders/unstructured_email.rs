@@ -12,16 +12,20 @@
 //! the send date in UTC as `last_modified`, languages, hash ids and
 //! `parent_id`). Every body element then carries `sent_from`, `sent_to`,
 //! `cc_recipient`, `bcc_recipient`, `subject` and `email_message_id`.
-//! Attachments (`process_attachments`, on by default) are partitioned when
-//! they are HTML or plain text, with `attached_to_filename`.
+//! Attachments (`process_attachments`, on by default) go through
+//! `partition()` (`unstructured_auto`) and get
+//! `attached_to_filename`; the ones it has no partitioner for are skipped
+//! with a warning.
 
 use std::path::PathBuf;
 
 use async_trait::async_trait;
 use langchain_core::{BaseLoader, Document, Error, Result};
-use mail_parser::{Address, AddressList, MessageParser, PartKind};
+use mail_parser::{Address, AddressList, MessageParser};
 use serde_json::{Map, Value};
 
+use super::unstructured_auto::mime::Part;
+use super::unstructured_auto::{Arguments, attach, partition_attachment};
 use super::unstructured_elements::{
     AMBIGUOUS_BULLETS, Element, LanguageOptions, UNAMBIGUOUS_BULLETS, UnstructuredMode,
     apply_metadata, clean_bullets, file_metadata, is_bulleted_text, is_email_address,
@@ -395,8 +399,8 @@ pub fn auto_paragraph_grouper(text: &str) -> String {
 }
 
 /// `element_from_text` without coordinates.
-pub fn element_from_text(text: &str) -> Element {
-    if is_bulleted_text(text) {
+pub fn element_from_text(text: &str) -> Result<Element> {
+    Ok(if is_bulleted_text(text) {
         Element::new("ListItem", clean_bullets(text))
     } else if is_email_address(text) {
         Element::new("EmailAddress", text)
@@ -404,22 +408,22 @@ pub fn element_from_text(text: &str) -> Element {
         Element::new("Address", text)
     } else if is_possible_numbered_list(text) {
         Element::new("ListItem", text)
-    } else if is_possible_narrative_text(text) {
+    } else if is_possible_narrative_text(text)? {
         Element::new("NarrativeText", text)
-    } else if is_possible_title(text) {
+    } else if is_possible_title(text)? {
         Element::new("Title", text)
     } else {
         Element::new("UncategorizedText", text)
-    }
+    })
 }
 
 /// `partition_text(text=...)` with the default `auto_paragraph_grouper`:
 /// the grouped text split into paragraphs at `\s*\n\s*`, each stripped and,
 /// unless empty or a lone bullet, turned into an element by
 /// [`element_from_text`].
-pub fn partition_text(text: &str) -> Vec<Element> {
+pub fn partition_text(text: &str) -> Result<Vec<Element>> {
     if py_strip(text).is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let file_text = auto_paragraph_grouper(text);
     let file_text = py_strip(&file_text);
@@ -453,8 +457,8 @@ impl UnstructuredEmailLoader {
         self
     }
 
-    /// `process_attachments` (default `true`): HTML and plain-text
-    /// attachments are partitioned, with `attached_to_filename`.
+    /// `process_attachments` (default `true`): attachments are partitioned
+    /// by their file type, with `attached_to_filename`.
     #[must_use]
     pub fn with_process_attachments(mut self, process: bool) -> Self {
         self.process_attachments = process;
@@ -476,53 +480,62 @@ impl UnstructuredEmailLoader {
         self
     }
 
-    /// `partition_html` or `partition_text` of a body or attachment, with
-    /// the metadata of their `apply_metadata` decorator.
-    fn partition(
-        &self,
-        text: &str,
-        html: bool,
-        common: &Map<String, Value>,
-    ) -> Result<Vec<Element>> {
-        let mut elements =
-            if html { partition_html(text, self.html)? } else { partition_text(text) };
-        apply_metadata(&mut elements, &self.languages, common);
-        Ok(elements)
-    }
-
     /// The elements of the message, as `partition_email`.
     pub fn elements(&self, data: &[u8]) -> Result<Vec<Element>> {
-        let message = MessageParser::default()
-            .parse(data)
-            .ok_or_else(|| Error::Parse("the file is not an e-mail message".into()))?;
-        let html = message
-            .html_body()
-            .enumerate()
-            .find(|(_, p)| matches!(p.kind(), PartKind::Html))
-            .and_then(|(i, _)| message.body_html(i));
-        let plain = message
-            .text_body()
-            .enumerate()
-            .find(|(_, p)| matches!(p.kind(), PartKind::Text))
-            .and_then(|(i, _)| message.body_text(i));
-        let body = match self.content_source {
-            ContentSource::Html => html.map(|h| (h, true)).or(plain.map(|t| (t, false))),
-            ContentSource::Plain => plain.map(|t| (t, false)).or(html.map(|h| (h, true))),
-        };
-        // -- `metadata_last_modified`: the send date in UTC, else the file's --
-        let sent = message.date().and_then(|d| {
-            chrono::DateTime::from_timestamp(d.to_timestamp(), 0)
-                .map(|t| t.format("%Y-%m-%dT%H:%M:%S+00:00").to_string())
-        });
-        let mut common = file_metadata(&self.file_path, "message/rfc822");
-        if let Some(sent) = &sent {
-            common.insert("last_modified".into(), Value::from(sent.clone()));
+        partition_email(
+            data,
+            &Arguments { languages: &self.languages, html: self.html },
+            file_metadata(&self.file_path, "message/rfc822"),
+            false,
+            self.content_source,
+            self.process_attachments,
+        )
+    }
+}
+
+/// `partition_email`: the elements of the body, then those of every
+/// attachment `partition()` makes elements of. `common` is the file
+/// metadata; the send date replaces its `last_modified` unless
+/// `keep_last_modified`.
+pub(super) fn partition_email(
+    data: &[u8],
+    arguments: &Arguments<'_>,
+    mut common: Map<String, Value>,
+    keep_last_modified: bool,
+    content_source: ContentSource,
+    process_attachments: bool,
+) -> Result<Vec<Element>> {
+    let root = Part::parse(data);
+    let message = MessageParser::default().parse(data);
+    // -- `metadata_last_modified`: the send date in UTC, else the file's --
+    let sent = message.as_ref().and_then(|m| m.date()).and_then(|d| {
+        chrono::DateTime::from_timestamp(d.to_timestamp(), 0)
+            .map(|t| t.format("%Y-%m-%dT%H:%M:%S+00:00").to_string())
+    });
+    if let Some(sent) = sent
+        && !keep_last_modified
+    {
+        common.insert("last_modified".into(), Value::from(sent));
+    }
+    let preference = match content_source {
+        ContentSource::Html => ["html", "plain"],
+        ContentSource::Plain => ["plain", "html"],
+    };
+    let mut elements = match root.body(&preference) {
+        Some(body) => {
+            let text = body.text()?;
+            let mut elements = if body.subtype == "html" {
+                partition_html(&text, arguments.html)?
+            } else {
+                partition_text(&text)?
+            };
+            apply_metadata(&mut elements, arguments.languages, &common);
+            elements
         }
-        let mut elements = match body {
-            Some((text, html)) => self.partition(&text, html, &common)?,
-            None => Vec::new(),
-        };
-        let mut meta = Map::new();
+        None => Vec::new(),
+    };
+    let mut meta = Map::new();
+    if let Some(message) = &message {
         let lists = [
             ("bcc_recipient", addresses(message.bcc())),
             ("cc_recipient", addresses(message.cc())),
@@ -540,41 +553,25 @@ impl UnstructuredEmailLoader {
         if let Some(subject) = message.subject().filter(|s| !s.is_empty()) {
             meta.insert("subject".into(), Value::from(subject));
         }
-        for element in &mut elements {
-            element.metadata.extend(meta.clone());
-        }
-        if self.process_attachments {
-            let parent = common.get("filename").cloned().unwrap_or(Value::Null);
-            let last_modified = common.get("last_modified").cloned();
-            for part in message.attachments() {
-                if !part.is_text() {
-                    continue;
-                }
-                let html = matches!(part.kind(), PartKind::Html);
-                let mut attachment = Map::new();
-                attachment.insert(
-                    "filetype".into(),
-                    Value::from(if html { "text/html" } else { "text/plain" }),
-                );
-                if let Some(name) = part.attachment_name() {
-                    attachment.insert("filename".into(), Value::from(name));
-                }
-                if let Some(last_modified) = &last_modified {
-                    attachment.insert("last_modified".into(), last_modified.clone());
-                }
-                let text = part.text().map_or_else(
-                    || String::from_utf8_lossy(&part.decoded()).into_owned(),
-                    |t| t.into_owned(),
-                );
-                let mut found = self.partition(&text, html, &attachment)?;
-                for element in &mut found {
-                    element.metadata.insert("attached_to_filename".into(), parent.clone());
-                }
-                elements.extend(found);
-            }
-        }
-        Ok(elements)
     }
+    for element in &mut elements {
+        element.metadata.extend(meta.clone());
+    }
+    if process_attachments {
+        let last_modified = common.get("last_modified").and_then(Value::as_str);
+        for part in root.attachments() {
+            let mut found = partition_attachment(
+                &part.file_bytes()?,
+                part.filename(),
+                last_modified,
+                (part.content_type() == "message/rfc822").then_some("message/rfc822"),
+                arguments,
+            )?;
+            attach(&mut found, common.get("filename"));
+            elements.extend(found);
+        }
+    }
+    Ok(elements)
 }
 
 /// `raw_id.strip().strip("<>")`.
@@ -589,7 +586,10 @@ impl BaseLoader for UnstructuredEmailLoader {
         let data = tokio::fs::read(&path)
             .await
             .map_err(|e| Error::InvalidInput(format!("{}: {e}", path.display())))?;
-        let elements = self.elements(&data)?;
+        let loader = self.clone();
+        let elements = tokio::task::spawn_blocking(move || loader.elements(&data))
+            .await
+            .map_err(|e| Error::Parse(format!("the e-mail parser failed: {e}")))??;
         Ok(to_documents(elements, self.mode, &self.file_path.to_string_lossy()))
     }
 }
@@ -600,7 +600,7 @@ mod partition_text_tests {
     use super::*;
 
     fn texts(text: &str) -> Vec<(String, &'static str)> {
-        partition_text(text).into_iter().map(|e| (e.text, e.category)).collect()
+        partition_text(text).unwrap().into_iter().map(|e| (e.text, e.category)).collect()
     }
 
     #[test]

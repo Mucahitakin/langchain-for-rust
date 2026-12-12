@@ -933,17 +933,19 @@ impl Channel for DeltaChannel {
 }
 
 fn decode<T: DeserializeOwned>(key: &str, value: Value) -> Result<T> {
-    serde_json::from_value(value).map_err(|e| {
+    langchain_core::utils::python::from_value(value).map_err(|e| {
         langchain_core::Error::Parse(format!("saved channel `{key}` is not readable: {e}"))
     })
 }
 
 fn to_value<T: Serialize>(value: &T) -> Result<Value> {
-    serde_json::to_value(value).map_err(|e| langchain_core::Error::InvalidInput(e.to_string()))
+    langchain_core::utils::python::to_value(value)
+        .map_err(|e| langchain_core::Error::InvalidInput(e.to_string()))
 }
 
 fn from_value<T: DeserializeOwned>(value: Value) -> Result<T> {
-    serde_json::from_value(value).map_err(|e| langchain_core::Error::InvalidInput(e.to_string()))
+    langchain_core::utils::python::from_value(value)
+        .map_err(|e| langchain_core::Error::InvalidInput(e.to_string()))
 }
 
 /// Python's `str()` of a value: strings without quotes.

@@ -326,7 +326,7 @@ cargo run --release -p langchain --example speed
   `Shell` middleware'i ile açılırsa komutlar, Python'daki gibi, varsayılan olarak **onaysız**
   çalışır. Onay için `LocalShellBackend::with_command_approval()`, `Shell::with_approval()`
   veya `approve_tools(["execute"])` kullanın. Komutlara ortam değişkenlerinden yalnızca
-  açıkça verilenler (Windows'ta ayrıca `SystemRoot`) aktarılır. Host modunda sandbox yoktur:
+  açıkça verilenler aktarılır (Windows'ta PowerShell için `SystemRoot` verin). Host modunda sandbox yoktur:
   çalışan komut, kullanıcının yapabildiği her şeyi yapabilir; dosya izinleri ve klasör
   sınırı komutlara uygulanmaz. Yalıtım için `DockerExecutionPolicy` kullanın.
 - Agent'ın tur, token ve paralellik sınırları vardır. Yarım kalan yanıttaki araçlar çalışmaz.
@@ -559,8 +559,9 @@ Shell'in Docker modu. Model sağlayıcıları ve bulut servisleri sahte sunucuyl
 ## Henüz yok
 
 - **langchain:** LangSmith'e gönderim (izleme `tracing` ve `CallbackHandler` ile yapılır).
-- **Metin bölme:** spaCy'nin sinir ağı modelleri (`SpacyTextSplitter` yalnız `sentencizer` ile
-  çalışır) ve Java gerektiren Konlpy bölücüsü.
+- **Metin bölme:** spaCy'de yalnız İngilizce CNN modelleri çalışır (transformer modelleri ve diğer
+  diller yok). `KonlpyTextSplitter` (`konlpy` özelliği) kurulu Java ve KoNLPy ister; bu ortamda
+  gerçek bir JVM ile henüz denenmedi.
 - **langchain-community:** tarayıcı gerektiren yükleyiciler eklenmeyecek. Cloudflare Browser Run'ın
   Python Worker bağlaması (`env.BROWSER`) yalnız Worker içinde vardır; REST API kullanılır.
 - **deepagents:** Arka plan alt agent'ları aynı süreçte çalışır; Agent Server üzerinden uzak

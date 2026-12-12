@@ -19,7 +19,7 @@ pub use python::{message_from_dict, message_to_dict, messages_from_dict, message
 // LangChain Python's serialized form (`dumps`), for caches shared with Python.
 pub use openai::{
     convert_to_message, convert_to_messages, convert_to_openai_messages,
-    create_message_from_message_type,
+    create_message_from_message_type, python_v0_blocks,
 };
 pub use python::{
     cache_prompt, cache_prompt_of, dumps_generations, loads_generations, message_from_lc,

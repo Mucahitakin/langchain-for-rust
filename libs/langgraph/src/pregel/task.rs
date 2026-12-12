@@ -583,7 +583,7 @@ fn merge_pushed<S: State>(
         Some(other) => merged.push(other),
     };
     let decode = |value: Value| {
-        serde_json::from_value::<S::Update>(value)
+        langchain_core::utils::python::from_value::<S::Update>(value)
             .map_err(|e| Error::InvalidUpdate(format!("push_message wrote to the state: {e}")))
     };
     let current = update.as_ref().map(to_json).transpose()?;
@@ -656,7 +656,7 @@ fn as_message(value: &Value) -> Option<langchain_core::Message> {
     if !matches!(role, "system" | "human" | "ai" | "tool" | "remove") {
         return None;
     }
-    serde_json::from_value(value.clone()).ok()
+    langchain_core::utils::python::from_value(value.clone()).ok()
 }
 
 /// Messages among the top-level values of a node's input or output, and in

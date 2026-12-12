@@ -13,11 +13,11 @@
 //! `with_llm_string`. Python's `llm_string` is
 //! `json.dumps(model.to_json(), sort_keys=True) + "---" +
 //! str(sorted({**kwargs, "stop": stop}.items()))`: the Python class path of
-//! the chat model, the constructor arguments the Python caller passed (with
-//! Python's names and secrets as references), and the call's keyword
-//! arguments in Python's `repr` (tools as the provider formats them). A
-//! Rust model knows none of that, so to share entries with a Python
-//! process, pass the string Python's `model._get_llm_string()` returns.
+//! the chat model, the values of its fields (Python's names, secrets as
+//! references) and the call's keyword arguments in Python's `repr` (tools
+//! as the provider formats them). Models here do not build that text, so
+//! to share entries with a Python process, pass the string Python's
+//! `model._get_llm_string()` returns.
 
 use std::fmt;
 use std::sync::Arc;

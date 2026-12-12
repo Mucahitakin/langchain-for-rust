@@ -534,8 +534,15 @@ impl DetectorFactory {
     }
 }
 
-/// The profiles of the package, in file-name order (`os.listdir` of
-/// `profiles/` on a file system that lists names sorted).
+/// The profiles of the package, in file-name order.
+///
+/// Python's `load_profile` takes the order of `os.listdir`, which depends on
+/// the file system: NTFS and APFS list these names sorted, as here, while
+/// ext4 lists them in hash order. The order numbers the languages, which
+/// decides ties between equally probable languages and the order of the
+/// floating-point sums that normalise probabilities, so Python's results
+/// can differ in the last digits from one file system to another. This
+/// port gives the sorted-listing results everywhere.
 const PROFILES: &[&str] = &[
     include_str!("profiles/af"),
     include_str!("profiles/ar"),

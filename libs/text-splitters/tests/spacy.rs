@@ -115,10 +115,11 @@ fn max_length_raises_e088() {
 #[test]
 fn other_pipelines_need_an_installed_model() {
     let config = SplitterConfig::new(4000, 200).unwrap();
-    let err = SpacyTextSplitter::new(config.clone(), "\n\n", "en_core_web_sm", 1_000_000, true)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("[E050] Can't find model 'en_core_web_sm'."), "{err}");
+    let err =
+        SpacyTextSplitter::new(config.clone(), "\n\n", "en_no_such_model_sm", 1_000_000, true)
+            .unwrap_err()
+            .to_string();
+    assert!(err.contains("[E050] Can't find model 'en_no_such_model_sm'."), "{err}");
     let err = SpacyTextSplitter::new(config.clone(), "\n\n", "en", 1_000_000, true)
         .unwrap_err()
         .to_string();

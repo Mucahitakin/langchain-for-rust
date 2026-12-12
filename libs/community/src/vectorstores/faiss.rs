@@ -515,7 +515,13 @@ mod pickle {
                     out.push(b'e'); // APPENDS
                 }
             }
-            Value::Object(map) => dict(out, map.iter()),
+            Value::Object(map) => match langchain_core::utils::python::non_finite_float(v) {
+                Some(float) => {
+                    out.push(b'G');
+                    out.extend_from_slice(&float.to_be_bytes());
+                }
+                None => dict(out, map.iter()),
+            },
         }
     }
 
@@ -634,7 +640,7 @@ mod pickle {
             Py::None => Value::Null,
             Py::Bool(b) => Value::Bool(*b),
             Py::Int(i) => Value::from(*i),
-            Py::Float(f) => serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number),
+            Py::Float(f) => langchain_core::utils::python::float_value(*f),
             Py::Str(s) => Value::String(s.clone()),
             Py::List(items) | Py::Tuple(items) | Py::Set(items) => {
                 Value::Array(items.iter().map(to_json).collect::<Result<_>>()?)

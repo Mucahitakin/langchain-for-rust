@@ -10,6 +10,8 @@ mod code;
 #[cfg(feature = "html")]
 mod html;
 mod json;
+#[cfg(feature = "konlpy")]
+mod konlpy;
 mod language;
 mod markdown;
 #[cfg(feature = "nltk")]
@@ -37,6 +39,8 @@ pub use html::{
     HtmlSemanticPreservingSplitter,
 };
 pub use json::RecursiveJsonSplitter;
+#[cfg(feature = "konlpy")]
+pub use konlpy::KonlpyTextSplitter;
 pub use language::Language;
 pub use markdown::{ExperimentalMarkdownSyntaxTextSplitter, LineType, MarkdownHeaderTextSplitter};
 #[cfg(feature = "nltk")]
@@ -49,9 +53,13 @@ pub use semantic::{BreakpointThresholdType, DEFAULT_SENTENCE_SPLIT_REGEX, Semant
 pub use sentence_transformers::{
     SentenceTransformersTokenTextSplitter, SentenceTransformersTokenizer,
 };
+#[cfg(feature = "spacy-install")]
+pub use spacy::SpacyModelWheel;
+#[cfg(feature = "spacy-models")]
+pub use spacy::spacy_models_dir;
 pub use spacy::{
     SENTENCIZER_DEFAULT_PUNCT_CHARS, SPACY_DEFAULT_MAX_LENGTH, SpacyDoc, SpacyPipeline,
-    SpacyTextSplitter,
+    SpacyTextSplitter, is_spacy_os_error,
 };
 #[cfg(feature = "tiktoken")]
 pub use token::{SpecialTokens, TiktokenEncoder, TiktokenOptions, TokenTextSplitter};

@@ -36,6 +36,9 @@ pub struct HttpClient {
     /// A header naming the error code of failed replies, put before the
     /// message as `"{code}: "`; see [`HttpClient::with_error_code_header`].
     error_code_header: Option<&'static str>,
+    /// Whether bodies write non-finite floats as `json.dumps` does; see
+    /// [`HttpClient::with_allow_nan`].
+    allow_nan: bool,
 }
 
 /// A successful reply of [`HttpClient::send_raw`], read whole.
@@ -74,8 +77,11 @@ struct Body {
 }
 
 impl Body {
-    fn json(body: &impl Serialize) -> Result<Self> {
-        Ok(Self { bytes: encode(body)?, content_type: Cow::Borrowed("application/json") })
+    fn json(body: &impl Serialize, allow_nan: bool) -> Result<Self> {
+        Ok(Self {
+            bytes: encode(body, allow_nan)?,
+            content_type: Cow::Borrowed("application/json"),
+        })
     }
 }
 
@@ -107,7 +113,20 @@ impl HttpClient {
             token: None,
             signer: None,
             error_code_header: None,
+            allow_nan: false,
         })
+    }
+
+    /// Writes `NaN`, `Infinity` and `-Infinity` (values read from Python's
+    /// JSON, see
+    /// [`PYTHON_FLOAT_KEY`](langchain_core::utils::python::PYTHON_FLOAT_KEY))
+    /// into request bodies as Python's `json.dumps` does, for clients whose
+    /// Python SDK encodes bodies with `json.dumps`. Without it such a body
+    /// fails as httpx's `json=` (`allow_nan=False`) makes it fail.
+    #[must_use]
+    pub fn with_allow_nan(mut self, allow_nan: bool) -> Self {
+        self.allow_nan = allow_nan;
+        self
     }
 
     /// Adds a header to every request.
@@ -197,7 +216,7 @@ impl HttpClient {
         path: &str,
         body: &impl Serialize,
     ) -> Result<R> {
-        let body = Body::json(body)?;
+        let body = Body::json(body, self.allow_nan)?;
         self.fetch_json(Method::POST, path, Some(body)).await
     }
 
@@ -276,7 +295,7 @@ impl HttpClient {
         path: &str,
         body: &impl Serialize,
     ) -> Result<R> {
-        let body = Body::json(body)?;
+        let body = Body::json(body, self.allow_nan)?;
         self.fetch_json(Method::PUT, path, Some(body)).await
     }
 
@@ -337,6 +356,14 @@ impl HttpClient {
         // An empty body (as some APIs send for writes) reads as `null`.
         let bytes: &[u8] = if bytes.iter().all(u8::is_ascii_whitespace) { b"null" } else { &bytes };
         serde_json::from_slice(bytes)
+            .or_else(|e| {
+                // `json.loads` also takes `NaN` and the infinities.
+                std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(|text| langchain_core::output_parsers::loads_strict(text).ok())
+                    .ok_or(e)
+                    .and_then(langchain_core::utils::python::from_value)
+            })
             .map_err(|e| Error::Parse(format!("unexpected {} response: {e}", self.provider)))
     }
 
@@ -363,7 +390,7 @@ impl HttpClient {
     /// Sends JSON and returns the body as it arrives. Only failures before the
     /// body begins are retried.
     pub async fn post_stream(&self, path: &str, body: &impl Serialize) -> Result<ByteStream> {
-        let body = Body::json(body)?;
+        let body = Body::json(body, self.allow_nan)?;
         self.open_stream(Method::POST, path, Some(body)).await
     }
 
@@ -392,7 +419,7 @@ impl HttpClient {
         path: &str,
         body: &impl Serialize,
     ) -> Result<(Vec<(String, String)>, u32, ByteStream)> {
-        let body = Body::json(body)?;
+        let body = Body::json(body, self.allow_nan)?;
         let (response, attempts) = self.open_counted(Method::POST, path, Some(body)).await?;
         let headers = response
             .headers()
@@ -545,10 +572,79 @@ fn header_value(name: &str, value: &str) -> Result<HeaderValue> {
         .map_err(|_| Error::Config(format!("the value for header `{name}` has invalid characters")))
 }
 
-fn encode(body: &impl Serialize) -> Result<Bytes> {
-    serde_json::to_vec(body)
-        .map(Bytes::from)
-        .map_err(|e| Error::InvalidInput(format!("request cannot be encoded: {e}")))
+fn encode(body: &impl Serialize, allow_nan: bool) -> Result<Bytes> {
+    let bytes = serde_json::to_vec(body)
+        .map_err(|e| Error::InvalidInput(format!("request cannot be encoded: {e}")))?;
+    // A float JSON cannot hold (read from Python's `NaN` or `Infinity`):
+    // httpx encodes request bodies with `allow_nan=False`, so Python's SDKs
+    // fail the same way.
+    let marker = format!("\"{}\"", langchain_core::utils::python::PYTHON_FLOAT_KEY);
+    if bytes.windows(marker.len()).any(|w| w == marker.as_bytes())
+        && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(float) = first_non_finite(&value)
+    {
+        if allow_nan {
+            let mut out = String::with_capacity(bytes.len());
+            write_compact(&mut out, &value);
+            return Ok(Bytes::from(out));
+        }
+        return Err(Error::InvalidInput(format!(
+            "Out of range float values are not JSON compliant: {}",
+            langchain_core::utils::python::repr_float(float)
+        )));
+    }
+    Ok(Bytes::from(bytes))
+}
+
+/// Compact JSON with non-finite floats as `json.dumps` writes them.
+fn write_compact(out: &mut String, value: &serde_json::Value) {
+    if let Some(float) = langchain_core::utils::python::non_finite_float(value) {
+        out.push_str(if float.is_nan() {
+            "NaN"
+        } else if float > 0.0 {
+            "Infinity"
+        } else {
+            "-Infinity"
+        });
+        return;
+    }
+    match value {
+        serde_json::Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_compact(out, item);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            out.push('{');
+            for (i, (key, item)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::Value::String(key.clone()).to_string());
+                out.push(':');
+                write_compact(out, item);
+            }
+            out.push('}');
+        }
+        scalar => out.push_str(&scalar.to_string()),
+    }
+}
+
+/// The first non-finite float of `value`, in the order `json.dumps` meets it.
+fn first_non_finite(value: &serde_json::Value) -> Option<f64> {
+    if let Some(float) = langchain_core::utils::python::non_finite_float(value) {
+        return Some(float);
+    }
+    match value {
+        serde_json::Value::Array(items) => items.iter().find_map(first_non_finite),
+        serde_json::Value::Object(map) => map.values().find_map(first_non_finite),
+        _ => None,
+    }
 }
 
 pub(crate) async fn read_body(mut response: Response, max: usize) -> Result<BytesMut> {
@@ -619,4 +715,25 @@ pub async fn download(url: &str, config: &HttpConfig) -> Result<Bytes> {
         });
     }
     read_body(response, config.max_response_bytes).await.map(BytesMut::freeze)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn bodies_with_python_s_non_finite_floats_fail_as_httpx_makes_them() {
+        let nan = langchain_core::utils::python::float_value(f64::NAN);
+        let error = encode(&serde_json::json!({"a": [1, nan.clone()]}), false).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            Error::InvalidInput("Out of range float values are not JSON compliant: nan".into())
+                .to_string()
+        );
+        assert!(encode(&serde_json::json!({"$python_float": "x"}), false).is_ok());
+        let body = encode(&serde_json::json!({"a": [1, nan, "s"]}), true).unwrap();
+        assert_eq!(&body[..], br#"{"a":[1,NaN,"s"]}"#);
+    }
 }

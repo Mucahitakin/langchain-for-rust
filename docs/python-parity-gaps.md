@@ -9,7 +9,8 @@ Etiketler: **YOK** = hiç yok, **KISMI** = var ama Python'dan farklı davranıyo
 ## Durum
 
 - **Faz A — tamamlandı.** A1–A17'nin hepsi Python kaynağına göre düzeltildi. Bilerek farklı kalan:
-  Windows'ta shell ortamına `SystemRoot` eklenir (Python boş ortam verir; `cmd.exe` onsuz başlamaz).
+  Windows'ta shell ortamı Python gibi boştur (`SystemRoot` eklenmez; `cmd.exe` başlar, PowerShell
+  8009001d hatasıyla başlamaz); varsayılan kabuk Python gibi `/bin/bash`'tir.
   Ek olarak ToolCallLimit `exit_behavior` ve
   ContextEditing `ClearToolUsesEdit` parametreleri (Faz D) yapıldı.
 - **Faz B — tamamlandı (kalanlar aşağıda).** B1 (id'ler, `RemoveMessage`, `add_messages`), B2
@@ -92,10 +93,8 @@ Etiketler: **YOK** = hiç yok, **KISMI** = var ama Python'dan farklı davranıyo
   pandas Excel biçimi, RTFDE, `NLTKTextSplitter`, `SpacyTextSplitter(pipeline="sentencizer")`, Docling
   (docling-serve üzerinden).
 - **Bilerek / zorunlu olarak farklı kalanlar:**
-  - Windows'ta shell ortamına `SystemRoot` eklenir (`cmd.exe` onsuz başlamaz).
   - `init_chat_model("huggingface:…")` uzak endpoint kullanır; Python `HuggingFacePipeline` her
     mimariyi PyTorch ile yerelde çalıştırır.
-  - `token_count_method="model"` için sayaç verilmezse yapılandırma hatası.
   - Bu sürümden önce Rust'ın kaydettiği checkpoint'ler okunamaz (1.0 öncesi biçim değişikliği).
   - CLI: Python kodu yükleyen eklenti/`class_path` özellikleri ve LangSmith bağlantıları yok; Unix'e özgü
     dosya izni, macOS Keychain ve Linux Secret Service kodu Windows'ta derlenip test edilmedi.
@@ -103,21 +102,38 @@ Etiketler: **YOK** = hiç yok, **KISMI** = var ama Python'dan farklı davranıyo
   - Azure WAM broker (Windows'un yerel kimlik aracısı) ve Databricks `runtime` yöntemleri (Databricks
     çalışma ortamının içinde vardır) yok. DPAPI blob'larına açıklama yazılmaz (`unsafe` gerekir;
     Python'la birlikte çalışmayı etkilemez).
-  - Unstructured'ın metin türü sınıflandırıcısı Python'da spaCy `en_core_web_sm` sinir ağı modelini
-    kullanır; Rust önceki kural tabanlı sınıflandırıcıyı kullanır. E-posta eklerinden yalnız metin ve
-    HTML bölümlenir (Python her dosya türünü bölümler).
-  - `SpacyTextSplitter` yalnız `sentencizer` hattıyla çalışır (sinir ağı modelleri yok);
-    `KonlpyTextSplitter` Java (Kkma) gerektirdiği için yok.
+  - E-posta ekleri: txt, html, csv/tsv, xlsx/xls, md, xml, json, eml, msg, docx ve pptx Rust'ta;
+    epub, org, rst, rtf, odt `pandoc` ile, doc ve ppt `soffice` ile bölümlenir. PDF, görsel ve ses
+    ekleri uyarıyla atlanır (pdfminer yerleşim analizi, Tesseract, yerleşim modeli, Whisper yok).
+    Kodlama tespiti `charset_normalizer` yerine `chardetng` kullanır: UTF-8 olmayan, kodlamasını
+    bildirmeyen metinlerde sonuç farklı olabilir. Pandoc/soffice dönüşümleri ve docx/pptx/msg
+    çıktıları Python'la yan yana çalıştırılmadı.
+  - Unstructured'ın `UNSTRUCTURED_LANGUAGE_CHECKS` ayarı İngilizce kelime listesi ister. Python listeyi
+    paketle getirir; burada bir bölümünün kaynağı belirsiz olduğu için gelmez. Dosya
+    `UNSTRUCTURED_ENGLISH_WORDS_FILE` veya `set_english_words_file` ile verilir, yoksa hata döner.
+  - spaCy: İngilizce CNN modelleri (`en_core_web_sm` ve benzerleri) `SpacyTextSplitter` ve
+    Unstructured sınıflandırıcısında çalışır; beam search, floret vektörleri, transformer modelleri ve
+    diğer diller hata verir. `f32` son basamakları Python'dan farklı olabilir. **Doğrulama:** yalnız
+    yapay bir modelle, kaynaktan yazılmış bir numpy karşılığına göre denendi; gerçek modelle denenmedi.
+  - `KonlpyTextSplitter` (`konlpy` özelliği) kullanıcının kurulu KoNLPy'sini ve JVM'ini kullanır.
+    **Doğrulama:** JVM'i başlatan bölüm hiç çalıştırılmadı (bu ortamda Java ve KoNLPy yok).
   - Docling yerel kütüphane yerine docling-serve HTTP API'si ile çalışır.
   - Cloudflare Browser Run'ın Worker bağlaması (`env.BROWSER`) yalnız Worker içinde vardır; REST
     API kullanılır.
   - Yerel embedding'ler yalnız ONNX ile çalışır (torch yok).
-  - Python'un `float('nan')`/`Infinity` içeren JSON'u `null` olarak okunur.
-  - Önbellek `llm_string`'i Python'la paylaşmak için `with_llm_string` gerekir.
-  - Bedrock: başka sağlayıcıların reasoning blokları Anthropic/OpenAI dönüşümünde atılır (Python
-    gönderir, API reddeder); Guardrail trace `true` "enabled" olarak gönderilir.
-  - Pinecone `get_by_ids` Python'da olmayan bir ektir.
-  - PGVector v2 metadata'sı `to_jsonb` ile okunur (tarihler ISO metni).
+  - JSON `NaN`/`Infinity` tutamadığından bu değerler bellekte `{"$python_float": "NaN"}` nesnesidir;
+    Python biçimli okuyucu ve yazıcılar, `f64` alanları ve checkpoint'ler gerçek değeri korur.
+    Nesneyi doğrudan inceleyen kullanıcı kodu sayı yerine bu nesneyi görür.
+  - Önbellek `llm_string`'i Python'la paylaşmak için `with_llm_string` gerekir. **Açık iş:** Python
+    metni modelin alanlarından (`Serializable.to_json`) üretir, yani sağlayıcı başına üretilebilir;
+    henüz yapılmadı.
+  - Pinecone `get_by_ids` Python'da olmayan bir ektir (langchain-pinecone'da hâlâ yok; başka
+    hiçbir yol onu çağırmaz).
+  - PGVector v2 metadata'sı asyncpg değerleridir; JSON'da karşılığı olmayanlar metindir (tarih ve
+    saat `isoformat()`, `timedelta` `str()`, `bytes` base64, float'ın taşıyamadığı `Decimal`
+    basamakları).
+  - langdetect profil sırası Python'da `os.listdir`'e (dosya sistemine) bağlıdır; Rust sıralı
+    listeyi (NTFS/APFS) kullanır, ext4'te Python'un son basamakları farklı olabilir.
   - Python'da istisna veren yollar (ChatBedrock'ta Anthropic dışı modelle stream, `RunnableRetry`
     toplu `pop(0)`) Rust'ta da aynı biçimde davranır.
 - **Faz A/B sırasında bulunan farklar — çözüldü:** araç hataları Python gibi çalışmayı durdurur

@@ -24,7 +24,7 @@
 
 use langchain_core::{Error, Result};
 use rmpv::Value as Msgpack;
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
 /// Turns values into tagged bytes and back. Python `SerializerProtocol`'s
 /// `dumps_typed` / `loads_typed`.
@@ -42,8 +42,13 @@ pub struct JsonSerializer;
 
 impl Serializer for JsonSerializer {
     fn dumps_typed(&self, value: &Value) -> Result<(String, Vec<u8>)> {
-        let data = serde_json::to_vec(value)
-            .map_err(|e| Error::Parse(format!("cannot serialize value: {e}")))?;
+        // `NaN` and the infinities as Python's `json` writes them.
+        let data = if langchain_core::utils::python::has_non_finite(value) {
+            langchain_core::utils::python::json_dumps(value).into_bytes()
+        } else {
+            serde_json::to_vec(value)
+                .map_err(|e| Error::Parse(format!("cannot serialize value: {e}")))?
+        };
         Ok(("json".into(), data))
     }
 
@@ -68,7 +73,12 @@ impl Serializer for JsonPlusSerializer {
     fn loads_typed(&self, encoding: &str, data: &[u8]) -> Result<Value> {
         match encoding {
             "null" => Ok(Value::Null),
-            "json" => serde_json::from_slice(data)
+            // Python's `json.loads`, which reads `NaN` and the infinities.
+            "json" => std::str::from_utf8(data)
+                .map_err(|e| e.to_string())
+                .and_then(|text| {
+                    langchain_core::output_parsers::loads_strict(text).map_err(|e| e.to_string())
+                })
                 .map_err(|e| Error::Parse(format!("stored JSON is not readable: {e}"))),
             "msgpack" => from_msgpack(data),
             "bytes" | "bytearray" => Ok(bytes(data)),
@@ -139,6 +149,9 @@ fn from_json(value: &Value) -> Msgpack {
 
 /// `value` as MessagePack, its items and fields as in [`from_json`].
 fn plain(value: &Value) -> Msgpack {
+    if let Some(f) = langchain_core::utils::python::non_finite_float(value) {
+        return Msgpack::F64(f);
+    }
     match value {
         Value::Null => Msgpack::Nil,
         Value::Bool(b) => Msgpack::Boolean(*b),
@@ -166,8 +179,11 @@ fn bytes(data: &[u8]) -> Value {
     Value::String(base64::engine::general_purpose::STANDARD.encode(data))
 }
 
+/// A float; `NaN` and the infinities as the `{"$python_float": ...}` object
+/// of [`float_value`](langchain_core::utils::python::float_value), written
+/// back as the float.
 fn float(f: f64) -> Value {
-    Number::from_f64(f).map_or(Value::Null, Value::Number)
+    langchain_core::utils::python::float_value(f)
 }
 
 fn key(value: Msgpack) -> String {
@@ -264,6 +280,24 @@ mod tests {
         assert_eq!(JsonPlusSerializer.loads_typed(&encoding, &data).unwrap(), value);
         assert!(JsonPlusSerializer.loads_typed("pickle", &data).is_err());
         assert!(JsonPlusSerializer.loads_typed("msgpack", b"\x92\x01").is_err());
+    }
+
+    #[test]
+    fn python_s_non_finite_floats_round_trip() {
+        // ormsgpack.packb([float("nan"), float("inf"), float("-inf")])
+        let packed = b"\x93\xcb\x7f\xf8\x00\x00\x00\x00\x00\x00\xcb\x7f\xf0\x00\x00\x00\x00\x00\x00\xcb\xff\xf0\x00\x00\x00\x00\x00\x00";
+        let value = JsonPlusSerializer.loads_typed("msgpack", packed).unwrap();
+        assert_eq!(
+            value,
+            json!([{"$python_float": "NaN"}, {"$python_float": "Infinity"},
+                   {"$python_float": "-Infinity"}])
+        );
+        assert_eq!(to_msgpack(&value).unwrap(), packed);
+        // json.dumps([float("nan"), float("inf"), float("-inf")])
+        let json = JsonPlusSerializer.loads_typed("json", b"[NaN, Infinity, -Infinity]").unwrap();
+        assert_eq!(json, value);
+        let (_, data) = JsonSerializer.dumps_typed(&value).unwrap();
+        assert_eq!(data, b"[NaN, Infinity, -Infinity]");
     }
 
     #[test]

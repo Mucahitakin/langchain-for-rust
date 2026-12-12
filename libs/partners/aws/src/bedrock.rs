@@ -309,8 +309,11 @@ impl ChatBedrock {
         if let Some((identifier, version, trace)) = &self.guardrails {
             let mut config =
                 json!({"guardrailIdentifier": identifier, "guardrailVersion": version});
+            // Python hands its `guardrails` dict over unchanged
+            // (`{"trace": True}` stays a boolean); an unset trace is `None`,
+            // which `_drop_none` leaves out.
             if *trace {
-                config["trace"] = "enabled".into();
+                config["trace"] = true.into();
             }
             converse = converse.with_guardrails(config);
         }

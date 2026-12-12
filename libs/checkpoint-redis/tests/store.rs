@@ -95,3 +95,48 @@ async fn redis_expires_items_by_itself() {
     assert_eq!(store.sweep().await.unwrap(), 0);
     common::delete_prefixed(&url, &prefix).await;
 }
+
+/// Embeds every text as `[1, NaN]`.
+struct NanEmbeddings;
+
+#[async_trait::async_trait]
+impl langchain_core::embeddings::Embeddings for NanEmbeddings {
+    async fn embed_documents(&self, texts: &[String]) -> langchain_core::Result<Vec<Vec<f32>>> {
+        Ok(vec![vec![1.0, f32::NAN]; texts.len()])
+    }
+}
+
+#[tokio::test]
+async fn non_finite_floats_are_refused_as_redis_json_refuses_them() {
+    let Some(url) = common::url() else { return };
+    let prefix = common::unique("floats");
+    let store =
+        RedisStore::connect(&url, StoreConfig::default()).await.unwrap().with_key_prefix(&prefix);
+    let space = ns(&["n"]);
+    store.put(&space, "k", json!({"v": 1})).await.unwrap();
+    // Python deletes the old document before RedisJSON refuses the new one.
+    let error = store.put(&space, "k", json!({"v": {"$python_float": "NaN"}})).await.unwrap_err();
+    assert!(error.to_string().contains("Failed to load data"), "{error}");
+    assert!(store.get(&space, "k").await.unwrap().is_none());
+    assert!(store.list_namespaces(&ListNamespacesOp::new()).await.unwrap().is_empty());
+
+    store.put(&space, "k", json!({"v": 1})).await.unwrap();
+    let mut query = SearchQuery::new(space.clone());
+    let filter = json!({"v": {"$lt": {"$python_float": "Infinity"}}});
+    query.filter = filter.as_object().cloned();
+    assert_eq!(keys(&store.search_with(&query).await.unwrap()), ["k"]);
+
+    let config = StoreConfig::default().with_index(IndexConfig::new(Arc::new(NanEmbeddings)));
+    let store = RedisStore::connect(&url, config).await.unwrap().with_key_prefix(&prefix);
+    let ttl = PutOptions { ttl: Ttl::After(Duration::from_secs(120)), ..Default::default() };
+    assert!(store.put_with(&space, "vector", json!({"t": "x"}), ttl).await.is_err());
+    assert_eq!(store.get(&space, "vector").await.unwrap().unwrap().value, json!({"t": "x"}));
+    let left = common::keys_containing(&url, &prefix).await;
+    assert!(!left.iter().any(|key| key.contains("store_vectors:n:vector")), "{left:?}");
+    common::delete_prefixed(&url, &prefix).await;
+}
+
+#[tokio::test]
+async fn nul_in_filters() {
+    each(StoreConfig::default, async |store, _| nul_filters_match(store).await).await;
+}

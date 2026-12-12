@@ -977,7 +977,7 @@ impl<T: DeserializeOwned> StructuredOutput<T> {
                     .map_err(|_| Error::Parse(format!("Invalid json output: {text}")))?
             }
         };
-        serde_json::from_value(value).map(Some).map_err(|e| Error::Parse(e.to_string()))
+        crate::utils::python::from_value(value).map(Some).map_err(|e| Error::Parse(e.to_string()))
     }
 }
 
@@ -1020,7 +1020,9 @@ impl<T: DeserializeOwned> StructuredOutput<T> {
                         parse_partial_json(args)
                     };
                     match parsed {
-                        Ok(value @ Value::Object(_)) => Some((name.as_str(), value)),
+                        Ok(value) if crate::utils::python::is_dict(&value) => {
+                            Some((name.as_str(), value))
+                        }
                         _ => None,
                     }
                 }
@@ -1048,7 +1050,7 @@ impl<T: DeserializeOwned> StructuredOutput<T> {
         // A partial value the type does not accept yet is skipped, as a
         // Pydantic parser returns `None` for a partial object that fails
         // validation.
-        Ok(serde_json::from_value::<T>(value.clone()).ok().map(|parsed| (value, parsed)))
+        Ok(crate::utils::python::from_value::<T>(value.clone()).ok().map(|parsed| (value, parsed)))
     }
 }
 

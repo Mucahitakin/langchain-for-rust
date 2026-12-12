@@ -2,22 +2,28 @@
 //! modes of langchain's `UnstructuredBaseLoader` that turn them into
 //! documents (`single`, `elements`, `paged`).
 //!
-//! The text classifiers follow `unstructured.partition.text_type`. The
-//! sentence tokenizer and part-of-speech tagger it uses are those of the
-//! neural spaCy model `en_core_web_sm`, which is not available here:
-//! sentences split at `.`, `!` or `?` followed by white space, and a verb
-//! is detected from a list of common verbs and the `-ed` / `-ing` endings.
+//! The text classifiers follow `unstructured.partition.text_type`, with the
+//! sentences, words and part-of-speech tags of [`super::unstructured_nlp`]
+//! (the spaCy model `en_core_web_sm`). `UNSTRUCTURED_LANGUAGE_CHECKS=true`
+//! also asks for an English word. The list `unstructured` ships for that is
+//! not included here: name a file with `UNSTRUCTURED_ENGLISH_WORDS_FILE` or
+//! [`set_english_words_file`]. Without one, classifying text with the
+//! language checks on is an error.
 //!
 //! The `languages` metadata is detected as `apply_lang_metadata` and
 //! `detect_languages` of `unstructured.partition.common.lang` do it, with
 //! the port of `langdetect` in [`super::langdetect`].
 
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use langchain_core::utils::python::repr_str;
 use langchain_core::{Document, Error, Result};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+
+use super::unstructured_nlp::{analyze, contains_verb};
 
 /// How elements become documents (`mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -66,19 +72,65 @@ impl Element {
     }
 }
 
-fn is_python_upper(text: &str) -> bool {
-    text.chars().any(char::is_uppercase) && !text.chars().any(char::is_lowercase)
+/// The titlecase letters (category `Lt`).
+fn is_titlecase(c: char) -> bool {
+    matches!(c,
+        '\u{1c5}' | '\u{1c8}' | '\u{1cb}' | '\u{1f2}' | '\u{1f88}'..='\u{1f8f}'
+        | '\u{1f98}'..='\u{1f9f}' | '\u{1fa8}'..='\u{1faf}' | '\u{1fbc}' | '\u{1fcc}' | '\u{1ffc}')
 }
 
-fn is_python_numeric(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(char::is_numeric)
+/// `str.isupper`
+pub(super) fn is_python_upper(text: &str) -> bool {
+    text.chars().any(char::is_uppercase)
+        && !text.chars().any(|c| c.is_lowercase() || is_titlecase(c))
 }
+
+/// The ideographs with a numeric value (`Numeric_Type=Numeric`), which are
+/// letters and not in `char::is_numeric`.
+const NUMERIC_IDEOGRAPHS: &str = "\
+\u{3405}\u{3483}\u{382a}\u{3b4d}\u{4e00}\u{4e03}\u{4e07}\u{4e09}\u{4e24}\u{4e5d}\u{4e8c}\
+\u{4e94}\u{4e96}\u{4eac}\u{4ebf}\u{4ec0}\u{4edf}\u{4ee8}\u{4f0d}\u{4f70}\u{4fe9}\u{5006}\
+\u{5104}\u{5146}\u{5169}\u{516b}\u{516d}\u{5341}\u{5343}\u{5344}\u{5345}\u{534c}\u{53c1}\
+\u{53c2}\u{53c3}\u{53c4}\u{56db}\u{58f1}\u{58f9}\u{5e7a}\u{5efe}\u{5eff}\u{5f0c}\u{5f0d}\
+\u{5f0e}\u{5f10}\u{62d0}\u{62fe}\u{634c}\u{67d2}\u{6d1e}\u{6f06}\u{7396}\u{767e}\u{7695}\
+\u{79ed}\u{8086}\u{842c}\u{8cae}\u{8cb3}\u{8d30}\u{920e}\u{94a9}\u{9621}\u{9646}\u{964c}\
+\u{9678}\u{96f6}\u{f96b}\u{f973}\u{f978}\u{f9b2}\u{f9d1}\u{f9d3}\u{f9fd}\u{20001}\u{20064}\
+\u{200e2}\u{20121}\u{2092a}\u{20983}\u{2098c}\u{2099c}\u{20aea}\u{20afd}\u{20b19}\u{22390}\
+\u{22998}\u{23b1b}\u{2626d}\u{2f890}";
+
+/// `str.isnumeric` of one character.
+pub(super) fn is_py_numeric(c: char) -> bool {
+    c.is_numeric() || (c >= '\u{3405}' && NUMERIC_IDEOGRAPHS.contains(c))
+}
+
+/// `str.isnumeric`
+fn is_python_numeric(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(is_py_numeric)
+}
+
+/// Whether the class `pattern` of the `regex` crate matches `c`.
+macro_rules! char_class {
+    ($name:ident, $pattern:literal, $doc:literal) => {
+        #[doc = $doc]
+        fn $name(c: char) -> bool {
+            static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+            let mut buffer = [0; 4];
+            RE.get_or_init(|| regex::Regex::new($pattern).ok())
+                .as_ref()
+                .is_some_and(|re| re.is_match(c.encode_utf8(&mut buffer)))
+        }
+    };
+}
+
+char_class!(is_py_alpha, r"\p{L}", "`str.isalpha` of one character.");
+char_class!(is_decimal, r"\p{Nd}", "`str.isdecimal` of one character.");
+char_class!(is_punctuation, r"\p{P}", "What `remove_punctuation` removes.");
 
 fn is_python_title(word: &str) -> bool {
     let mut seen = false;
     let mut previous_cased = false;
     for c in word.chars() {
-        if c.is_uppercase() {
+        if c.is_uppercase() || is_titlecase(c) {
             if previous_cased {
                 return false;
             }
@@ -97,149 +149,240 @@ fn is_python_title(word: &str) -> bool {
     seen
 }
 
-fn sentences(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        current.push(c);
-        if matches!(c, '.' | '!' | '?') && chars.peek().is_none_or(|n| n.is_whitespace()) {
-            out.push(std::mem::take(&mut current).trim().to_owned());
-        }
-    }
-    if !current.trim().is_empty() {
-        out.push(current.trim().to_owned());
-    }
-    out.retain(|s| !s.is_empty());
-    out
-}
-
-fn words(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = String::new();
-    for c in text.chars() {
-        if c.is_alphanumeric() || c == '\'' {
-            current.push(c);
-        } else {
-            if !current.is_empty() {
-                out.push(std::mem::take(&mut current));
-            }
-            if !c.is_whitespace() {
-                out.push(c.to_string());
-            }
-        }
-    }
-    if !current.is_empty() {
-        out.push(current);
-    }
-    out
-}
-
 /// `sentence_count(text, min_length)`.
-fn sentence_count(text: &str, min_length: Option<usize>) -> usize {
-    sentences(text)
+fn sentence_count(text: &str, min_length: usize) -> Result<usize> {
+    Ok(analyze(text)?
+        .sentences
         .iter()
-        .filter(|s| {
-            min_length.is_none_or(|min| {
-                let stripped: String = s.chars().filter(|c| !c.is_ascii_punctuation()).collect();
-                stripped.split_whitespace().filter(|w| *w != ".").count() >= min
-            })
+        .filter(|sentence| {
+            let stripped: String = sentence.chars().filter(|c| !is_punctuation(*c)).collect();
+            stripped.split(is_py_space).filter(|w| !w.is_empty() && *w != ".").count() >= min_length
         })
-        .count()
+        .count())
 }
 
 fn under_non_alpha_ratio(text: &str, threshold: f64) -> bool {
-    let total = text.chars().filter(|c| !c.is_whitespace()).count();
+    let total = text.chars().filter(|c| !is_py_space(*c)).count();
     if total == 0 {
         return false;
     }
-    let alpha = text.chars().filter(|c| !c.is_whitespace() && c.is_alphabetic()).count();
+    let alpha = text.chars().filter(|c| is_py_alpha(*c)).count();
     #[allow(clippy::cast_precision_loss)]
     let ratio = alpha as f64 / total as f64;
     ratio < threshold
 }
 
-fn exceeds_cap_ratio(text: &str, threshold: f64) -> bool {
-    if sentence_count(text, Some(3)) > 1 {
-        return false;
+fn exceeds_cap_ratio(text: &str, threshold: f64) -> Result<bool> {
+    if sentence_count(text, 3)? > 1 {
+        return Ok(false);
     }
     if is_python_upper(text) {
-        return true;
+        return Ok(true);
     }
-    let tokens: Vec<String> =
-        words(text).into_iter().filter(|w| w.chars().all(char::is_alphabetic)).collect();
+    let analysis = analyze(text)?;
+    let tokens: Vec<&String> =
+        analysis.words.iter().filter(|w| w.chars().all(is_py_alpha)).collect();
     if tokens.is_empty() {
-        return true;
+        return Ok(true);
     }
     let capitalized = tokens.iter().filter(|t| is_python_title(t) || is_python_upper(t)).count();
     #[allow(clippy::cast_precision_loss)]
     let ratio = capitalized as f64 / tokens.len() as f64;
-    ratio > threshold
+    Ok(ratio > threshold)
 }
 
-const COMMON_VERBS: &[&str] = &[
-    "is", "are", "was", "were", "be", "been", "being", "am", "has", "have", "had", "do", "does",
-    "did", "can", "could", "will", "would", "shall", "should", "may", "might", "must", "go",
-    "goes", "make", "makes", "made", "get", "gets", "got", "take", "takes", "took", "see", "saw",
-    "know", "knew", "think", "say", "says", "said", "come", "came", "give", "gave", "find",
-    "found", "use", "uses", "need", "needs", "want", "wants", "let", "keep", "run", "runs", "ran",
-    "show", "shows", "read", "write", "contains", "include", "includes", "provide", "provides",
-];
-
-fn env_threshold(name: &str, default: f64) -> f64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+/// The text `float()` and `int()` parse: stripped, with decimal digits of
+/// any script as ASCII and without the `_` between digits. `None` when an
+/// underscore is misplaced.
+fn py_number_text(value: &str) -> Option<String> {
+    let digits: Vec<char> = py_strip(value)
+        .chars()
+        .map(|c| py_decimal_digit(c).and_then(|d| char::from_digit(d, 10)).unwrap_or(c))
+        .collect();
+    let digit = |i: Option<usize>| i.and_then(|i| digits.get(i)).is_some_and(char::is_ascii_digit);
+    let mut out = String::with_capacity(digits.len());
+    for (i, &c) in digits.iter().enumerate() {
+        if c != '_' {
+            out.push(c);
+        } else if !digit(i.checked_sub(1)) || !digit(Some(i + 1)) {
+            return None;
+        }
+    }
+    Some(out)
 }
 
-fn contains_verb(text: &str) -> bool {
-    let text = if is_python_upper(text) { text.to_lowercase() } else { text.to_owned() };
-    words(&text).iter().any(|w| {
-        let lower = w.to_lowercase();
-        COMMON_VERBS.contains(&lower.as_str())
-            || (lower.len() > 4 && (lower.ends_with("ed") || lower.ends_with("ing")))
+/// The value of a decimal digit (`Nd`): the digits of each script are ten
+/// consecutive characters, the first one at 0 or 6 modulo 16 but for the
+/// mathematical ones.
+fn py_decimal_digit(c: char) -> Option<u32> {
+    if let Some(digit) = c.to_digit(10) {
+        return Some(digit);
+    }
+    if c.is_ascii() || !is_decimal(c) {
+        return None;
+    }
+    let code = c as u32;
+    if (0x1d7ce..=0x1d7ff).contains(&code) {
+        return Some((code - 0x1d7ce) % 10);
+    }
+    // The run of digits that holds `c` starts at a multiple of ten before it.
+    let mut start = code;
+    while char::from_u32(start - 1).is_some_and(is_decimal) {
+        start -= 1;
+    }
+    Some((code - start) % 10)
+}
+
+/// `float(value)`.
+fn py_float(value: &str) -> Result<f64> {
+    py_number_text(value).and_then(|v| v.parse().ok()).ok_or_else(|| {
+        Error::InvalidInput(format!("could not convert string to float: {}", repr_str(value)))
     })
 }
 
-/// `is_possible_narrative_text` (language checks off, as by default).
-pub fn is_possible_narrative_text(text: &str) -> bool {
+/// `int(value)`, saturating.
+pub(super) fn py_int(value: &str) -> Result<i64> {
+    let text = py_number_text(value).filter(|v| {
+        let digits = v.strip_prefix(['+', '-']).unwrap_or(v);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    });
+    let text = text.ok_or_else(|| {
+        Error::InvalidInput(format!("invalid literal for int() with base 10: {}", repr_str(value)))
+    })?;
+    Ok(text.parse().unwrap_or(if text.starts_with('-') { i64::MIN } else { i64::MAX }))
+}
+
+fn env_threshold(name: &str, default: f64) -> Result<f64> {
+    std::env::var(name).map_or(Ok(default), |value| py_float(&value))
+}
+
+/// `UNSTRUCTURED_LANGUAGE_CHECKS`
+fn language_checks() -> bool {
+    std::env::var("UNSTRUCTURED_LANGUAGE_CHECKS").is_ok_and(|v| v.to_lowercase() == "true")
+}
+
+/// The environment variable that names the English word list.
+const ENGLISH_WORDS_VAR: &str = "UNSTRUCTURED_ENGLISH_WORDS_FILE";
+
+/// `ENGLISH_WORDS`, once loaded.
+static ENGLISH_WORDS: Mutex<Option<Arc<HashSet<String>>>> = Mutex::new(None);
+
+/// Reads the list of English words that `UNSTRUCTURED_LANGUAGE_CHECKS=true`
+/// looks words up in, one word per line, and uses it in this process instead
+/// of the file that `UNSTRUCTURED_ENGLISH_WORDS_FILE` names. The file that
+/// Python uses is `nlp/english-words.txt` of the `unstructured` package.
+/// `None` goes back to the environment variable.
+///
+/// # Errors
+/// When the file cannot be read as UTF-8 text.
+pub fn set_english_words_file(path: Option<&Path>) -> Result<()> {
+    let words = path.map(read_english_words).transpose()?.map(Arc::new);
+    *ENGLISH_WORDS.lock().unwrap_or_else(PoisonError::into_inner) = words;
+    Ok(())
+}
+
+fn read_english_words(path: &Path) -> Result<HashSet<String>> {
+    let text = std::fs::read_to_string(path).map_err(|error| {
+        Error::Config(format!("cannot read the English word list {}: {error}", path.display()))
+    })?;
+    Ok(parse_english_words(&text))
+}
+
+/// The lines that a word can equal after `NON_LOWERCASE_ALPHA_RE`: those of
+/// more than one letter, all of them a to z.
+fn parse_english_words(text: &str) -> HashSet<String> {
+    text.split(['\n', '\r'])
+        .filter(|w| w.len() > 1 && w.bytes().all(|b| b.is_ascii_lowercase()))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The word list, read on first use. An error is not remembered.
+fn english_words() -> Result<Arc<HashSet<String>>> {
+    let mut words = ENGLISH_WORDS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(words) = &*words {
+        return Ok(words.clone());
+    }
+    let path = std::env::var_os(ENGLISH_WORDS_VAR).filter(|p| !p.is_empty()).ok_or_else(|| {
+        Error::Config(format!(
+            "UNSTRUCTURED_LANGUAGE_CHECKS needs a list of English words, which is not shipped \
+             here: set {ENGLISH_WORDS_VAR} to the path of one, such as nlp/english-words.txt of \
+             the Python package unstructured"
+        ))
+    })?;
+    let loaded = Arc::new(read_english_words(Path::new(&path))?);
+    *words = Some(loaded.clone());
+    Ok(loaded)
+}
+
+/// `contains_english_word`
+fn contains_english_word(text: &str, words: &HashSet<String>) -> bool {
+    text.to_lowercase()
+        .split(|c| is_py_space(c) || matches!(c, '-' | ',' | '.' | '!' | '?' | '_' | '/'))
+        .any(|word| {
+            let word: String = word.chars().filter(char::is_ascii_lowercase).collect();
+            word.len() > 1 && words.contains(&word)
+        })
+}
+
+/// `is_possible_narrative_text`
+///
+/// # Errors
+/// When the spaCy model is missing, for a threshold in the environment that
+/// is not a number, and when the language checks are on without a word list.
+pub fn is_possible_narrative_text(text: &str) -> Result<bool> {
     if text.is_empty() || is_python_numeric(text) {
-        return false;
+        return Ok(false);
+    }
+    if language_checks() && !contains_english_word(text, &*english_words()?) {
+        return Ok(false);
+    }
+    let cap_threshold = env_threshold("UNSTRUCTURED_NARRATIVE_TEXT_CAP_THRESHOLD", 0.5)?;
+    if exceeds_cap_ratio(text, cap_threshold)? {
+        return Ok(false);
     }
     if under_non_alpha_ratio(
         text,
-        env_threshold("UNSTRUCTURED_NARRATIVE_TEXT_NON_ALPHA_THRESHOLD", 0.5),
+        env_threshold("UNSTRUCTURED_NARRATIVE_TEXT_NON_ALPHA_THRESHOLD", 0.5)?,
     ) {
-        return false;
+        return Ok(false);
     }
-    if exceeds_cap_ratio(text, env_threshold("UNSTRUCTURED_NARRATIVE_TEXT_CAP_THRESHOLD", 0.5)) {
-        return false;
-    }
-    !(sentence_count(text, Some(3)) < 2 && !contains_verb(text))
+    Ok(sentence_count(text, 3)? >= 2 || contains_verb(text)?)
 }
 
-/// `is_possible_title` (language checks off, as by default).
-pub fn is_possible_title(text: &str) -> bool {
+/// `is_possible_title`
+///
+/// # Errors
+/// As [`is_possible_narrative_text`].
+pub fn is_possible_title(text: &str) -> Result<bool> {
     if text.is_empty() {
-        return false;
+        return Ok(false);
     }
     let ends_in_punct = text
         .chars()
         .last()
-        .is_some_and(|c| !(c.is_alphanumeric() || c == '_' || c.is_whitespace()));
+        .is_some_and(|c| !(is_py_alpha(c) || is_py_numeric(c) || c == '_' || is_py_space(c)));
     if is_python_upper(text) && ends_in_punct {
-        return false;
+        return Ok(false);
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let max_words = env_threshold("UNSTRUCTURED_TITLE_MAX_WORD_LENGTH", 12.0) as usize;
-    if text.split(' ').count() > max_words {
-        return false;
+    let max_words = std::env::var("UNSTRUCTURED_TITLE_MAX_WORD_LENGTH")
+        .map_or(Ok(12), |value| py_int(&value))?;
+    if i64::try_from(text.split(' ').count()).unwrap_or(i64::MAX) > max_words {
+        return Ok(false);
     }
-    if under_non_alpha_ratio(text, env_threshold("UNSTRUCTURED_TITLE_NON_ALPHA_THRESHOLD", 0.5)) {
-        return false;
+    if under_non_alpha_ratio(text, env_threshold("UNSTRUCTURED_TITLE_NON_ALPHA_THRESHOLD", 0.5)?) {
+        return Ok(false);
     }
-    if text.ends_with(',') || is_python_numeric(text) {
-        return false;
+    if text.ends_with(',') {
+        return Ok(false);
     }
-    sentence_count(text, Some(5)) <= 1
+    if language_checks() && !contains_english_word(text, &*english_words()?) {
+        return Ok(false);
+    }
+    if is_python_numeric(text) {
+        return Ok(false);
+    }
+    Ok(sentence_count(text, 5)? <= 1)
 }
 
 /// The bullets of `UNICODE_BULLETS` other than the ambiguous `-` and `–`.
@@ -288,31 +431,25 @@ pub fn clean_bullets(text: &str) -> String {
 
 /// `is_possible_numbered_list`: `^\d+(\.|\))\s(.+)`.
 pub fn is_possible_numbered_list(text: &str) -> bool {
-    let text = text.trim();
-    let digits = text.chars().take_while(char::is_ascii_digit).count();
-    if digits == 0 {
-        return false;
-    }
-    let rest = &text[digits..];
-    let mut chars = rest.chars();
-    matches!(chars.next(), Some('.' | ')'))
-        && chars.next().is_some_and(char::is_whitespace)
-        && chars.next().is_some()
+    static RE: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"^\d+(\.|\))[\s\x1c-\x1f](.+)").ok())
+        .as_ref()
+        .is_some_and(|re| re.is_match(py_strip(text)))
 }
 
 /// The element `_create_element` / `element_from_text` makes of a line.
-pub fn classify(text: &str) -> Element {
-    if is_bulleted_text(text) {
+pub fn classify(text: &str) -> Result<Element> {
+    Ok(if is_bulleted_text(text) {
         Element::new("ListItem", clean_bullets(text))
     } else if is_possible_numbered_list(text) {
         Element::new("ListItem", text)
-    } else if is_possible_narrative_text(text) {
+    } else if is_possible_narrative_text(text)? {
         Element::new("NarrativeText", text)
-    } else if is_possible_title(text) {
+    } else if is_possible_title(text)? {
         Element::new("Title", text)
     } else {
         Element::new("UncategorizedText", text)
-    }
+    })
 }
 
 /// `US_CITY_STATE_ZIP_PATTERN` of `unstructured.nlp.patterns`.
@@ -348,8 +485,8 @@ pub fn is_email_address(text: &str) -> bool {
 
 /// `derive_element_type_from_text` of the HTML parser: the category of a
 /// paragraph, `None` for a single character that is not a list item.
-pub fn derive_element_type_from_text(text: &str) -> Option<&'static str> {
-    if is_bulleted_text(text) {
+pub fn derive_element_type_from_text(text: &str) -> Result<Option<&'static str>> {
+    Ok(if is_bulleted_text(text) {
         Some("ListItem")
     } else if is_us_city_state_zip(text) {
         Some("Address")
@@ -357,11 +494,11 @@ pub fn derive_element_type_from_text(text: &str) -> Option<&'static str> {
         Some("EmailAddress")
     } else if text.chars().count() < 2 {
         None
-    } else if is_possible_narrative_text(text) {
+    } else if is_possible_narrative_text(text)? {
         Some("NarrativeText")
     } else {
         Some("UncategorizedText")
-    }
+    })
 }
 
 /// Python's `str.strip()`.
@@ -372,6 +509,30 @@ pub fn py_strip(text: &str) -> &str {
 /// `" ".join(text.split())`.
 pub fn py_split_join(text: &str) -> String {
     text.split(is_py_space).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// A limit of unstructured's `env_config`: the variable, or the default when
+/// it is unset or empty.
+#[cfg(feature = "unstructured-excel")]
+pub(super) fn env_limit(name: &str, default: i64) -> Result<i64> {
+    match std::env::var(name) {
+        Ok(value) if !value.is_empty() => py_int(&value),
+        _ => Ok(default),
+    }
+}
+
+/// `f"{number:,}"`
+#[cfg(feature = "unstructured-excel")]
+pub(super) fn thousands(number: u64) -> String {
+    let digits = number.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// HTML-escapes cell text as `lxml` serializes it.
@@ -801,12 +962,15 @@ mod tests {
 
     #[test]
     fn classifies_like_text_type() {
-        assert_eq!(classify("• first point").category, "ListItem");
-        assert_eq!(classify("• first point").text, "first point");
-        assert_eq!(classify("1. Install it").category, "ListItem");
-        assert_eq!(classify("Quarterly Report").category, "Title");
-        assert_eq!(classify("The team has won the cup in 2019.").category, "NarrativeText");
-        assert_eq!(classify("12345").category, "UncategorizedText");
+        assert_eq!(classify("• first point").unwrap().category, "ListItem");
+        assert_eq!(classify("• first point").unwrap().text, "first point");
+        assert_eq!(classify("1. Install it").unwrap().category, "ListItem");
+        assert_eq!(classify("Quarterly Report").unwrap().category, "Title");
+        assert_eq!(
+            classify("The team has won the cup in 2019.").unwrap().category,
+            "NarrativeText"
+        );
+        assert_eq!(classify("12345").unwrap().category, "UncategorizedText");
         assert!(is_bulleted_text("* starred"));
         assert!(is_bulleted_text("*starred"));
         assert!(!is_bulleted_text("-not a bullet"));
@@ -818,11 +982,52 @@ mod tests {
         assert!(is_us_city_state_zip("DOYLESTOWN, PENNSYLVANIA 18901"));
         assert!(is_email_address(" a.b@c.org "));
         assert!(!is_email_address("A@b.org"));
-        assert_eq!(derive_element_type_from_text("x"), None);
-        assert_eq!(derive_element_type_from_text("- x"), Some("ListItem"));
-        assert!(!is_possible_title("ENDS WITH PUNCT!"));
+        assert_eq!(derive_element_type_from_text("x").unwrap(), None);
+        assert_eq!(derive_element_type_from_text("- x").unwrap(), Some("ListItem"));
+        assert!(!is_possible_title("ENDS WITH PUNCT!").unwrap());
         assert!(is_python_title("Hello"));
         assert!(!is_python_title("HeLLo"));
+    }
+
+    #[test]
+    fn numbers_as_python_reads_them() {
+        assert!(
+            is_python_numeric("\u{4e03}\u{767e}\u{5341}") && is_python_numeric("\u{bd}\u{2167}")
+        );
+        assert!(!is_python_numeric("\u{4e03}\u{6708}") && !is_python_numeric("-1"));
+        assert_eq!(classify("\u{4e03}\u{767e}").unwrap().category, "UncategorizedText");
+        for (text, value) in [(" 1_0.5 ", 10.5), ("1e-1", 0.1), (".5", 0.5), ("\u{0663}", 3.0)] {
+            assert!((py_float(text).unwrap() - value).abs() < 1e-12, "{text}");
+        }
+        assert!(py_float("nan").unwrap().is_nan() && py_float("-Infinity").unwrap() < 0.0);
+        let error = py_float("0,5").unwrap_err().to_string();
+        assert!(error.contains("could not convert string to float: '0,5'"), "{error}");
+        assert!(py_float("").is_err() && py_float("_1").is_err() && py_float("1__0").is_err());
+        assert_eq!((py_int(" +12 ").unwrap(), py_int("-1_0").unwrap()), (12, -10));
+        let error = py_int("12.0").unwrap_err().to_string();
+        assert!(error.contains("invalid literal for int() with base 10: '12.0'"), "{error}");
+        assert_eq!(py_decimal_digit('\u{1d7d9}'), Some(1));
+    }
+
+    #[test]
+    fn english_word_list() {
+        let words = parse_english_words("a\na-ok\nbeggars\r\nhouse\nthe\n");
+        assert_eq!(words.len(), 3);
+        let contains = |text: &str| contains_english_word(text, &words);
+        assert!(contains("xqzt, the 'Beggar's'!") && contains("a/house"));
+        assert!(!contains("a b c xqzt 123") && !contains("a-ok") && !contains(""));
+
+        // Nothing is shipped, so a list has to be named.
+        let error = english_words().unwrap_err().to_string();
+        assert!(error.contains(ENGLISH_WORDS_VAR), "{error}");
+        let path = std::env::temp_dir().join(format!("lc-words-{}.txt", std::process::id()));
+        assert!(set_english_words_file(Some(&path)).is_err());
+        std::fs::write(&path, "house\n").unwrap();
+        set_english_words_file(Some(&path)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(contains_english_word("A House.", &english_words().unwrap()));
+        set_english_words_file(None).unwrap();
+        assert!(english_words().is_err());
     }
 
     #[test]

@@ -283,7 +283,7 @@ async fn application_inference_profile_of_nova_uses_converse() {
 }
 
 #[tokio::test]
-async fn streams_citations_and_leaves_out_foreign_reasoning() {
+async fn streams_citations_and_sends_foreign_reasoning_as_python_does() {
     let server = MockServer::start().await;
     let citation = json!({"type": "char_location", "cited_text": "Paris is",
                           "document_index": 0, "document_title": "Doc",
@@ -320,8 +320,9 @@ async fn streams_citations_and_leaves_out_foreign_reasoning() {
     assert_eq!(content[0]["text"], "Paris");
     assert_eq!(content[0]["annotations"][0]["cited_text"], "Paris is");
 
-    // Reasoning of another provider has no Anthropic form and is left out;
-    // `ChatAnthropic`'s goes back as thinking.
+    // Reasoning another provider keeps in the content is sent in that
+    // provider's form, as Python does (the API rejects it); `ChatAnthropic`'s
+    // goes back as thinking; DeepSeek's is outside the content in Python.
     let ai = |provider: &str| {
         let mut extras = serde_json::Map::new();
         extras.insert("signature".into(), json!("sig"));
@@ -340,7 +341,13 @@ async fn streams_citations_and_leaves_out_foreign_reasoning() {
         Message::Ai(ai)
     };
     for (provider, expected) in [
-        ("openai", json!([{"type": "text", "text": "a"}])),
+        (
+            "openai",
+            json!([{"type": "text", "text": "a"},
+                   {"type": "reasoning", "signature": "sig",
+                    "summary": [{"type": "summary_text", "text": "hmm"}]}]),
+        ),
+        ("deepseek", json!([{"type": "text", "text": "a"}])),
         (
             "anthropic",
             json!([{"thinking": "hmm", "type": "thinking", "signature": "sig"},
@@ -647,4 +654,30 @@ async fn stop_key_map_and_converse_choice_can_be_replaced() {
     let chat = model(&server, "meta.llama3-8b-instruct-v1").with_converse_api(true);
     let reply = chat.generate(&ChatRequest::new(vec![Message::human("hi")])).await.unwrap();
     assert_eq!(reply.text(), "conv");
+}
+
+#[tokio::test]
+async fn converse_guardrails_keep_python_s_boolean_trace() {
+    let server = MockServer::start().await;
+    Mock::given(path("/model/meta.llama3-8b-instruct-v1/converse"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            "metrics": {"latencyMs": 5}
+        })))
+        .mount(&server)
+        .await;
+    let request = ChatRequest::new(vec![Message::human("hi")]);
+    // Python passes `guardrails={"guardrailIdentifier": "g",
+    // "guardrailVersion": "1", "trace": True}` on as it is.
+    let chat = model(&server, "meta.llama3-8b-instruct-v1")
+        .with_converse_api(true)
+        .with_guardrails("g", "1", true)
+        .unwrap();
+    chat.generate(&request).await.unwrap();
+    assert_eq!(
+        sent(&server).await["guardrailConfig"],
+        json!({"guardrailIdentifier": "g", "guardrailVersion": "1", "trace": true})
+    );
 }

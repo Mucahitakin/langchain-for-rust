@@ -455,3 +455,41 @@ async fn redis_cache_like_python() {
     assert!(python.get(std::slice::from_ref(&key)).await.unwrap().is_empty());
     python.clear(Some(std::slice::from_ref(&key.0))).await.unwrap();
 }
+
+#[tokio::test]
+async fn non_finite_floats_are_stored_as_null() {
+    let Some(url) = common::url() else { return };
+    let thread = common::unique("floats").replace(':', "");
+    let root = CheckpointConfig::new(&thread);
+    let floats = json!([{"$python_float": "NaN"}, {"$python_float": "-Infinity"}, 1.5]);
+    let nulls = json!([null, null, 1.5]);
+    let (full, shallow) =
+        (RedisSaver::connect(&url).await.unwrap(), ShallowRedisSaver::connect(&url).await.unwrap());
+    let savers: [(&dyn CheckpointSaver, String); 2] = [
+        (&full, format!("checkpoint:{thread}:__empty__:")),
+        (&shallow, format!("checkpoint:{thread}:__empty__")),
+    ];
+    for (saver, key) in savers {
+        let checkpoint = checkpoint_with(json!({"a": floats}));
+        let mut meta = metadata(Source::Loop, 0, "");
+        meta.extra.insert("score".into(), floats.clone());
+        let config =
+            saver.put(&root, &checkpoint, &meta, &checkpoint.channel_versions).await.unwrap();
+        let writes =
+            [("a".into(), floats.clone()), ("b".into(), json!({"$python_float": "Infinity"}))];
+        saver.put_writes(&config, &writes, "task", "").await.unwrap();
+        let tuple = saver.get_tuple(&root).await.unwrap().unwrap();
+        assert_eq!(tuple.checkpoint.channel_values["a"], nulls);
+        assert_eq!(tuple.metadata.extra["score"], nulls);
+        assert_eq!(tuple.pending_writes[0].2, nulls);
+        assert_eq!(tuple.pending_writes[1].2, json!(null));
+        let key = common::keys_containing(&url, &thread)
+            .await
+            .into_iter()
+            .find(|found| found.starts_with(&key))
+            .unwrap();
+        let stored: String = raw(&url, redis::cmd("HGET").arg(key).arg("metadata")).await;
+        assert!(stored.contains("\"score\":[null,null,1.5]"), "{stored}");
+        saver.delete_thread(&thread).await.unwrap();
+    }
+}

@@ -53,6 +53,16 @@ async fn invalid_input_is_refused() {
     assert!(store.put(&ns(&["n"]), &"k".repeat(1025), json!({})).await.is_err());
     assert!(store.put(&ns(&["n"]), "k", json!({"x": "\u{0}"})).await.is_err());
     assert!(store.get(&ns(&["n"]), "a\u{0}").await.unwrap().is_none());
+    for filter in [
+        json!({"kind": "a\u{0}"}),
+        json!({"kind": {"$ne": "a\u{0}"}}),
+        json!({"kind": {"$lt": "a\u{0}"}}),
+        json!({"a\u{0}": 1}),
+    ] {
+        let query = SearchQuery::new(["n"]).filter(object(filter));
+        assert!(store.search_with(&query).await.is_err());
+    }
+    nul_filters_match(&InMemoryStore::with_config(StoreConfig::default())).await;
     db.drop_schema().await;
 }
 

@@ -143,25 +143,13 @@ fn annotation_from_v1(annotation: &Value) -> Value {
 
 /// `_convert_from_v1_to_anthropic`.
 ///
-/// Messages here are always v1. Reasoning `ChatAnthropic` made goes back
-/// as the `thinking` block its Python (v0) content holds; reasoning of
-/// any other provider has no Anthropic form (in Python it lives outside
-/// the content, or a v1 `reasoning` block the API rejects) and is left out.
+/// Only Bedrock's own reasoning becomes `thinking`; a `reasoning` block of
+/// any other provider is sent as it is, and the API rejects it, as under
+/// Python.
 fn from_v1(content: Vec<Value>, model_provider: Option<&str>) -> Result<Vec<Value>> {
     let bedrock = model_provider == Some("bedrock");
-    let thinking = bedrock || model_provider == Some("anthropic");
     content
         .into_iter()
-        .filter(|block| {
-            let foreign = !thinking && str_of(block.get("type")) == "reasoning";
-            if foreign {
-                tracing::debug!(
-                    "Dropping reasoning block produced by provider {model_provider:?}; \
-                     Anthropic on Bedrock rejects it"
-                );
-            }
-            !foreign
-        })
         .map(|block| {
             Ok(match str_of(block.get("type")) {
                 "text" => {
@@ -196,7 +184,8 @@ fn from_v1(content: Vec<Value>, model_provider: Option<&str>) -> Result<Vec<Valu
                         None => return Err(Error::InvalidInput("KeyError: 'args'".into())),
                         Some(Value::String(args)) => {
                             let args = if args.is_empty() { "{}" } else { args.as_str() };
-                            serde_json::from_str(args).unwrap_or_else(|_| json!({}))
+                            langchain_core::output_parsers::loads_strict(args)
+                                .unwrap_or_else(|_| json!({}))
                         }
                         Some(args) if truthy(Some(args)) => args.clone(),
                         _ => json!({}),
@@ -208,7 +197,7 @@ fn from_v1(content: Vec<Value>, model_provider: Option<&str>) -> Result<Vec<Valu
                         "id": block.get("id").cloned().unwrap_or_else(|| "".into()),
                     })
                 }
-                "reasoning" if thinking => {
+                "reasoning" if bedrock => {
                     let mut out = Map::new();
                     if let Some(reasoning) = block.get("reasoning") {
                         out.insert("thinking".into(), reasoning.clone());
@@ -284,15 +273,24 @@ fn to_msg(message: &Message) -> Result<Option<Msg>> {
             let model_provider = ai.response_metadata.get("model_provider").and_then(Value::as_str);
             let content = match raw_content(&ai.content)? {
                 Content::List(_) => {
-                    // AI content is LangChain v1 blocks: Python's `output_version
-                    // == "v1"` translation.
-                    let blocks = ai
-                        .content
-                        .iter()
-                        .map(|b| {
-                            serde_json::to_value(b).map_err(|e| Error::InvalidInput(e.to_string()))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
+                    let metadata = |key| ai.response_metadata.get(key).and_then(Value::as_str);
+                    // Messages here hold v1 blocks. Marked `output_version:
+                    // "v1"`, they did in Python too; else Python's content was
+                    // the provider's own (v0) form. Its text and tool calls
+                    // translate alike, its reasoning does not.
+                    let blocks = if metadata("output_version") == Some("v1")
+                        || model_provider == Some("bedrock")
+                    {
+                        ai.content
+                            .iter()
+                            .map(|b| {
+                                serde_json::to_value(b)
+                                    .map_err(|e| Error::InvalidInput(e.to_string()))
+                            })
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        langchain_core::messages::python_v0_blocks(&ai.content, model_provider)?
+                    };
                     Content::List(from_v1(blocks, model_provider)?)
                 }
                 text => text,
@@ -898,6 +896,18 @@ mod tests {
         assert_eq!(
             list(json!([{"type": "tool_use", "name": "f", "index": 0}]), false).unwrap(),
             json!([{"type": "tool_use", "name": "f"}])
+        );
+    }
+
+    #[test]
+    fn only_bedrock_s_reasoning_becomes_thinking() {
+        let block = json!({"type": "reasoning", "reasoning": "r"});
+        for provider in [None, Some("openai"), Some("anthropic")] {
+            assert_eq!(from_v1(vec![block.clone()], provider).unwrap(), vec![block.clone()]);
+        }
+        assert_eq!(
+            from_v1(vec![block], Some("bedrock")).unwrap(),
+            vec![json!({"thinking": "r", "type": "thinking"})]
         );
     }
 

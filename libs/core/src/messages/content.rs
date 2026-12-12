@@ -585,7 +585,7 @@ impl ContentBlock {
             });
         }
         match crate::output_parsers::loads(&args) {
-            Ok(value @ Value::Object(_)) => {
+            Ok(value) if crate::utils::python::is_dict(&value) => {
                 Self::ToolCall(ToolCall { extras: Default::default(), id, name, args: value })
             }
             Ok(_) => Self::invalid_tool_call(id, name, args, "arguments are not a JSON object"),

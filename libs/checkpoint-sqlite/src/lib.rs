@@ -188,7 +188,7 @@ fn database(error: rusqlite::Error) -> Error {
     storage(format!("sqlite: {error}"))
 }
 
-fn corrupt(error: serde_json::Error) -> Error {
+fn corrupt(error: impl std::fmt::Display) -> Error {
     Error::Parse(format!("stored checkpoint is not readable: {error}"))
 }
 
@@ -328,7 +328,11 @@ fn dump_checkpoint(serde: &dyn Serializer, checkpoint: &Checkpoint) -> Result<(S
 
 /// Metadata as JSON bytes, like Python's `json.dumps(..., ensure_ascii=False)`.
 fn dump_metadata(metadata: &CheckpointMetadata) -> Result<Vec<u8>> {
-    serde_json::to_vec(metadata).map_err(corrupt)
+    let value = langchain_core::utils::python::to_value(metadata).map_err(corrupt)?;
+    if langchain_core::utils::python::has_non_finite(&value) {
+        return Ok(langchain_core::utils::python::json_dumps(&value).into_bytes());
+    }
+    serde_json::to_vec(&value).map_err(corrupt)
 }
 
 /// Bytes of a `BLOB` or `TEXT` column; Python's driver accepts both.
@@ -397,7 +401,12 @@ impl StoredCheckpoint {
         )?;
         let checkpoint: Checkpoint = serde_json::from_value(checkpoint).map_err(corrupt)?;
         let metadata = match &self.metadata {
-            Some(text) => serde_json::from_slice(text).map_err(corrupt)?,
+            // Python's `json.loads`, which takes `NaN` and the infinities.
+            Some(text) => {
+                let text = std::str::from_utf8(text).map_err(corrupt)?;
+                let value = langchain_core::output_parsers::loads_strict(text).map_err(corrupt)?;
+                langchain_core::utils::python::from_value(value).map_err(corrupt)?
+            }
             None => CheckpointMetadata::default(),
         };
         let config = |id: String| CheckpointConfig {

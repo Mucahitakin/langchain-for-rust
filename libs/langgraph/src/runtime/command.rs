@@ -28,7 +28,7 @@ pub enum Goto {
 impl Goto {
     /// Creates a separate run with an argument, Python's `Send(node, arg)`.
     pub fn send(node: impl Into<String>, arg: impl Serialize) -> Result<Self> {
-        let arg = serde_json::to_value(arg)
+        let arg = langchain_core::utils::python::to_value(arg)
             .map_err(|e| Error::InvalidInput(format!("argument is not JSON: {e}")))?;
         Ok(Self::Send { node: node.into(), arg, timeout: None })
     }

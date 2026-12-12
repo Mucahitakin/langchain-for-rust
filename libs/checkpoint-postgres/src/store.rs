@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use async_trait::async_trait;
 use deadpool_postgres::{Object, Pool};
+use langchain_core::utils::python::non_finite_float;
 use langchain_core::{Error, Result};
 use langgraph_checkpoint::store::index::{
     cosine_similarity, list_namespaces_in, literal_prefix, matches_filter, rank,
@@ -17,7 +18,7 @@ use langgraph_checkpoint::store::{
 use langgraph_checkpoint::{
     Item, ListNamespacesOp, PutOptions, SearchItem, SearchQuery, Store, StoreConfig, TtlConfig,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
@@ -527,14 +528,32 @@ fn next(params: &mut Params, param: Param) -> String {
     format!("${}", params.len())
 }
 
+/// The filter with non-finite floats as Python's query holds them: a bare
+/// one is `null` (`orjson.dumps`), and the operands of `$eq` and `$ne` are
+/// what `json.dumps` writes, which `jsonb` refuses. PostgreSQL also refuses
+/// the NUL character, in a field name and in every operand.
+fn python_filter(mut filter: Map<String, Value>) -> Result<Map<String, Value>> {
+    for (field, condition) in &mut filter {
+        if field.contains('\0') || has_nul(condition) {
+            return Err(Error::InvalidInput(
+                "PostgreSQL filters cannot contain the NUL character (\\u0000)".into(),
+            ));
+        }
+        if non_finite_float(condition).is_some() {
+            *condition = Value::Null;
+        } else if let Value::Object(map) = condition {
+            for operator in ["$eq", "$ne"] {
+                map.get(operator).map_or(Ok(()), check_json)?;
+            }
+        }
+    }
+    Ok(filter)
+}
+
 /// Adds SQL narrowing the rows to those passing the condition on top-level
 /// `field`. Returns whether the SQL decides exactly; if not, Rust decides.
 /// A missing field compares as JSON `null`, as in Rust.
 fn push_filter(field: &str, condition: &Value, params: &mut Params, sql: &mut String) -> bool {
-    // JSONB cannot hold NUL; such conditions are left to Rust.
-    if field.contains('\0') || has_nul(condition) {
-        return false;
-    }
     let compare = |params: &mut Params, sql: &mut String, operator: &str, operand: &Value| {
         let f = next(params, Box::new(field.to_owned()));
         let v = next(params, Box::new(operand.clone()));
@@ -711,7 +730,7 @@ impl Store for PostgresStore {
         if query.limit == 0 || check_namespace(&low).is_err() {
             return Ok(Vec::new());
         }
-        let filter = query.filter.clone().unwrap_or_default();
+        let filter = python_filter(query.filter.clone().unwrap_or_default())?;
         let vector = self.config.embed_query(query.query.as_deref()).await?;
         let refresh = self.config.refresh(query.refresh_ttl);
         let now = sql_int(self.config.now());
@@ -988,7 +1007,7 @@ fn upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use serde_json::{Map, json};
+    use serde_json::json;
 
     use super::*;
 
@@ -1012,6 +1031,17 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_filters_are_python_s() {
+        let nan = json!({"$python_float": "NaN"});
+        let filter = python_filter(filter_of(json!({"a": nan, "b": {"$lt": nan}}))).unwrap();
+        assert_eq!(Value::Object(filter), json!({"a": null, "b": {"$lt": nan}}));
+        assert!(python_filter(filter_of(json!({"a": {"$ne": nan}}))).is_err());
+        for nul in [json!({"a": "\u{0}"}), json!({"a": {"$gt": "\u{0}"}}), json!({"a\u{0}": 1})] {
+            assert!(python_filter(filter_of(nul)).is_err());
+        }
+    }
+
+    #[test]
     fn filters_are_pushed_down_where_exact() {
         let push = |condition: Value| {
             let (mut params, mut sql) = (Params::new(), String::new());
@@ -1030,7 +1060,6 @@ mod tests {
             ),
             json!({"b": [{"c": {"d": 1}}]})
         );
-        assert_eq!(push(json!("a\u{0}")), (false, 0));
         let filter = filter_of(json!({"a": 1}));
         assert!(matches_filter(&json!({"a": 1.0}), &filter));
     }

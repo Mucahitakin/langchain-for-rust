@@ -23,11 +23,6 @@ use super::shell_policy::{ExecutionPolicy, Launch, Limits, SHELL_TEMP_PREFIX};
 use super::{Hook, Middleware};
 use crate::agents::{AgentState, AgentTool, ToolOutput, ToolRuntime};
 
-/// What Windows itself needs in the environment of a program: without
-/// `SystemRoot`, `cmd.exe` and PowerShell cannot load system libraries and
-/// fail to start. Elsewhere nothing is needed.
-const PLATFORM_ENVIRONMENT: &[&str] = if cfg!(windows) { &["SystemRoot"] } else { &[] };
-
 /// Python's `DEFAULT_TOOL_DESCRIPTION`.
 const DEFAULT_TOOL_DESCRIPTION: &str = "Execute a shell command inside a persistent session. \
     Before running a command, confirm the working directory is correct (e.g., inspect with `ls` \
@@ -65,9 +60,10 @@ const CARRY: usize = 128;
 /// policy also sets the time limits and how much output is kept (100 lines by
 /// default). A command that runs too long restarts the session.
 ///
-/// The shell is `cmd.exe` on Windows and `/bin/bash` (or `/bin/sh`) elsewhere,
-/// `/bin/sh` in Docker, unless [`shell_command`](Self::shell_command) says
-/// otherwise; [`powershell`](Self::powershell) selects Windows `PowerShell`.
+/// The shell is Python's default, `/bin/bash` (also in Docker and on
+/// Windows, where it is not found and the run fails as Python's
+/// `FileNotFoundError` makes it), unless [`shell_command`](Self::shell_command)
+/// says otherwise (`cmd.exe` works on Windows); [`powershell`](Self::powershell) selects Windows `PowerShell`.
 /// Output of both streams is kept in order, error output marked `[stderr]`,
 /// and a non-zero exit code is reported as `Exit code: N`.
 ///
@@ -84,9 +80,9 @@ const CARRY: usize = 128;
 /// (LangChain's `HumanInTheLoopMiddleware`). As in Python, which passes
 /// `env=self._environment or {}`, the shell gets only the variables set with
 /// [`env`](Self::env): no `PATH`, `HOME`, or credentials of this process
-/// (shells such as `bash` then use a default `PATH` of their own). On
-/// Windows `SystemRoot` is passed on as well, since Windows programs cannot
-/// start without it. [`inherit_env`](Self::inherit_env) passes the whole
+/// (shells such as `bash` then use a default `PATH` of their own). This holds
+/// on Windows too, where Python adds no `SystemRoot`, so programs that need it
+/// may fail there exactly as under Python. [`inherit_env`](Self::inherit_env) passes the whole
 /// environment instead. [`allowed_commands`](Self::allowed_commands) is a best-effort
 /// filter, not a security boundary, and redaction rules only change what the
 /// model sees, after the command has run.
@@ -1201,14 +1197,8 @@ impl Splitter {
 }
 
 fn environment(config: &Config) -> Vec<(OsString, OsString)> {
-    let mut all: Vec<(OsString, OsString)> = if config.inherit_env {
-        std::env::vars_os().collect()
-    } else {
-        PLATFORM_ENVIRONMENT
-            .iter()
-            .filter_map(|key| Some((OsString::from(key), std::env::var_os(key)?)))
-            .collect()
-    };
+    let mut all: Vec<(OsString, OsString)> =
+        if config.inherit_env { std::env::vars_os().collect() } else { Vec::new() };
     all.extend(config.env.iter().map(|(key, value)| (key.into(), value.into())));
     all
 }
@@ -1419,7 +1409,7 @@ mod tests {
             launch,
             workspace: workspace.to_owned(),
             // The shell gets no `PATH` unless given one, as in Python; PowerShell
-            // also needs `PATHEXT` to find `cmd`.
+            // also needs `PATHEXT` to find `cmd`, and `SystemRoot` to start.
             env: environment(&with_path(Shell::new()).config),
             dialect: dialect(&shell[0]),
             limits: Limits::default(),
@@ -1427,7 +1417,7 @@ mod tests {
     }
 
     fn with_path(mut shell: Shell) -> Shell {
-        for name in ["PATH", "PATHEXT"] {
+        for name in ["PATH", "PATHEXT", "SystemRoot"] {
             if let Ok(value) = std::env::var(name) {
                 shell = shell.env(name, value);
             }
@@ -1436,16 +1426,10 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_is_empty_like_python_s_but_for_what_windows_needs() {
+    fn the_environment_is_empty_like_python_s_even_on_windows() {
         let keys: Vec<OsString> =
             environment(&Shell::new().config).into_iter().map(|(key, _)| key).collect();
-        let expected: Vec<OsString> = PLATFORM_ENVIRONMENT
-            .iter()
-            .filter(|key| std::env::var_os(key).is_some())
-            .map(OsString::from)
-            .collect();
-        assert_eq!(keys, expected);
-        assert!(cfg!(windows) || keys.is_empty());
+        assert!(keys.is_empty());
         let keys: Vec<OsString> = environment(&Shell::new().env("A", "1").config)
             .into_iter()
             .map(|(key, _)| key)

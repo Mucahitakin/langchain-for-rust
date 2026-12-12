@@ -13,6 +13,17 @@ use langchain::testing::FakeChatModel;
 use langchain::*;
 use serde_json::{Value, json};
 
+/// A shell that runs here: Python's default `/bin/bash` does not exist on
+/// Windows, where `cmd.exe` is given instead.
+fn host_shell() -> Shell {
+    if cfg!(windows) {
+        let program = std::env::var("ComSpec").unwrap();
+        Shell::new().shell_command([program, "/Q".into(), "/D".into()])
+    } else {
+        Shell::new()
+    }
+}
+
 /// A scripted model that reports a provider name.
 struct Named {
     provider: &'static str,
@@ -250,7 +261,7 @@ async fn anthropic_gets_native_tools_and_others_get_schemas() {
     let agent = Agent::builder(named("anthropic", &inner))
         .middleware(StateClaudeTextEditor::new().max_characters(500))
         .middleware(StateClaudeMemory::new())
-        .middleware(ClaudeBash::default())
+        .middleware(ClaudeBash::new(host_shell()))
         .middleware(StateFileSearch::new())
         .build()
         .unwrap();
@@ -272,7 +283,7 @@ async fn anthropic_gets_native_tools_and_others_get_schemas() {
     let agent = Agent::builder(named("openai", &inner))
         .middleware(StateClaudeTextEditor::new())
         .middleware(StateClaudeMemory::new().without_system_prompt())
-        .middleware(ClaudeBash::default())
+        .middleware(ClaudeBash::new(host_shell()))
         .build()
         .unwrap();
     let _ = agent.run("hi").await.unwrap();
@@ -512,7 +523,7 @@ async fn bash_needs_approval_when_asked_and_keeps_its_session() {
     let dir = temp_dir("bash");
     let model = script(vec![call("denied", "bash", json!({"command": "echo made > made.txt"}))]);
     let agent = create_agent(model)
-        .middleware(ClaudeBash::new(Shell::new().working_dir(&dir).with_approval()))
+        .middleware(ClaudeBash::new(host_shell().working_dir(&dir).with_approval()))
         .build()
         .unwrap();
     let r = results(&agent.run("go").await.unwrap());
@@ -530,7 +541,7 @@ async fn bash_needs_approval_when_asked_and_keeps_its_session() {
         call("restart", "bash", json!({"restart": true})),
     ]);
     let agent = create_agent(model)
-        .middleware(ClaudeBash::new(Shell::new().working_dir(&dir)))
+        .middleware(ClaudeBash::new(host_shell().working_dir(&dir)))
         .approver(Arc::new(AllowAll))
         .limits(limits())
         .build()

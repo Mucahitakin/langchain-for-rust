@@ -6,9 +6,11 @@
 //! Content blocks are the dictionaries a Python caller would have written:
 //! a non-standard block is its value, every other block its LangChain v1
 //! form. AI messages hold v1 content here, where Python's (v0) content
-//! keeps tool calls and reasoning outside it, so `tool_call`,
-//! `invalid_tool_call` and `reasoning` blocks of AI
-//! messages are left out; their tool calls travel in `tool_calls`.
+//! keeps tool calls outside it, so `tool_call` and `invalid_tool_call`
+//! blocks of AI messages are left out (their tool calls travel in
+//! `tool_calls`), and reasoning takes the form [`python_v0_blocks`] gives. An AI
+//! message whose `response_metadata` has `output_version: "v1"` held v1
+//! content in Python too, and keeps those blocks, as Python does.
 
 use crate::utils::python::repr_value;
 use crate::{ContentBlock, Error, Message, Result};
@@ -243,20 +245,105 @@ fn content_of(message: &Message) -> Result<Vec<Value>> {
             _ => Vec::new(),
         });
     }
-    let ai = matches!(message, Message::Ai(_));
-    blocks
-        .iter()
-        .filter(|b| !matches!(b, ContentBlock::Provider { .. }))
-        .filter(|b| {
-            !(ai && matches!(
-                b,
-                ContentBlock::ToolCall(_)
-                    | ContentBlock::InvalidToolCall { .. }
-                    | ContentBlock::Reasoning(_)
-            ))
-        })
-        .map(py_block)
-        .collect()
+    let blocks = blocks.iter().filter(|b| !matches!(b, ContentBlock::Provider { .. }));
+    let Message::Ai(ai) = message else { return blocks.map(py_block).collect() };
+    let metadata = |key| ai.response_metadata.get(key).and_then(Value::as_str);
+    // An AI message whose `response_metadata` says `output_version: "v1"`
+    // held v1 content in Python as well, tool calls and reasoning included,
+    // and Python passes those blocks on.
+    if metadata("output_version") == Some("v1") {
+        return blocks.map(py_block).collect();
+    }
+    let blocks = blocks
+        .filter(|b| !matches!(b, ContentBlock::ToolCall(_) | ContentBlock::InvalidToolCall { .. }));
+    python_v0_blocks(blocks, metadata("model_provider"))
+}
+
+/// AI content as Python's chat model of `model_provider` keeps it by default
+/// (LangChain's v0 content), where it differs from the v1 blocks kept here:
+/// non-standard blocks are their value, and reasoning has the provider's own
+/// form.
+///
+/// - Anthropic, Bedrock (InvokeModel), Gemini and Vertex AI: `thinking`;
+/// - Mistral: `thinking` with a list of text parts;
+/// - Bedrock Converse: `reasoning_content`;
+/// - OpenAI's Responses API and Databricks: a `reasoning` item with its
+///   `summary`;
+/// - a message that names no provider was written by the caller: its v1 block;
+/// - other providers keep reasoning in `additional_kwargs`, outside the
+///   content, so it is left out.
+pub fn python_v0_blocks<'a>(
+    blocks: impl IntoIterator<Item = &'a ContentBlock>,
+    model_provider: Option<&str>,
+) -> Result<Vec<Value>> {
+    let mut out: Vec<Value> = Vec::new();
+    // The id of the Responses API item the last block belongs to.
+    let mut open_item: Option<Option<&str>> = None;
+    for block in blocks {
+        let previous = open_item.take();
+        let ContentBlock::Reasoning(r) = block else {
+            out.push(py_block(block)?);
+            continue;
+        };
+        let signature = r.extras.get("signature").filter(|s| truthy(Some(s)));
+        let mut item = Map::new();
+        match model_provider {
+            None => item = object(py_block(block)?),
+            Some("anthropic" | "bedrock" | "google_genai" | "google_vertexai") => {
+                item.insert("type".into(), "thinking".into());
+                item.insert("thinking".into(), r.reasoning.as_str().into());
+                item.extend(signature.map(|s| ("signature".to_owned(), s.clone())));
+            }
+            Some("mistralai") => {
+                item.insert("type".into(), "thinking".into());
+                item.insert("thinking".into(), json!([{"type": "text", "text": r.reasoning}]));
+            }
+            Some("bedrock_converse") => {
+                let mut inner = Map::new();
+                inner.insert("text".into(), r.reasoning.as_str().into());
+                inner.extend(signature.map(|s| ("signature".to_owned(), s.clone())));
+                item.insert("type".into(), "reasoning_content".into());
+                item.insert("reasoning_content".into(), Value::Object(inner));
+            }
+            Some("databricks") => {
+                let mut part = object(json!({"type": "summary_text", "text": r.reasoning}));
+                part.extend(signature.map(|s| ("signature".to_owned(), s.clone())));
+                item.insert("type".into(), "reasoning".into());
+                item.insert("summary".into(), json!([part]));
+            }
+            Some("openai" | "azure" | "azure_openai") => {
+                let id = r.id.as_deref();
+                open_item = Some(id);
+                let part = json!({"type": "summary_text", "text": r.reasoning});
+                // One item's summary parts are separate v1 blocks.
+                if previous == Some(id)
+                    && !r.reasoning.is_empty()
+                    && let Some(summary) = out
+                        .last_mut()
+                        .and_then(|last| last.get_mut("summary"))
+                        .and_then(Value::as_array_mut)
+                {
+                    summary.push(part);
+                    continue;
+                }
+                item.insert("type".into(), "reasoning".into());
+                item.extend(id.map(|id| ("id".to_owned(), id.into())));
+                let summary = if r.reasoning.is_empty() { json!([]) } else { json!([part]) };
+                item.insert("summary".into(), summary);
+                item.extend(r.extras.clone());
+            }
+            Some(_) => continue,
+        }
+        out.push(Value::Object(item));
+    }
+    Ok(out)
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
 }
 
 fn unrecognized(i: usize, j: usize, what: &str, block: &Map<String, Value>) -> Error {
@@ -625,31 +712,6 @@ fn tool_result_messages(block: &Map<String, Value>) -> Result<Vec<Value>> {
     convert_to_openai_messages(&[Message::Tool(tool)])
 }
 
-/// `json.loads(text, strict=False)`: control characters are allowed
-/// inside strings.
-fn loads_non_strict(text: &str) -> Result<Value> {
-    let mut escaped = String::with_capacity(text.len());
-    let (mut in_string, mut backslash) = (false, false);
-    for c in text.chars() {
-        if in_string {
-            if backslash {
-                backslash = false;
-            } else if c == '\\' {
-                backslash = true;
-            } else if c == '"' {
-                in_string = false;
-            } else if c < ' ' {
-                escaped.push_str(&format!("\\u{:04x}", u32::from(c)));
-                continue;
-            }
-        } else if c == '"' {
-            in_string = true;
-        }
-        escaped.push(c);
-    }
-    serde_json::from_str(&escaped).map_err(|e| Error::Parse(e.to_string()))
-}
-
 fn coercion_error(message: &str) -> Error {
     Error::Value(crate::create_message(message, crate::ErrorCode::MessageCoercionFailure))
 }
@@ -702,7 +764,8 @@ pub fn create_message_from_message_type(
             };
             let mut args = get_value(function, "arguments")?.clone();
             if let Value::String(text) = &args {
-                args = loads_non_strict(text)?;
+                args =
+                    crate::output_parsers::loads(text).map_err(|e| Error::Parse(e.to_string()))?;
             }
             calls.push(json!({
                 "name": get_value(function, "name")?,
@@ -846,6 +909,43 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
     use super::*;
+
+    #[test]
+    fn v1_ai_content_keeps_its_reasoning_as_in_python() {
+        let mut ai = crate::AiMessage::new("");
+        ai.content = vec![
+            ContentBlock::Reasoning(crate::messages::ReasoningContent {
+                id: None,
+                index: None,
+                reasoning: "r".into(),
+                extras: Map::new(),
+            }),
+            ContentBlock::text("a"),
+        ];
+        let mut v0 = |provider: &str| {
+            ai.response_metadata.insert("model_provider".into(), provider.into());
+            convert_to_openai_messages(&[Message::Ai(ai.clone())]).unwrap()[0]["content"].clone()
+        };
+        let text = json!({"type": "text", "text": "a"});
+        // Kept in `additional_kwargs`, outside the content.
+        assert_eq!(v0("deepseek"), "a");
+        assert_eq!(v0("anthropic"), json!([{"type": "thinking", "thinking": "r"}, text]));
+        assert_eq!(
+            v0("mistralai"),
+            json!([{"type": "thinking", "thinking": [{"type": "text", "text": "r"}]}, text])
+        );
+        assert_eq!(
+            v0("openai"),
+            json!([{"type": "reasoning", "summary": [{"type": "summary_text", "text": "r"}]}, text])
+        );
+        ai.response_metadata.insert("output_version".into(), "v1".into());
+        let v1 = convert_to_openai_messages(&[Message::Ai(ai)]).unwrap();
+        assert_eq!(
+            v1,
+            vec![json!({"role": "assistant", "content": [
+                {"type": "reasoning", "reasoning": "r"}, {"type": "text", "text": "a"}]})]
+        );
+    }
 
     #[test]
     fn names_lists_and_tool_results_convert_as_in_python() {

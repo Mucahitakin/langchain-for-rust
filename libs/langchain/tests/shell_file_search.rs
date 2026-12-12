@@ -13,6 +13,17 @@ use langchain::testing::FakeChatModel;
 use langchain::*;
 use serde_json::{Value, json};
 
+/// A shell that runs here: Python's default `/bin/bash` does not exist on
+/// Windows, where `cmd.exe` is given instead.
+fn host_shell() -> Shell {
+    if cfg!(windows) {
+        let program = std::env::var("ComSpec").unwrap();
+        Shell::new().shell_command([program, "/Q".into(), "/D".into()])
+    } else {
+        Shell::new()
+    }
+}
+
 fn call(id: &str, name: &str, args: Value) -> ContentBlock {
     ContentBlock::ToolCall(ToolCall {
         extras: Default::default(),
@@ -167,7 +178,7 @@ fn temp_dir(name: &str) -> PathBuf {
 async fn shell_commands_need_approval_only_when_asked() {
     let dir = temp_dir("shell-approval");
     let model = script(vec![call("1", "shell", json!({"command": "echo made > made.txt"}))]);
-    let shell = Shell::new().working_dir(&dir).with_approval();
+    let shell = host_shell().working_dir(&dir).with_approval();
     let agent = create_agent(model).middleware(shell).build().unwrap();
     let outcome = agent.run("go").await.unwrap();
     let results = results(&outcome);
@@ -181,7 +192,7 @@ async fn shell_commands_need_approval_only_when_asked() {
 async fn shell_commands_run_without_approval_by_default_like_python() {
     let dir = temp_dir("shell-free");
     let model = script(vec![call("1", "shell", json!({"command": "echo made > made.txt"}))]);
-    let shell = Shell::new().working_dir(&dir);
+    let shell = host_shell().working_dir(&dir);
     let agent = create_agent(model).middleware(shell).build().unwrap();
     let outcome = agent.run("go").await.unwrap();
     let results = results(&outcome);
@@ -222,7 +233,7 @@ async fn shell_session_persists_restarts_and_times_out() {
     // As in Python, the shell gets no `PATH` unless given one.
     let path = std::env::var("PATH").unwrap();
     let shell =
-        Shell::new().working_dir(&dir).timeout(std::time::Duration::from_secs(2)).env("PATH", path);
+        host_shell().working_dir(&dir).timeout(std::time::Duration::from_secs(2)).env("PATH", path);
     let agent = create_agent(model)
         .middleware(shell)
         .approver(Arc::new(AllowAll))
@@ -255,7 +266,7 @@ async fn shell_without_approval_caps_output_and_filters_commands() {
         call("long", "shell", json!({"command": "echo 0123456789012345678901234567890123456789"})),
         call("blocked", "shell", json!({"command": "echo hi && whoami"})),
     ]);
-    let shell = Shell::new()
+    let shell = host_shell()
         .working_dir(&dir)
         .without_approval()
         .max_output_bytes(10)

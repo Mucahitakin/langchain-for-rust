@@ -285,8 +285,9 @@ impl<S: State> Start<S> {
             .iter()
             .filter(|(channel, _)| channel.starts_with(JOIN_PREFIX))
             .map(|(channel, arrived)| {
-                let arrived: BTreeSet<String> = serde_json::from_value(arrived.clone())
-                    .map_err(|e| Error::Parse(format!("saved join is not readable: {e}")))?;
+                let arrived: BTreeSet<String> =
+                    langchain_core::utils::python::from_value(arrived.clone())
+                        .map_err(|e| Error::Parse(format!("saved join is not readable: {e}")))?;
                 Ok((channel.clone(), arrived))
             })
             .collect::<Result<Joins>>()?;
@@ -433,7 +434,7 @@ impl<S: State> Start<S> {
         let mut planner = Planner::new(graph);
         planner.keep(std::mem::take(&mut self.tasks));
         for write in writes {
-            let command: Command<S::Update> = serde_json::from_value(write)
+            let command: Command<S::Update> = langchain_core::utils::python::from_value(write)
                 .map_err(|e| Error::Parse(format!("saved input does not fit this graph: {e}")))?;
             updates.extend(command.update);
             planner.follow(command.goto)?;
@@ -562,8 +563,9 @@ impl<S: State> Start<S> {
                 let mut state = (*self.state).clone();
                 if let Some(update) = update {
                     // A copy of the update, which is not `Clone`.
-                    let copy: S::Update = serde_json::from_value(to_json(update)?)
-                        .map_err(|e| Error::Parse(format!("an update is not readable: {e}")))?;
+                    let copy: S::Update =
+                        langchain_core::utils::python::from_value(to_json(update)?)
+                            .map_err(|e| Error::Parse(format!("an update is not readable: {e}")))?;
                     state.apply(copy)?;
                 }
                 Ok(state)
@@ -1404,7 +1406,7 @@ async fn superstep<S: State>(
                 else {
                     continue;
                 };
-                let command: Command<S::Update> = serde_json::from_value(result)
+                let command: Command<S::Update> = langchain_core::utils::python::from_value(result)
                     .map_err(|e| Error::Parse(format!("saved result does not fit: {e}")))?;
                 applied.extend(command.update);
                 routes.push((task.node.clone(), command.goto));
@@ -1658,7 +1660,7 @@ pub(crate) async fn snapshot<S: State>(
     let null_writes = std::mem::take(&mut start.null_writes);
     let mut updates = Vec::new();
     for write in null_writes {
-        let command: Command<S::Update> = serde_json::from_value(write)
+        let command: Command<S::Update> = langchain_core::utils::python::from_value(write)
             .map_err(|e| Error::Parse(format!("saved input does not fit this graph: {e}")))?;
         updates.extend(command.update);
     }
@@ -1668,7 +1670,7 @@ pub(crate) async fn snapshot<S: State>(
             if let Some(result) =
                 done.filter(|done| done.error.is_none()).and_then(|d| d.result.clone())
             {
-                let command: Command<S::Update> = serde_json::from_value(result)
+                let command: Command<S::Update> = langchain_core::utils::python::from_value(result)
                     .map_err(|e| Error::Parse(format!("saved result does not fit: {e}")))?;
                 updates.extend(command.update);
             }

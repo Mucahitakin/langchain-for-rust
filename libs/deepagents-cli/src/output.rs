@@ -13,6 +13,10 @@ pub fn py_dumps(value: &Value) -> String {
 }
 
 fn write_value(value: &Value, out: &mut String) {
+    if langchain_core::utils::python::non_finite_float(value).is_some() {
+        out.push_str(&langchain_core::utils::python::json_dumps(value));
+        return;
+    }
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),

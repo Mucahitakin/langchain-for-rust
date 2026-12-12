@@ -564,7 +564,7 @@ impl ChatBedrockConverse {
     }
 
     /// `guardrail_config` (alias `guardrails`), such as
-    /// `{"guardrailIdentifier": "...", "guardrailVersion": "1", "trace": "enabled"}`.
+    /// `{"guardrailIdentifier": "...", "guardrailVersion": "1", "trace": true}`.
     #[must_use]
     pub fn with_guardrails(mut self, config: Value) -> Self {
         self.guardrail_config = Some(config);

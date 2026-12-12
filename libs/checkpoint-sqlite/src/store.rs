@@ -107,7 +107,8 @@ impl Store for SqliteStore {
         let ttl = self.config.ttl_ms(options.ttl);
         let expires = ttl.map(|ttl| sql_int(now.saturating_add(ttl)));
         let (namespace, key) = (encode(namespace), key.to_owned());
-        let body = value.to_string();
+        // `orjson.dumps` writes `NaN` and the infinities as `null`.
+        let body = langchain_core::utils::python::non_finite_to_null(value.clone()).to_string();
         run(&self.connection, move |connection| {
             let transaction = connection.transaction().map_err(database)?;
             transaction

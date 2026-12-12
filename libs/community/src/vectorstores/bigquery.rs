@@ -192,9 +192,7 @@ fn decode(value: &Value, field: &Field) -> Value {
         }
         (Value::String(s), "FLOAT" | "FLOAT64") => s
             .parse::<f64>()
-            .ok()
-            .and_then(|f| serde_json::Number::from_f64(f).map(Value::Number))
-            .unwrap_or_else(|| Value::String(s.clone())),
+            .map_or_else(|_| Value::String(s.clone()), langchain_core::utils::python::float_value),
         (Value::String(s), "BOOLEAN" | "BOOL") => Value::Bool(s == "true"),
         // google-cloud-bigquery's row types where JSON can carry them:
         // `datetime` values as their `isoformat()`, `JSON` parsed; `DATE`,

@@ -45,11 +45,6 @@ pub struct UnsandboxedShell {
     env: BTreeMap<String, String>,
 }
 
-/// What Windows itself needs in the environment of a program: without
-/// `SystemRoot`, `cmd.exe` cannot load system libraries and fails to start.
-/// Elsewhere nothing is needed.
-const PLATFORM_ENVIRONMENT: &[&str] = if cfg!(windows) { &["SystemRoot"] } else { &[] };
-
 impl UnsandboxedShell {
     /// Runs commands in `dir`, for at most two minutes each, keeping at most
     /// 100,000 bytes of output.
@@ -59,7 +54,7 @@ impl UnsandboxedShell {
             timeout: Duration::from_secs(120),
             max_output_bytes: 100_000,
             inherit_env: false,
-            allowed_env: PLATFORM_ENVIRONMENT.iter().map(|name| (*name).to_owned()).collect(),
+            allowed_env: Vec::new(),
             env: BTreeMap::new(),
         }
     }
@@ -82,8 +77,8 @@ impl UnsandboxedShell {
     /// in it, Python's `inherit_env=True`. By default commands get only the
     /// variables set with [`env`](Self::env), as with Python's default
     /// `inherit_env=False` (`env={}`): no `PATH` or `HOME`; `/bin/sh` then
-    /// uses a default `PATH` of its own. On Windows `SystemRoot` is passed on
-    /// as well, since Windows programs cannot start without it.
+    /// uses a default `PATH` of its own. As in Python, this holds on Windows
+    /// too: no `SystemRoot` is added, so programs that need it fail there.
     #[must_use]
     pub fn inherit_env(mut self) -> Self {
         self.inherit_env = true;

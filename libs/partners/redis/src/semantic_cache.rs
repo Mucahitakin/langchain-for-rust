@@ -15,10 +15,10 @@
 //! `_serialize_generations`; Python's entries are read back. The model
 //! string is [`CacheKey::model`] unless set with
 //! [`with_llm_string`](RedisSemanticCache::with_llm_string): Python's
-//! `llm_string` holds the Python class path and constructor arguments of
-//! the chat model and the call's keyword arguments in Python's `repr`,
-//! which a Rust model does not know, so to share entries with a Python
-//! process pass the string Python's `model._get_llm_string()` returns.
+//! `llm_string` holds the Python class path and field values of the chat
+//! model and the call's keyword arguments in Python's `repr`, which models
+//! here do not build, so to share entries with a Python process pass the
+//! string Python's `model._get_llm_string()` returns.
 
 use std::fmt;
 use std::sync::Arc;

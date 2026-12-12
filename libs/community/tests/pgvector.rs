@@ -181,3 +181,93 @@ async fn v2_store_round_trip() {
     assert!(store.delete_where(&[id], None).await.unwrap());
     engine.drop_table(&table, "public").await.unwrap();
 }
+
+/// Metadata columns come back as the values asyncpg gives Python, from every
+/// read path.
+#[tokio::test]
+async fn v2_metadata_columns_read_as_asyncpg_s_values() {
+    use langchain_community::vectorstores::pgvector::v2::{
+        Column, PGEngine, PGVectorStore, StoreOptions, TableOptions,
+    };
+
+    let Some(url) = url() else { return };
+    extension_ready(&url).await;
+    let engine = PGEngine::from_connection_string(&url, &ConnectOptions::default()).await.unwrap();
+    let table = format!("lc_v2_types_{}", std::process::id());
+    // Column, type, the value put in and the value read back.
+    let digits = "0.1234567890123456789012345";
+    let columns = [
+        ("c_json", "JSON", json!({"bb": [1, null], "a": 1}), json!({"bb": [1, null], "a": 1})),
+        ("c_jsonb", "JSONB", json!({"bb": 2, "a": {"x": 1.5}}), json!({"a": {"x": 1.5}, "bb": 2})),
+        (
+            "c_timestamptz",
+            "TIMESTAMPTZ",
+            json!("2024-01-02 01:04:05.5+03"),
+            json!("2024-01-01T22:04:05.500000+00:00"),
+        ),
+        ("c_date", "DATE", json!("2024-01-02"), json!("2024-01-02")),
+        (
+            "c_interval",
+            "INTERVAL",
+            json!("1 year 2 months 1 day 02:00:00.25"),
+            json!("426 days, 2:00:00.250000"),
+        ),
+        ("c_negative", "INTERVAL", json!("-1.5 seconds"), json!("-1 day, 23:59:58.500000")),
+        ("c_bytea", "BYTEA", json!("\\x68690aff"), json!("aGkK/w==")),
+        ("c_numeric", "NUMERIC", json!("1.10"), json!(1.1)),
+        ("c_digits", "NUMERIC", json!(digits), json!(digits)),
+        ("c_nan", "NUMERIC", json!("NaN"), json!("NaN")),
+        (
+            "c_uuid",
+            "UUID",
+            json!("A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"),
+            json!("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+        ),
+        ("c_real", "REAL", json!(0.5), json!(0.5)),
+        ("c_double", "DOUBLE PRECISION", json!("-Infinity"), json!({"$python_float": "-Infinity"})),
+        ("c_null", "DATE", json!(null), json!(null)),
+    ];
+    let options = TableOptions {
+        metadata_columns: columns
+            .iter()
+            .map(|(name, kind, ..)| Column::new(*name, *kind))
+            .collect(),
+        overwrite_existing: true,
+        ..TableOptions::default()
+    };
+    engine.init_vectorstore_table(&table, 4, &options, None).await.unwrap();
+    let names: Vec<String> = columns.iter().map(|(name, ..)| (*name).to_owned()).collect();
+    let store = PGVectorStore::create(
+        &engine,
+        Arc::new(HashEmbeddings::new(4)),
+        &table,
+        StoreOptions { metadata_columns: names, ..StoreOptions::default() },
+    )
+    .await
+    .unwrap();
+    let id = "00000000-0000-4000-8000-000000000002".to_owned();
+    let mut document =
+        Document::new("typed").with_id(id.clone()).with_metadata("extra", json!({"z": 1, "y": 2}));
+    for (name, _, value, _) in &columns {
+        document = document.with_metadata(*name, value.clone());
+    }
+    store.add_documents(vec![document]).await.unwrap();
+
+    let found = store.similarity_search("typed", 1, None).await.unwrap();
+    let by_id = store.get_by_ids(std::slice::from_ref(&id)).await.unwrap();
+    let got = store.get(Some(&[id]), None, None, None, None, None).await.unwrap();
+    let reads = [
+        ("search", found[0].document.metadata.clone()),
+        ("get_by_ids", by_id[0].metadata.clone()),
+        ("get", got.metadatas.unwrap()[0].clone()),
+    ];
+    for (path, metadata) in reads {
+        for (name, kind, _, expected) in &columns {
+            // As text: a `json` value keeps the order of its keys, a `jsonb`
+            // value has PostgreSQL's.
+            assert_eq!(metadata[*name].to_string(), expected.to_string(), "{path}: {kind}");
+        }
+        assert_eq!(metadata["extra"], json!({"z": 1, "y": 2}), "{path}");
+    }
+    engine.drop_table(&table, "public").await.unwrap();
+}

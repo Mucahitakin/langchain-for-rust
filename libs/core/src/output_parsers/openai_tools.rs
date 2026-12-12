@@ -192,7 +192,7 @@ impl<T: 'static> PydanticToolsParser<T> {
         name: impl Into<String>,
     ) -> Self {
         let build: Builder<T> = Arc::new(|args| {
-            serde_json::from_value::<U>(args)
+            crate::utils::python::from_value::<U>(args)
                 .map(Into::into)
                 .map_err(|e| Error::InvalidInput(e.to_string()))
         });

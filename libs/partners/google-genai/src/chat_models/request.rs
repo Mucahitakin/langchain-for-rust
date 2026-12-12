@@ -1174,7 +1174,7 @@ fn tool_parts<'a>(
         }
     };
     let response = match response {
-        object @ Value::Object(_) => object,
+        object if langchain_core::utils::python::is_dict(&object) => object,
         other => json!({"output": other}),
     };
     parts.push(function_response(result, response));
@@ -1204,7 +1204,7 @@ fn vertex_response(result: &ToolMessage) -> Result<Value> {
         match value {
             object @ Value::Object(_) => object,
             Value::String(text) => match langchain_core::output_parsers::loads_strict(&text) {
-                Ok(object @ Value::Object(_)) => object,
+                Ok(object) if langchain_core::utils::python::is_dict(&object) => object,
                 _ => json!({"content": text}),
             },
             other => json!({"content": other}),
@@ -1413,8 +1413,12 @@ mod tests {
         let text = |content: &str| ToolMessage::new("c", "t", content);
         assert_eq!(vertex_response(&text(r#"{"a": 1}"#)).unwrap(), json!({"a": 1}));
         assert_eq!(vertex_response(&text("2")).unwrap(), json!({"content": "2"}));
-        // `json.loads` takes `NaN` too (sent as `null`).
-        assert_eq!(vertex_response(&text(r#"{"a": NaN}"#)).unwrap(), json!({"a": null}));
+        // `json.loads` takes `NaN` too.
+        assert_eq!(
+            vertex_response(&text(r#"{"a": NaN}"#)).unwrap(),
+            json!({"a": {"$python_float": "NaN"}})
+        );
+        assert_eq!(vertex_response(&text("NaN")).unwrap(), json!({"content": "NaN"}));
         assert_eq!(vertex_response(&text("hi")).unwrap(), json!({"content": "hi"}));
         // One block: its dict; several: merged key by key, values joined.
         let blocks = |texts: &[&str]| {

@@ -16,10 +16,18 @@ use langchain_community::document_loaders::unstructured_email::{
     ContentSource, UnstructuredEmailLoader,
 };
 use langchain_community::document_loaders::unstructured_excel::UnstructuredExcelLoader;
+use langchain_community::document_loaders::unstructured_nlp::set_spacy_pipeline;
 use langchain_core::BaseLoader;
 use langchain_http::HttpConfig;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// A spaCy model whose tagger knows a list of verbs.
+fn use_test_model() {
+    let words = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/en_word_list_model");
+    let model = langchain_text_splitters::SpacyPipeline::load(words).unwrap();
+    set_spacy_pipeline(Some(Arc::new(model)));
+}
 
 fn temp(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("lc-{}-{}-{name}", std::process::id(), fastrand::u64(..)))
@@ -67,6 +75,8 @@ fn xlsx() -> Vec<u8> {
 
 #[tokio::test]
 async fn excel_elements_and_single() {
+    // No model is looked up or downloaded.
+    use_test_model();
     let file = temp("cups.xlsx");
     std::fs::write(&file, xlsx()).unwrap();
     let docs =
@@ -104,6 +114,7 @@ const EML: &str = "From: Alice <alice@example.com>\r\nTo: bob@example.com, Carol
 
 #[tokio::test]
 async fn email_html_and_plain() {
+    use_test_model();
     let file = temp("mail.eml");
     std::fs::write(&file, EML).unwrap();
     let docs =
@@ -218,4 +229,104 @@ async fn drive_folder_sheet_and_doc() {
         .with_file_types(&["pdf"])
         .is_err()
     );
+}
+
+/// A message with attachments, each a name, a content type and the content.
+fn eml_with(attachments: &[(&str, &str, &[u8])]) -> String {
+    let mut out = String::from(
+        "From: a@example.com\r\nSubject: Files\r\nDate: Tue, 1 Oct 2024 10:00:00 +0000\r\n\
+         MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n--m\r\n\
+         Content-Type: text/plain\r\n\r\nSee below\r\n",
+    );
+    for (name, kind, data) in attachments {
+        out.push_str(&format!(
+            "--m\r\nContent-Type: {kind}; name=\"{name}\"\r\nContent-Disposition: attachment; \
+             filename=\"{name}\"\r\n"
+        ));
+        if *kind == "message/rfc822" {
+            out.push_str(&format!("\r\n{}\r\n", std::str::from_utf8(data).unwrap()));
+            continue;
+        }
+        let hex: String = data.iter().map(|b| format!("={b:02X}")).collect();
+        let lines: Vec<&str> =
+            hex.as_bytes().chunks(72).map(|line| std::str::from_utf8(line).unwrap()).collect();
+        out.push_str("Content-Transfer-Encoding: quoted-printable\r\n\r\n");
+        out.push_str(&lines.join("=\r\n"));
+        out.push_str("\r\n");
+    }
+    out + "--m--\r\n"
+}
+
+#[tokio::test]
+async fn email_attachments_of_every_type() {
+    use_test_model();
+    let file = temp("files.eml");
+    let attachments: &[(&str, &str, &[u8])] = &[
+        ("t.csv", "text/csv", b"a,b\n1,2\n"),
+        ("t.tsv", "text/tab-separated-values", b"a\tb\n1\t2\n"),
+        ("cups.xlsx", "application/octet-stream", &xlsx()),
+        ("r.md", "text/markdown", b"# Head\n\n* item\n"),
+        ("x.xml", "application/xml", b"<?xml version=\"1.0\"?><a><b>Leaf text</b></a>"),
+        (
+            "e.json",
+            "application/json",
+            b"[{\"type\": \"Title\", \"element_id\": \"x\", \"text\": \"Json\", \"metadata\": {}}]",
+        ),
+        ("inner.eml", "message/rfc822", EML.as_bytes()),
+        // -- no partitioner, and one that is not installed --
+        ("a.bin", "application/octet-stream", b"\x00\x01\x02\x03\xff\xfe"),
+        ("p.pdf", "application/pdf", b"%PDF-1.7\n%%EOF\n"),
+    ];
+    std::fs::write(&file, eml_with(attachments)).unwrap();
+    let docs =
+        UnstructuredEmailLoader::new(&file, UnstructuredMode::Elements).load().await.unwrap();
+    let name = file.file_name().unwrap().to_str().unwrap();
+    let found: Vec<(&str, &str, &str)> = docs
+        .iter()
+        .map(|d| {
+            let text = |key: &str| d.metadata[key].as_str().unwrap();
+            (text("filename"), text("category"), d.page_content.as_str())
+        })
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            (name, "NarrativeText", "See below"),
+            ("t.csv", "Table", "a b 1 2"),
+            ("t.tsv", "Table", "a b 1 2"),
+            ("cups.xlsx", "Title", "Stanley Cups"),
+            ("cups.xlsx", "Table", "Team Cups Blues & Co 1 Kings 2"),
+            ("cups.xlsx", "Title", "Total"),
+            ("r.md", "Title", "Head"),
+            ("r.md", "ListItem", "item"),
+            ("x.xml", "Title", "Leaf text"),
+            ("e.json", "Title", "Json"),
+            ("inner.eml", "Title", "Update"),
+            ("inner.eml", "NarrativeText", "The numbers were reviewed yesterday by the board."),
+            ("inner.eml", "ListItem", "One"),
+        ]
+    );
+    for doc in &docs[1..] {
+        assert_eq!(doc.metadata["attached_to_filename"], name);
+        assert_eq!(doc.metadata["last_modified"], "2024-10-01T10:00:00+00:00");
+    }
+    let _ = std::fs::remove_file(file);
+}
+
+#[tokio::test]
+async fn an_attachment_that_cannot_be_read_fails_the_message() {
+    use_test_model();
+    let file = temp("broken.eml");
+    std::fs::write(&file, eml_with(&[("x.xml", "application/xml", b"<?xml version=\"1.0\"?><a>")]))
+        .unwrap();
+    let error =
+        UnstructuredEmailLoader::new(&file, UnstructuredMode::Elements).load().await.unwrap_err();
+    assert!(error.to_string().contains("XMLSyntaxError"), "{error}");
+    let docs = UnstructuredEmailLoader::new(&file, UnstructuredMode::Elements)
+        .with_process_attachments(false)
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(docs.len(), 1);
+    let _ = std::fs::remove_file(file);
 }

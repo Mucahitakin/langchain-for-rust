@@ -476,7 +476,8 @@ fn update_entries(update: Value) -> Result<Map<String, Value>> {
 }
 
 fn to_json(value: &impl Serialize) -> Result<Value> {
-    serde_json::to_value(value).map_err(|e| Error::InvalidInput(format!("not JSON: {e}")))
+    langchain_core::utils::python::to_value(value)
+        .map_err(|e| Error::InvalidInput(format!("not JSON: {e}")))
 }
 
 /// The field names of a struct, as serde sees them, without a value of it:

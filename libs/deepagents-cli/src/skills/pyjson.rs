@@ -2,7 +2,7 @@
 //! `json.dumps(indent=..., sort_keys=...)`, as the plugin and trust stores
 //! read and write their files.
 
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
 /// `json.loads(text)`; the error is `str()` of the `JSONDecodeError`.
 ///
@@ -70,9 +70,15 @@ impl Parser<'_> {
             'n' if self.starts(i, "null") => Ok((Value::Null, i + 4)),
             't' if self.starts(i, "true") => Ok((Value::Bool(true), i + 4)),
             'f' if self.starts(i, "false") => Ok((Value::Bool(false), i + 5)),
-            'N' if self.starts(i, "NaN") => Ok((Value::Null, i + 3)),
-            'I' if self.starts(i, "Infinity") => Ok((Value::Null, i + 8)),
-            '-' if self.starts(i, "-Infinity") => Ok((Value::Null, i + 9)),
+            'N' if self.starts(i, "NaN") => {
+                Ok((langchain_core::utils::python::float_value(f64::NAN), i + 3))
+            }
+            'I' if self.starts(i, "Infinity") => {
+                Ok((langchain_core::utils::python::float_value(f64::INFINITY), i + 8))
+            }
+            '-' if self.starts(i, "-Infinity") => {
+                Ok((langchain_core::utils::python::float_value(f64::NEG_INFINITY), i + 9))
+            }
             '-' | '0'..='9' => self.number(i),
             _ => Err(Stop::NoValue(i)),
         }
@@ -117,13 +123,13 @@ impl Parser<'_> {
         }
         let text: String = s[i..j].iter().collect();
         let value = if is_float {
-            text.parse::<f64>().ok().and_then(Number::from_f64).map_or(Value::Null, Value::Number)
+            text.parse::<f64>().map_or(Value::Null, langchain_core::utils::python::float_value)
         } else if let Ok(n) = text.parse::<i64>() {
             Value::from(n)
         } else if let Ok(n) = text.parse::<u64>() {
             Value::from(n)
         } else {
-            text.parse::<f64>().ok().and_then(Number::from_f64).map_or(Value::Null, Value::Number)
+            text.parse::<f64>().map_or(Value::Null, langchain_core::utils::python::float_value)
         };
         Ok((value, j))
     }
@@ -279,6 +285,10 @@ pub fn dumps(value: &Value, indent: usize, sort_keys: bool) -> String {
 
 fn write(value: &Value, indent: usize, sort_keys: bool, depth: usize, out: &mut String) {
     let pad = |d: usize| " ".repeat(indent * d);
+    if langchain_core::utils::python::non_finite_float(value).is_some() {
+        out.push_str(&langchain_core::utils::python::json_dumps(value));
+        return;
+    }
     match value {
         Value::Array(items) if !items.is_empty() => {
             out.push('[');
@@ -330,6 +340,9 @@ fn py_float(f: f64) -> String {
 
 /// Python's `type(value).__name__` for a decoded JSON value.
 pub fn type_name(value: &Value) -> &'static str {
+    if langchain_core::utils::python::non_finite_float(value).is_some() {
+        return "float";
+    }
     match value {
         Value::Null => "NoneType",
         Value::Bool(_) => "bool",
@@ -343,6 +356,9 @@ pub fn type_name(value: &Value) -> &'static str {
 
 /// Python's `repr` of a decoded JSON value.
 pub fn py_repr(value: &Value) -> String {
+    if let Some(float) = langchain_core::utils::python::non_finite_float(value) {
+        return langchain_core::utils::python::repr_float(float);
+    }
     match value {
         Value::Null => "None".into(),
         Value::Bool(true) => "True".into(),
@@ -366,6 +382,14 @@ pub fn py_repr(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_finite_floats_round_trip_as_in_python() {
+        let value = loads("[NaN, Infinity, -Infinity, 1e400]").unwrap();
+        assert_eq!(dumps(&value, 0, false), "[\nNaN,\nInfinity,\n-Infinity,\nInfinity\n]");
+        assert_eq!(py_repr(&value), "[nan, inf, -inf, inf]");
+        assert_eq!(type_name(&value[0]), "float");
+    }
 
     #[test]
     fn python_errors() {

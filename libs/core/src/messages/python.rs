@@ -446,10 +446,11 @@ pub fn dumps_generations(reply: &AiMessage) -> String {
 /// `Generation` becomes an AI message with its text, as
 /// `_convert_cached_generations` makes it. `None` when unreadable.
 pub fn loads_generations(text: &str) -> Option<AiMessage> {
-    let items: Value = serde_json::from_str(text).ok()?;
+    // Python's `json.loads`, which accepts `NaN` and the infinities.
+    let items: Value = crate::output_parsers::loads_strict(text).ok()?;
     let first = items.as_array()?.first()?;
     let generation: Value = match first {
-        Value::String(text) => serde_json::from_str(text).ok()?,
+        Value::String(text) => crate::output_parsers::loads_strict(text).ok()?,
         Value::Object(fields) => {
             let text = fields.get("text").and_then(Value::as_str)?;
             return Some(AiMessage::new(text));
@@ -491,6 +492,10 @@ pub fn python_json_dumps_with(value: &Value, ensure_ascii: bool) -> String {
 }
 
 fn write_python_json(out: &mut String, value: &Value, ascii: bool) {
+    if let Some(float) = crate::utils::python::non_finite_float(value) {
+        out.push_str(&python_float(float));
+        return;
+    }
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(true) => out.push_str("true"),

@@ -305,14 +305,16 @@ where
         .collect();
     let mut merged = defaults.clone();
     merged.extend(present.iter().map(|(key, value)| ((*key).clone(), (*value).clone())));
-    match serde_json::from_value(Value::Object(merged)) {
+    match langchain_core::utils::python::from_value(Value::Object(merged)) {
         Ok(state) => Ok(state),
         Err(error) => {
             // Names the first field that does not fit on its own.
             let culprit = present.iter().find_map(|(key, value)| {
                 let mut one = defaults.clone();
                 one.insert((*key).clone(), (*value).clone());
-                serde_json::from_value::<S>(Value::Object(one)).err().map(|e| (key, e))
+                langchain_core::utils::python::from_value::<S>(Value::Object(one))
+                    .err()
+                    .map(|e| (key, e))
             });
             Err(Error::InvalidInput(match culprit {
                 Some((key, e)) => format!("the state field `{key}` does not fit {name}: {e}"),
@@ -334,5 +336,5 @@ pub(crate) fn fields<S: Serialize>(state: &S) -> Result<Map<String, Value>> {
 }
 
 pub(crate) fn to_value(value: &impl Serialize) -> Result<Value> {
-    serde_json::to_value(value).map_err(|e| Error::InvalidInput(e.to_string()))
+    langchain_core::utils::python::to_value(value).map_err(|e| Error::InvalidInput(e.to_string()))
 }

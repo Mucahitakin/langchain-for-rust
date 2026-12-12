@@ -886,15 +886,21 @@ async fn function_responses_are_langchain_payloads() {
     for (content, expected) in [
         (r#"{"a": 1}"#, json!({"a": 1})),
         ("2", json!({"output": 2})),
-        ("NaN", json!({"output": null})),
-        (r#"{"x": -Infinity}"#, json!({"x": null})),
+        // Sent back as `json.dumps` writes the floats.
+        ("NaN", json!({"output": {"$python_float": "NaN"}})),
+        (r#"{"x": -Infinity}"#, json!({"x": {"$python_float": "-Infinity"}})),
         ("[1, 2]", json!({"output": [1, 2]})),
         ("not json", json!({"output": "not json"})),
         (r##"{"$ref": "#/a"}"##, json!({"output": r##"{"$ref": "#/a"}"##})),
     ] {
         model.generate(&ask(content)).await.unwrap();
         let requests = server.received_requests().await.unwrap();
-        let body: serde_json::Value = requests.last().unwrap().body_json().unwrap();
+        let text = std::str::from_utf8(&requests.last().unwrap().body).unwrap();
+        assert_eq!(
+            text.contains("NaN") || text.contains("Infinity"),
+            content.contains("NaN") || content.contains("Infinity")
+        );
+        let body = langchain_core::output_parsers::loads_strict(text).unwrap();
         assert_eq!(
             body["contents"][2]["parts"][0]["functionResponse"]["response"], expected,
             "{content}"

@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 
+use langchain_core::utils::python::{PYTHON_FLOAT_KEY, non_finite_float};
 use langchain_core::{Error, Result};
 use serde_json::{Map, Value};
 
@@ -31,9 +32,14 @@ fn check_condition(condition: &Value) -> Result<()> {
     }
 }
 
-/// Whether an object is a set of operators: any key starts with `$`.
+/// Whether an object is a set of operators: any key starts with `$`, unless
+/// it stands for a non-finite float.
 pub(crate) fn is_operators(map: &Map<String, Value>) -> bool {
-    map.keys().any(|k| k.starts_with('$'))
+    let float = map.len() == 1
+        && map
+            .get(PYTHON_FLOAT_KEY)
+            .is_some_and(|token| matches!(token.as_str(), Some("NaN" | "Infinity" | "-Infinity")));
+    !float && map.keys().any(|k| k.starts_with('$'))
 }
 
 /// Whether `value` passes `filter`. Each filter key names a top-level field
@@ -50,14 +56,17 @@ pub(crate) fn is_operators(map: &Map<String, Value>) -> bool {
 /// `$gt`, `$gte`, `$lt` and `$lte` compare as numbers when both sides are
 /// numbers, booleans or numeric strings (as Python's `float()`), otherwise
 /// two strings compare by code point; anything else does not match. A
-/// missing field is `null`. Unknown operators match nothing; reject them up
-/// front with [`check_filter`].
+/// missing field is `null`. `NaN` and the infinities, given as
+/// [`float_value`](langchain_core::utils::python::float_value) objects,
+/// compare as Python's floats: `NaN` equals nothing. Unknown operators match
+/// nothing; reject them up front with [`check_filter`].
 pub fn matches_filter(value: &Value, filter: &Map<String, Value>) -> bool {
     filter.iter().all(|(field, condition)| compare(value.get(field), condition))
 }
 
 fn compare(value: Option<&Value>, condition: &Value) -> bool {
     match condition {
+        float if non_finite_float(float).is_some() => json_eq(value.unwrap_or(&Value::Null), float),
         Value::Object(map) if is_operators(map) => {
             map.iter().all(|(operator, operand)| apply(value, operator, operand))
         }
@@ -93,6 +102,9 @@ fn apply(value: Option<&Value>, operator: &str, operand: &Value) -> bool {
 
 /// Deep equality with numbers compared by value.
 pub(crate) fn json_eq(a: &Value, b: &Value) -> bool {
+    if let (Some(x), Some(y)) = (non_finite_float(a), non_finite_float(b)) {
+        return x == y;
+    }
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64()) {
             (Some(x), Some(y)) => x == y,
@@ -125,7 +137,7 @@ fn as_float(value: &Value) -> Option<f64> {
             }
             plain.parse().ok()
         }
-        _ => None,
+        other => non_finite_float(other),
     }
 }
 
@@ -143,6 +155,7 @@ fn order(value: &Value, operand: &Value) -> Option<Ordering> {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    use langchain_core::utils::python::float_value;
     use serde_json::json;
 
     use super::*;
@@ -192,6 +205,33 @@ mod tests {
         assert!(check_filter(nested.as_object().unwrap()).is_err());
         let good = json!({"a": {"$gt": 1, "$ne": 3}, "b": {"c": 1}, "d": [1]});
         assert!(check_filter(good.as_object().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn non_finite_floats_compare_as_in_python() {
+        let (nan, inf) = (float_value(f64::NAN), float_value(f64::INFINITY));
+        let below = float_value(f64::NEG_INFINITY);
+        let doc = json!({"p": 5, "nan": nan, "inf": inf, "n": null});
+        let condition = json!({"p": {"$lt": inf, "$gt": below, "$ne": nan}});
+        assert!(check_filter(condition.as_object().unwrap()).is_ok());
+        assert!(passes(doc.clone(), condition));
+        assert!(passes(doc.clone(), json!({"inf": inf})));
+        assert!(passes(doc.clone(), json!({"inf": {"$eq": inf, "$gte": inf, "$gt": 5}})));
+        for filter in [
+            json!({"p": inf}),
+            json!({"p": {"$lt": nan}}),
+            json!({"n": nan}),
+            json!({"n": {"$lt": inf}}),
+            json!({"nan": nan}),
+            json!({"nan": {"$eq": nan}}),
+            json!({"inf": below}),
+        ] {
+            assert!(check_filter(filter.as_object().unwrap()).is_ok());
+            assert!(!passes(doc.clone(), filter.clone()), "{filter}");
+        }
+        assert!(passes(doc, json!({"nan": {"$ne": nan}})));
+        let bad = json!({"a": {"$python_float": "1.5"}});
+        assert!(check_filter(bad.as_object().unwrap()).is_err());
     }
 
     #[test]

@@ -4,6 +4,38 @@
 
 ### Breaking
 
+- **Python's `NaN`/`Infinity` in JSON.** Values read from Python's JSON, MessagePack, pickle or
+  BSON (`loads`, `parse_partial_json`, tool arguments, cache entries, checkpoints, FAISS
+  docstores, BigQuery and Neo4j floats, the CLI's MCP and skill JSON, HTTP replies) keep `NaN`,
+  `Infinity` and `-Infinity` as the object `{"$python_float": "NaN" | "Infinity" | "-Infinity"}`
+  instead of `null` (Neo4j and BigQuery: instead of text), and writers of Python's forms write the
+  float back. New in `langchain_core::utils::python`: `float_value`, `non_finite_float`,
+  `is_dict`, `from_value`/`to_value` (typed `f64` fields of tool arguments, structured output and
+  graph state read and keep such floats), `has_non_finite`, `non_finite_to_null`. A request body
+  holding one fails as httpx makes it fail (`Out of range float values are not JSON compliant:
+  nan`) unless the client opts in with `HttpClient::with_allow_nan` (Gemini and Vertex AI do).
+  PostgreSQL checkpoints and stores refuse them, as `jsonb` does; the SQLite store writes `null`,
+  as `orjson` does.
+  The Redis savers write `null` too. **Data loss:** `RedisStore` refuses a value holding one, as
+  RedisJSON does, but only after deleting the item already stored under the key, which is Python's
+  order; check such values before putting them. Store filters take these floats
+  (`{"$lt": {"$python_float": "Infinity"}}`) and compare them as Python does.
+- **PGVector v2 metadata.** Metadata columns are read as asyncpg's values: `json` keys keep their
+  order, `timestamptz` is UTC, fractions of a second have six digits (`isoformat()`), `interval`
+  is `str(timedelta)`, `bytea` is base64, `real` is widened, `numeric` digits a float would lose
+  are kept as text, and `NaN` and the infinities are the object above.
+- **Shell environment and default shell.** The `Shell` middleware and Deep Agents'
+  `UnsandboxedShell`/`LocalShellBackend` no longer add `SystemRoot` on Windows (Python passes
+  `env={}`): `cmd.exe` still starts, PowerShell fails with "Loading managed Windows PowerShell
+  failed with error 8009001d" unless `SystemRoot` is passed with `env`. The `Shell` default
+  command is Python's `/bin/bash` (no `--noprofile --norc`, no `cmd.exe`/`/bin/sh` fallback, also
+  in Docker); on Windows the run fails to start unless `shell_command`/`powershell` is given.
+- **Bedrock.** `ChatBedrock` guardrails sent through Converse carry `"trace": true` (Python's
+  dict as given) instead of `"enabled"`. Reasoning made by other providers is sent to Anthropic,
+  OpenAI and Qwen models in the form Python's content holds it (`thinking`, `reasoning_content`,
+  Responses API `reasoning` items; `python_v0_blocks`), which the API may reject, as under Python;
+  reasoning Python keeps in `additional_kwargs` is still left out. AI messages whose
+  `response_metadata` has `output_version: "v1"` send their v1 blocks.
 - **OpenAI token counting.** `ChatOpenAi` (and `AzureChatOpenAi`, `ChatDeepSeek`, `ChatXai`)
   count tokens with tiktoken as `langchain_openai` does (the new default `tiktoken` feature of
   `langchain-openai`, ranks embedded). Unknown model names fall back to `o200k_base` /
@@ -104,7 +136,23 @@
 - `DoclingLoader` (new `docling` feature) works over docling-serve; its markdown is a port of
   docling-core's `MarkdownDocSerializer`.
 - New text splitters: `NLTKTextSplitter` (`nltk` feature, punkt_tab data from `nltk_data`) and
-  `SpacyTextSplitter` (rule-based `sentencizer` pipeline).
+  `SpacyTextSplitter` (the rule-based `sentencizer` and trained English CNN pipelines such as
+  `en_core_web_sm`).
+- The Unstructured loaders classify text with spaCy's `en_core_web_sm`, as `unstructured` does. If
+  the model is not installed it is **downloaded from GitHub on first use**;
+  `UNSTRUCTURED_SPACY_AUTO_INSTALL=false` turns that off, and a missing model is then an error.
+- `UNSTRUCTURED_LANGUAGE_CHECKS=true` needs a list of English words that is not shipped here: name
+  the file with `UNSTRUCTURED_ENGLISH_WORDS_FILE` or `set_english_words_file`. Without one,
+  classifying text with the checks on is an error. Python ships its own list.
+- `PostgresStore` refuses a search filter with a NUL character, as PostgreSQL does for Python;
+  it used to compare such filters in Rust.
+- E-mail attachments go through a port of `partition()`: csv, xlsx, md, xml, json, eml, msg, docx
+  and pptx, pandoc and soffice for the formats Python converts with them. Other types, PDF and
+  images included, are skipped with a warning; a broken attachment fails the message, as in Python.
+- `KonlpyTextSplitter` (new `konlpy` feature, off by default) runs the Kkma of an installed KoNLPy in
+  a Java virtual machine started in the process, as Python does through JPype. Needs `pip install
+  konlpy` and a Java runtime; nothing of KoNLPy (GPL v3 or later) or Kkma (GPL v2 or later) is
+  bundled.
 
 ### Changed
 

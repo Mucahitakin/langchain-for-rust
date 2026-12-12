@@ -6,7 +6,7 @@
 //! Objects keep their key order; a repeated key keeps its first position
 //! and its last value, as a Python `dict` does.
 
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
 /// Python's `json.JSONDecodeError`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,8 +42,9 @@ impl std::fmt::Display for JsonDecodeError {
 
 /// Python's `json.loads(text)`.
 ///
-/// `NaN`, `Infinity` and `-Infinity` are accepted as Python does; JSON has
-/// no value for them, so they become `null`.
+/// `NaN`, `Infinity` and `-Infinity` are accepted as Python does; a JSON
+/// value cannot hold them, so they become the `{"$python_float": ...}`
+/// object of [`float_value`](langchain_core::utils::python::float_value).
 ///
 /// # Errors
 ///
@@ -108,9 +109,15 @@ impl Parser<'_> {
             'n' if self.starts_with(idx, "null") => (Value::Null, idx + 4),
             't' if self.starts_with(idx, "true") => (Value::Bool(true), idx + 4),
             'f' if self.starts_with(idx, "false") => (Value::Bool(false), idx + 5),
-            'N' if self.starts_with(idx, "NaN") => (Value::Null, idx + 3),
-            'I' if self.starts_with(idx, "Infinity") => (Value::Null, idx + 8),
-            '-' if self.starts_with(idx, "-Infinity") => (Value::Null, idx + 9),
+            'N' if self.starts_with(idx, "NaN") => {
+                (langchain_core::utils::python::float_value(f64::NAN), idx + 3)
+            }
+            'I' if self.starts_with(idx, "Infinity") => {
+                (langchain_core::utils::python::float_value(f64::INFINITY), idx + 8)
+            }
+            '-' if self.starts_with(idx, "-Infinity") => {
+                (langchain_core::utils::python::float_value(f64::NEG_INFINITY), idx + 9)
+            }
             _ => match self.number(idx) {
                 Some(found) => found,
                 None => return Ok(None),
@@ -157,13 +164,13 @@ impl Parser<'_> {
         let end = if is_float { i } else { int_end };
         let text: String = self.s[idx..end].iter().collect();
         let value = if is_float {
-            text.parse::<f64>().ok().and_then(Number::from_f64).map_or(Value::Null, Value::Number)
+            text.parse::<f64>().map_or(Value::Null, langchain_core::utils::python::float_value)
         } else if let Ok(n) = text.parse::<i64>() {
             Value::Number(n.into())
         } else if let Ok(n) = text.parse::<u64>() {
             Value::Number(n.into())
         } else {
-            text.parse::<f64>().ok().and_then(Number::from_f64).map_or(Value::Null, Value::Number)
+            text.parse::<f64>().map_or(Value::Null, langchain_core::utils::python::float_value)
         };
         Some((value, end))
     }

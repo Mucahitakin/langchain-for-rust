@@ -300,7 +300,9 @@ impl<T: Serialize + Send + 'static> StreamChannel<T> {
     pub fn named(name: impl Into<String>) -> Self {
         Self {
             name: Some(name.into()),
-            to_json: Some(|item: &T| serde_json::to_value(item).unwrap_or(Value::Null)),
+            to_json: Some(|item: &T| {
+                langchain_core::utils::python::to_value(item).unwrap_or(Value::Null)
+            }),
             ..Self::new()
         }
     }

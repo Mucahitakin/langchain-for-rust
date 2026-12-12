@@ -65,7 +65,7 @@ pub use store::{DEFAULT_STORE_COLLECTION, MongoDBStore, NAMESPACE_SEPARATOR};
 use langchain_core::{Error, Result, SecretString};
 use mongodb::bson::{Bson, Document};
 use mongodb::error::{ErrorKind, RETRYABLE_WRITE_ERROR, TRANSIENT_TRANSACTION_ERROR};
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
 /// Connects with a connection string. Errors never contain the URI or its
 /// password.
@@ -108,6 +108,9 @@ fn corrupt(what: &str) -> Error {
 
 /// A JSON value as BSON: integers as `Int64`, other numbers as `Double`.
 fn to_bson(value: &Value) -> Result<Bson> {
+    if let Some(float) = langchain_core::utils::python::non_finite_float(value) {
+        return Ok(Bson::Double(float));
+    }
     Ok(match value {
         Value::Null => Bson::Null,
         Value::Bool(b) => Bson::Boolean(*b),
@@ -147,7 +150,7 @@ fn to_json(value: &Bson) -> Result<Value> {
         Bson::Boolean(b) => Value::Bool(*b),
         Bson::Int32(i) => Value::from(*i),
         Bson::Int64(i) => Value::from(*i),
-        Bson::Double(f) => Number::from_f64(*f).map_or(Value::Null, Value::Number),
+        Bson::Double(f) => langchain_core::utils::python::float_value(*f),
         Bson::String(s) => Value::String(s.clone()),
         Bson::Array(items) => Value::Array(items.iter().map(to_json).collect::<Result<_>>()?),
         Bson::Document(document) => Value::Object(
@@ -172,7 +175,8 @@ mod tests {
 
     #[test]
     fn json_survives_bson() {
-        let value = json!({"a": [1, 1.0, -2.5, null, true, "x"], "b": {"c.d": i64::MIN}});
+        let value = json!({"a": [1, 1.0, -2.5, null, true, "x"], "b": {"c.d": i64::MIN},
+            "f": {"$python_float": "NaN"}});
         assert_eq!(to_json(&to_bson(&value).unwrap()).unwrap(), value);
         assert!(to_bson(&json!(u64::MAX)).is_err());
         assert!(to_bson(&json!({"$where": 1})).is_err());

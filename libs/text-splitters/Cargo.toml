@@ -8,7 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["tiktoken", "html"]
+default = ["tiktoken", "html", "spacy-models"]
 # Token counting and splitting with OpenAI's BPE encodings (bundled, no download).
 tiktoken = ["dep:tiktoken-rs"]
 # HTML splitters (header, section and semantic-preserving), parsed with html5ever.
@@ -16,10 +16,22 @@ html = ["dep:html5ever"]
 # NLTKTextSplitter: a port of NLTK's Punkt tokenizer, loading the `punkt_tab`
 # models from the NLTK data path at runtime (extracted or zipped).
 nltk = ["dep:zip", "dep:flate2"]
+# KonlpyTextSplitter: runs the Kkma of an installed KoNLPy (GPL, not bundled)
+# in a Java virtual machine started in the process.
+konlpy = ["dep:jni", "dep:windows-registry"]
+# Trained spaCy pipelines (`en_core_web_sm` and the other pipelines with the
+# same architectures): loads an installed model package or model directory
+# (config.cfg, meta.json, thinc msgpack weights) and runs tok2vec, tagger
+# and the transition-based parser.
+spacy-models = ["dep:rmpv"]
+# Downloading and installing a pinned spaCy model wheel at runtime
+# (`SpacyPipeline::load_or_install`), as `unstructured` does.
+spacy-install = ["spacy-models", "dep:flate2", "dep:reqwest", "dep:sha2", "dep:tokio", "dep:zip"]
 
 [dependencies]
 fancy-regex = { version = "0.19", default-features = false, features = ["std", "unicode", "perf"] }
 html5ever = { version = "0.40", optional = true }
+jni = { version = "0.22", features = ["invocation"], optional = true }
 langchain-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -27,7 +39,15 @@ tiktoken-rs = { version = "0.12", optional = true }
 tracing.workspace = true
 unicode-general-category = "1.1"
 flate2 = { version = "1", optional = true }
+reqwest = { workspace = true, optional = true }
+rmpv = { version = "1", optional = true }
+sha2 = { version = "0.11", optional = true }
+tokio = { workspace = true, features = ["net", "rt"], optional = true }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2"], optional = true }
+
+# Finds the default Java installation as JPype does.
+[target.'cfg(windows)'.dependencies]
+windows-registry = { version = "0.6", optional = true }
 
 [dev-dependencies]
 async-trait.workspace = true

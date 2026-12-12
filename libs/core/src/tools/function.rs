@@ -93,7 +93,7 @@ impl FnTool {
     {
         let definition = ToolDefinition::of::<A>(name, description)?;
         let handler: Handler =
-            Box::new(move |args, runtime| match serde_json::from_value::<A>(args) {
+            Box::new(move |args, runtime| match crate::utils::python::from_value::<A>(args) {
                 Ok(args) => {
                     let call = function(args, runtime);
                     Box::pin(async move { call.await.map(Into::into) })
