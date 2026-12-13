@@ -69,15 +69,16 @@ fn default_configuration() {
     );
 }
 
-/// `test_serdes` of LangChain's `TestAnthropicStandard`. Its `stop=[]`,
-/// which is written as `"stop_sequences": []`, has no Rust equivalent.
+/// `test_serdes` of LangChain's `TestAnthropicStandard`, whose `stop=[]`
+/// is written as `"stop_sequences": []`.
 #[test]
 fn matches_the_python_snapshot() {
     let mut config = HttpConfig::new("https://api.anthropic.com");
     config.timeout = Duration::from_secs(60);
     let model =
         ChatAnthropic::with_config("claude-3-haiku-20240307", &SecretString::new("test"), config)
-            .unwrap();
+            .unwrap()
+            .with_constructor_argument("stop_sequences", json!([]));
     let settings = ChatRequest::default().with_temperature(0.0).with_max_tokens(100);
     let string = model.llm_string(&ChatRequest::default(), &settings).unwrap();
     assert_eq!(
@@ -86,7 +87,8 @@ fn matches_the_python_snapshot() {
             "{HEAD}{}",
             concat!(
                 r#""default_request_timeout": 60.0, "max_retries": 2, "max_tokens": 100, "#,
-                r#""model": "claude-3-haiku-20240307", "stream_usage": true, "temperature": 0.0}, "#,
+                r#""model": "claude-3-haiku-20240307", "stop_sequences": [], "#,
+                r#""stream_usage": true, "temperature": 0.0}, "#,
                 r#""lc": 1, "name": "ChatAnthropic", "type": "constructor"}---[('stop', None)]"#,
             )
         )

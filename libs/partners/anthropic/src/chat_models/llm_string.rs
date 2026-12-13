@@ -153,6 +153,9 @@ impl ChatAnthropic {
         if mcp_servers.is_some() {
             model = model.secret("mcp_servers", "ANTHROPIC_MCP_SERVERS");
         }
+        for (name, value) in &self.arguments {
+            model = model.field(name, Some(value.clone()));
+        }
         Some(model.llm_string(self.kwargs(call)?, &call.stop))
     }
 

@@ -54,6 +54,8 @@ pub struct ChatAnthropic {
     profile: Option<ModelProfile>,
     /// On Vertex AI, as `ChatAnthropicVertex`.
     vertex: Option<Vertex>,
+    /// Set with `with_constructor_argument`.
+    arguments: Map<String, Value>,
 }
 
 /// Where and how a model on Vertex AI is reached.
@@ -102,6 +104,7 @@ impl ChatAnthropic {
             client: Some(client),
             profile: None,
             vertex: None,
+            arguments: Map::new(),
         })
     }
 
@@ -133,6 +136,7 @@ impl ChatAnthropic {
             client: None,
             profile: None,
             vertex: Some(vertex),
+            arguments: Map::new(),
         }
     }
 
@@ -184,6 +188,18 @@ impl ChatAnthropic {
         map.insert("anthropic_version".into(), VERTEX_ANTHROPIC_VERSION.into());
         let method = if stream { "streamRawPredict" } else { "rawPredict" };
         Ok((format!("{models}/{}:{method}", self.model), Value::Object(map)))
+    }
+
+    /// Records a constructor argument of LangChain's `ChatAnthropic`, under
+    /// its field name, for [`llm_string`](ChatModel::llm_string) only: it
+    /// changes no request. Use it for what Python serializes but cannot be
+    /// told from the settings here, such as `stop` given as `[]`
+    /// (`stop_sequences`). It wins over the model's other settings. Not
+    /// used on Vertex AI, whose `ChatAnthropicVertex` is not serialized.
+    #[must_use]
+    pub fn with_constructor_argument(mut self, name: impl Into<String>, value: Value) -> Self {
+        self.arguments.insert(name.into(), value);
+        self
     }
 
     /// Replaces the model's [profile](ChatModel::profile), LangChain's
