@@ -173,11 +173,13 @@
   Chrome DevTools Protocol as Playwright does (its launch switches, 1280x720 pages, load states,
   `page.content()`, proxies, error texts); selectors, visibility and `storage_state` (cookies,
   `localStorage`, IndexedDB, OPFS) run Playwright 1.65.2's own page scripts, kept under
-  `browser/playwright/` with their Apache-2.0 license. They use the Chromium Playwright installed,
-  else an installed Chrome, Chromium or Edge. `SeleniumUrlLoader` speaks WebDriver and finds its
-  driver as Selenium 4.55 does (`SE_CHROMEDRIVER`, `executable_path`, then Selenium Manager, which
-  downloads it when needed); its errors read as `WebDriverException`. Python's quirks are kept: `remove_selectors` skips matches that move up after
-  a removal, `AsyncChromiumLoader` returns `Error: ...` as the page, and `BrowserbaseLoader`'s
+  `browser/playwright/` with their Apache-2.0 license. Selectors enter frames as Playwright's
+  server does, out-of-process frames included. They use the Chromium Playwright installed, else an
+  installed Chrome, Chromium or Edge. `SeleniumUrlLoader` speaks WebDriver and finds its driver as
+  Selenium 4.55 does (`SE_CHROMEDRIVER`, `executable_path`, then Selenium Manager, which downloads
+  it when needed); its errors read as Selenium's `check_response` makes them, and attributes are
+  read with Selenium's own `getAttribute` atom. Python's quirks are kept: `remove_selectors` skips
+  matches that move up after a removal, `AsyncChromiumLoader` returns `Error: ...` as the page, and `BrowserbaseLoader`'s
   `proxy` fails.
 
 ### Changed

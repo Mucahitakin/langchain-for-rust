@@ -111,6 +111,9 @@ pub(crate) struct LaunchOptions {
     pub executable: Option<PathBuf>,
     pub headless: bool,
     pub proxy: Option<BrowserProxy>,
+    /// Playwright's `args`, after its own switches; the loaders, as
+    /// Python's, give none.
+    pub args: Vec<String>,
 }
 
 /// The switches of Playwright's `_innerDefaultArgs` and `_defaultArgs`
@@ -160,6 +163,7 @@ pub(crate) fn launch_args(
             args.push(format!("--proxy-bypass-list={}", rules.join(";")));
         }
     }
+    args.extend(options.args.iter().cloned());
     args.push(format!("--user-data-dir={}", user_data_dir.display()));
     args.push("--remote-debugging-port=0".into());
     args.push("--no-startup-window".into());

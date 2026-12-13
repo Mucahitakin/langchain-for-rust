@@ -299,6 +299,7 @@ impl PlaywrightUrlLoader {
             executable: self.executable.clone(),
             headless: self.headless,
             proxy: self.proxy.clone(),
+            args: Vec::new(),
         };
         let browser = match Browser::launch(&options).await {
             Ok(browser) => browser,

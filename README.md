@@ -563,6 +563,4 @@ Shell'in Docker modu. Model sağlayıcıları ve bulut servisleri sahte sunucuyl
 - **Metin bölme:** spaCy'de yalnız İngilizce CNN modelleri çalışır (transformer modelleri ve diğer
   diller yok). `KonlpyTextSplitter` (`konlpy` özelliği) kurulu Java ve KoNLPy ister; bu ortamda
   gerçek bir JVM ile henüz denenmedi.
-- **langchain-community:** Playwright yükleyicilerinde iframe'e giren seçiciler
-  (`internal:control=enter-frame`) desteklenmez. `SeleniumUrlLoader` Firefox ile denenmedi.
 - Sunucu, Studio ve LangSmith gibi platform ürünleri kapsam dışıdır.

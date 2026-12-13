@@ -162,6 +162,14 @@ impl Connection {
         receiver
     }
 
+    /// Sends the events of `session` from now on to `sender`.
+    pub fn subscribe_into(&self, session: Option<&str>, sender: mpsc::UnboundedSender<Event>) {
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if !shared.closed {
+            shared.subscribers.push((session.map(str::to_owned), sender));
+        }
+    }
+
     /// Closes the WebSocket.
     pub async fn disconnect(&self) {
         let _ = self.sink.lock().await.close().await;

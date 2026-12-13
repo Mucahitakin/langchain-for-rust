@@ -58,10 +58,23 @@ const __langchainSelectors = (() => {
       throw new InvalidSelectorError(`Can not capture the selector before diving into the frame. Only use * after the last frame has been selected`);
     return { anyFrame, chunks };
   }
-  // `FrameSelectors.resolveFramesForSelector` for the main frame, then
-  // `Selectors.parseSelector`: `{info}`, or `{error}` with the message of the
-  // server's error, or `{frames: true}` for a selector that enters frames.
-  function resolve(selector, strict) {
+  // `Selectors.parseSelector` of a parsed chunk: `{parsed, world, strict}`.
+  function parse(parsed, strict) {
+    let needsMainWorld = false;
+    visitAllSelectorParts(parsed, (part) => {
+      const name = part.name;
+      if (!builtinEngines.has(name))
+        throw new InvalidSelectorError(`Unknown engine "${name}" while parsing selector ${stringifySelector(parsed)}`);
+      if (builtinEnginesInMainWorld.has(name))
+        needsMainWorld = true;
+    });
+    return { parsed, world: needsMainWorld ? "main" : "utility", strict };
+  }
+  // The start of `FrameSelectors.resolveFramesForSelector`: `{error}` with the
+  // message of the server's error, or `{anyFrame, chunks}` with, for each
+  // chunk, `{info}` or the `{error}` its parsing throws when the server comes
+  // to it.
+  function split(selector, strict) {
     try {
       const { anyFrame, chunks } = splitSelectorByFrame(selector);
       for (const chunk of chunks) {
@@ -76,21 +89,25 @@ const __langchainSelectors = (() => {
           }
         });
       }
-      if (anyFrame || chunks.length > 1)
-        return { frames: true };
-      const parsed = chunks[0];
-      let needsMainWorld = false;
-      visitAllSelectorParts(parsed, (part) => {
-        const name = part.name;
-        if (!builtinEngines.has(name))
-          throw new InvalidSelectorError(`Unknown engine "${name}" while parsing selector ${stringifySelector(parsed)}`);
-        if (builtinEnginesInMainWorld.has(name))
-          needsMainWorld = true;
-      });
-      return { info: { parsed, world: needsMainWorld ? "main" : "utility", strict } };
+      return {
+        anyFrame,
+        chunks: chunks.map((chunk) => {
+          try {
+            return { info: parse(chunk, strict) };
+          } catch (e) {
+            return { error: e.message };
+          }
+        }),
+      };
     } catch (e) {
       return { error: e.message };
     }
   }
-  return { resolve, asLocator: (selector) => asLocator("python", selector) };
+  return {
+    split,
+    // The `info` of `css=frame,iframe`, which `_anyFrameCandidates` queries.
+    frames: () => parse(parseSelector("css=frame,iframe"), false),
+    stringify: (parsed) => stringifySelector(parsed),
+    asLocator: (selector) => asLocator("python", selector),
+  };
 })();

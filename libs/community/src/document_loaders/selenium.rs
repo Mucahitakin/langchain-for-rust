@@ -18,6 +18,12 @@ use super::unstructured_html::{HtmlOptions, partition_html};
 /// `Service._start_timeout`.
 const DRIVER_START: Duration = Duration::from_secs(30);
 
+/// The key of a W3C element reference.
+const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
+
+/// Selenium 4.55's `getAttribute` atom (`selenium/getAttribute.js`).
+const GET_ATTRIBUTE: &str = include_str!("selenium/getAttribute.js");
+
 /// The documentation link Selenium appends to `NoSuchDriverException`.
 const DRIVER_LOCATION_HELP: &str = "For documentation on this error, please visit: \
     https://www.selenium.dev/documentation/webdriver/troubleshooting/errors/driver_location";
@@ -436,6 +442,8 @@ impl Session {
                 if debug {
                     command.args(["--log", "debug"]);
                 }
+                // Selenium's Firefox `Service` asks for a WebDriver BiDi port.
+                command.args(["--websocket-port", "0"]);
             }
         }
         let output = || if debug { Stdio::inherit() } else { Stdio::null() };
@@ -459,8 +467,10 @@ impl Session {
                     )))
                 }
             })?;
+        // Selenium follows a redirect itself, with a GET.
         let client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| Error::Config(format!("the WebDriver client could not be built: {e}")))?;
         let root = format!("http://127.0.0.1:{port}");
@@ -521,28 +531,23 @@ impl Session {
     /// `find_element(by, value)`; `None` for `no such element`.
     async fn find(&self, using: &str, value: &str) -> Result<Option<String>, Failure> {
         match self.command("POST", "element", Some(json!({"using": using, "value": value}))).await {
-            Ok(element) => Ok(element
-                .as_object()
-                .and_then(|o| o.values().next())
-                .and_then(Value::as_str)
-                .map(str::to_owned)),
-            Err(Failure::WebDriver(error)) if error.code.as_deref() == Some("no such element") => {
-                Ok(None)
-            }
+            Ok(element) => Ok(element[ELEMENT_KEY].as_str().map(str::to_owned)),
+            Err(Failure::WebDriver(error)) if error.is_no_such_element() => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    /// `get_attribute(name)` of a reflected attribute (`content`, `lang`):
-    /// Selenium's atom reads the property, a string, so a missing attribute
-    /// gives `""`.
+    /// `element.get_attribute(name)`: Selenium's `getAttribute` atom run
+    /// with `execute_script`.
     async fn attribute(&self, element: &str, name: &str) -> Result<Option<String>, Failure> {
-        let value =
-            self.command("GET", &format!("element/{element}/property/{name}"), None).await?;
+        let script = format!("/* getAttribute */return ({GET_ATTRIBUTE}).apply(null, arguments);");
+        let args = json!([{ELEMENT_KEY: element}, name]);
+        let value = self
+            .command("POST", "execute/sync", Some(json!({"script": script, "args": args})))
+            .await?;
         Ok(match value {
             Value::Null => None,
-            Value::String(value) => Some(value),
-            value => Some(value.to_string()),
+            value => Some(python_str(&value)),
         })
     }
 
@@ -578,100 +583,285 @@ impl Session {
     }
 }
 
-/// A WebDriver error, Python's `WebDriverException` as Selenium's
-/// `ErrorHandler.check_response` raises it.
+/// A WebDriver error: `str()` of the `WebDriverException` Selenium's
+/// `ErrorHandler.check_response` raises, or of the Python error it runs
+/// into on a reply it does not expect.
 #[derive(Debug)]
 pub(crate) struct WebDriverError {
-    /// The W3C error code, such as `no such element`, when the reply had one.
-    code: Option<String>,
-    /// `msg`.
-    message: String,
-    /// Whether the reply carried a screenshot (`screen`).
-    screen: bool,
-    /// `stacktrace`, its lines.
-    stacktrace: Vec<String>,
+    /// The name of the `ErrorCode` the status matched, such as
+    /// `NO_SUCH_ELEMENT`.
+    code: Option<&'static str>,
+    text: String,
+}
+
+/// `selenium.common.exceptions.SUPPORT_MSG` and `ERROR_URL`.
+const SUPPORT: &str = "For documentation on this error, please visit: \
+    https://www.selenium.dev/documentation/webdriver/troubleshooting/errors";
+
+/// A code of Selenium's `ErrorCode`.
+#[derive(Debug, Clone, Copy)]
+enum Code {
+    Int(i64),
+    Str(&'static str),
+}
+
+/// Selenium's `ErrorCode` in the order of `dir()`, which
+/// `check_response` searches.
+const ERROR_CODES: &[(&str, &[Code])] = {
+    use Code::{Int, Str};
+    &[
+        ("DETACHED_SHADOW_ROOT", &[Int(65), Str("detached shadow root")]),
+        ("ELEMENT_CLICK_INTERCEPTED", &[Int(64), Str("element click intercepted")]),
+        ("ELEMENT_IS_NOT_SELECTABLE", &[Int(15), Str("element not selectable")]),
+        ("ELEMENT_NOT_INTERACTABLE", &[Int(60), Str("element not interactable")]),
+        ("ELEMENT_NOT_VISIBLE", &[Int(11), Str("element not visible")]),
+        ("IME_ENGINE_ACTIVATION_FAILED", &[Int(31), Str("ime engine activation failed")]),
+        ("IME_NOT_AVAILABLE", &[Int(30), Str("ime not available")]),
+        ("INSECURE_CERTIFICATE", &[Str("insecure certificate")]),
+        ("INVALID_ARGUMENT", &[Int(61), Str("invalid argument")]),
+        ("INVALID_COOKIE_DOMAIN", &[Int(24), Str("invalid cookie domain")]),
+        ("INVALID_COORDINATES", &[Str("invalid coordinates")]),
+        ("INVALID_ELEMENT_COORDINATES", &[Int(29), Str("invalid element coordinates")]),
+        ("INVALID_ELEMENT_STATE", &[Int(12), Str("invalid element state")]),
+        ("INVALID_SELECTOR", &[Int(32), Str("invalid selector")]),
+        ("INVALID_SESSION_ID", &[Str("invalid session id")]),
+        ("INVALID_XPATH_SELECTOR", &[Int(51), Str("invalid selector")]),
+        ("INVALID_XPATH_SELECTOR_RETURN_TYPER", &[Int(52), Str("invalid selector")]),
+        ("JAVASCRIPT_ERROR", &[Int(17), Str("javascript error")]),
+        ("METHOD_NOT_ALLOWED", &[Int(405), Str("unsupported operation")]),
+        ("MOVE_TARGET_OUT_OF_BOUNDS", &[Int(34), Str("move target out of bounds")]),
+        ("NO_ALERT_OPEN", &[Int(27), Str("no such alert")]),
+        ("NO_SUCH_COOKIE", &[Int(62), Str("no such cookie")]),
+        ("NO_SUCH_ELEMENT", &[Int(7), Str("no such element")]),
+        ("NO_SUCH_FRAME", &[Int(8), Str("no such frame")]),
+        ("NO_SUCH_SHADOW_ROOT", &[Str("no such shadow root")]),
+        ("NO_SUCH_WINDOW", &[Int(23), Str("no such window")]),
+        ("SCRIPT_TIMEOUT", &[Int(28), Str("script timeout")]),
+        ("SESSION_NOT_CREATED", &[Int(33), Str("session not created")]),
+        ("STALE_ELEMENT_REFERENCE", &[Int(10), Str("stale element reference")]),
+        ("TIMEOUT", &[Int(21), Str("timeout")]),
+        ("UNABLE_TO_CAPTURE_SCREEN", &[Int(63), Str("unable to capture screen")]),
+        ("UNABLE_TO_SET_COOKIE", &[Int(25), Str("unable to set cookie")]),
+        ("UNEXPECTED_ALERT_OPEN", &[Int(26), Str("unexpected alert open")]),
+        ("UNKNOWN_COMMAND", &[Int(9), Str("unknown command")]),
+        ("UNKNOWN_ERROR", &[Int(13), Str("unknown error")]),
+        ("UNKNOWN_METHOD", &[Str("unknown method"), Str("unknown method exception")]),
+        ("XPATH_LOOKUP_ERROR", &[Int(19), Str("invalid selector")]),
+    ]
+};
+
+/// `ErrorCode.UNKNOWN_ERROR`, which some replies take as their status.
+fn unknown_error() -> Value {
+    json!([13, "unknown error"])
+}
+
+/// The `ErrorCode` whose codes hold `status`, by Python's `==`.
+fn error_code(status: &Value) -> Option<&'static str> {
+    let matches = |code: &Code| match (code, status) {
+        (Code::Int(n), Value::Number(s)) => s.as_f64() == Some(*n as f64),
+        (Code::Int(n), Value::Bool(b)) => i64::from(*b) == *n,
+        (Code::Str(c), Value::String(s)) => s == c,
+        _ => false,
+    };
+    ERROR_CODES.iter().find(|(_, codes)| codes.iter().any(matches)).map(|(name, _)| *name)
+}
+
+/// The URL fragment of the exceptions whose message points to Selenium's
+/// documentation.
+fn support_anchor(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "NO_SUCH_ELEMENT" => "#nosuchelementexception",
+        "STALE_ELEMENT_REFERENCE" => "#staleelementreferenceexception",
+        "ELEMENT_NOT_VISIBLE" => "#elementnotvisibleexception",
+        "ELEMENT_NOT_INTERACTABLE" => "#elementnotinteractableexception",
+        "INVALID_SELECTOR" | "INVALID_XPATH_SELECTOR" | "INVALID_XPATH_SELECTOR_RETURN_TYPER" => {
+            "#invalidselectorexception"
+        }
+        "ELEMENT_CLICK_INTERCEPTED" => "#elementclickinterceptedexception",
+        "INVALID_SESSION_ID" => "#invalidsessionidexception",
+        "SESSION_NOT_CREATED" => "#sessionnotcreatedexception",
+        _ => return None,
+    })
 }
 
 impl WebDriverError {
-    /// An error with a message alone.
+    /// `WebDriverException(message)`, its message already complete.
     fn new(message: String) -> Self {
-        Self { code: None, message, screen: false, stacktrace: Vec::new() }
+        Self { code: None, text: format!("Message: {message}\n") }
     }
 
-    /// The error of a reply with HTTP status 400 to 500, whose body is `body`.
-    fn of_reply(body: &str) -> Self {
-        let raw = body.trim();
-        let mut value = match serde_json::from_str::<Value>(raw) {
-            Ok(value @ Value::Object(_)) => value,
-            _ => {
-                return Self {
-                    code: None,
-                    message: raw.to_owned(),
-                    screen: false,
-                    stacktrace: Vec::new(),
-                };
-            }
-        };
-        if value.as_object().is_some_and(|o| o.len() == 1) {
-            value = value["value"].take();
+    /// A Python error other than a `WebDriverException`, by its `str()`.
+    fn python(text: String) -> Self {
+        Self { code: None, text }
+    }
+
+    /// `AttributeError` of `value.get(...)` on a value that is not a dict.
+    fn no_get(value: &Value) -> Self {
+        Self::python(format!("'{}' object has no attribute 'get'", python_type(value)))
+    }
+
+    /// The exception of the `ErrorCode` `code`, as raised with `msg`,
+    /// `screen`, `stacktrace` and, for an alert, `alert_text`.
+    fn raise(
+        code: Option<&'static str>,
+        msg: &Value,
+        screen: &Value,
+        stacktrace: Option<&[String]>,
+        alert_text: &Value,
+    ) -> Self {
+        let mut msg = python_str(msg);
+        if let Some(anchor) = code.and_then(support_anchor) {
+            msg = format!("{msg}; {SUPPORT}{anchor}");
         }
-        let Value::Object(value) = value else {
-            return Self {
-                code: None,
-                message: python_str(&value),
-                screen: false,
-                stacktrace: Vec::new(),
+        let mut text = format!("Message: {msg}\n");
+        if python_truthy(screen) {
+            text.push_str("Screenshot: available via screen\n");
+        }
+        if let Some(lines) = stacktrace.filter(|l| !l.is_empty()) {
+            text.push_str("Stacktrace:\n");
+            text.push_str(&lines.join("\n"));
+        }
+        if code == Some("UNEXPECTED_ALERT_OPEN") {
+            text = format!("Alert Text: {}\n{text}", python_str(alert_text));
+        }
+        Self { code, text }
+    }
+
+    /// Whether Python raises `NoSuchElementException`.
+    fn is_no_such_element(&self) -> bool {
+        self.code == Some("NO_SUCH_ELEMENT")
+    }
+}
+
+/// `ErrorHandler.check_response(response)` of Selenium 4.55.
+fn check_response(response: &Map<String, Value>) -> Result<(), WebDriverError> {
+    let mut status = response.get("status").cloned().unwrap_or(Value::Null);
+    if !python_truthy(&status) {
+        return Ok(());
+    }
+    let mut value = Value::Null;
+    let mut message = response.get("message").cloned().unwrap_or_else(|| Value::from(""));
+    let mut screen = response.get("screen").cloned().unwrap_or_else(|| Value::from(""));
+    let is_int = matches!(&status, Value::Bool(_))
+        || matches!(&status, Value::Number(n) if n.is_i64() || n.is_u64());
+    // A reply that is not JSON is kept as it is (`ValueError`).
+    if is_int
+        && let Some(Value::String(json)) = response.get("value").filter(|v| python_truthy(v))
+        && let Ok(parsed) = serde_json::from_str::<Value>(json)
+    {
+        value = parsed;
+        if let Value::Object(map) = &value {
+            if map.len() == 1 {
+                value = map
+                    .get("value")
+                    .cloned()
+                    .ok_or_else(|| WebDriverError::python("'value'".into()))?;
+            }
+            let Value::Object(map) = &value else {
+                return Err(WebDriverError::no_get(&value));
             };
-        };
-        let code = value.get("error").and_then(Value::as_str).map(str::to_owned);
-        let message = if code.is_some() {
-            value.get("message").map_or_else(|| "None".to_owned(), python_str)
-        } else {
-            ["value", "message"]
-                .iter()
-                .filter_map(|k| value.get(*k))
-                .find(|v| python_truthy(v))
-                .map_or_else(|| "None".to_owned(), python_str)
-        };
-        let stacktrace = match value
+            status = map.get("error").cloned().unwrap_or(Value::Null);
+            if python_truthy(&status) {
+                message = map.get("message").cloned().unwrap_or(Value::Null);
+            } else {
+                status = map.get("status").cloned().unwrap_or_else(unknown_error);
+                message = map
+                    .get("value")
+                    .filter(|v| python_truthy(v))
+                    .or_else(|| map.get("message"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if !message.is_string() {
+                    value = message.clone();
+                    message = match &message {
+                        Value::Object(m) => m.get("message").cloned().unwrap_or(Value::Null),
+                        _ => Value::Null,
+                    };
+                }
+            }
+        }
+    }
+    let code = error_code(&status);
+    if !python_truthy(&value) {
+        value = response.get("value").cloned().unwrap_or(Value::Null);
+    }
+    if value.is_string() {
+        return Err(WebDriverError::raise(code, &value, &Value::Null, None, &Value::Null));
+    }
+    let mut stacktrace = None;
+    if let Value::Object(map) = &value {
+        if message == "" && map.contains_key("message") {
+            message = map["message"].clone();
+        }
+        screen = map.get("screen").cloned().unwrap_or(Value::Null);
+        let st_value = map
             .get("stackTrace")
             .filter(|v| python_truthy(v))
-            .or_else(|| value.get("stacktrace"))
-        {
-            Some(Value::String(trace)) if !trace.is_empty() => {
-                trace.split('\n').map(str::to_owned).collect()
-            }
-            Some(Value::Array(frames)) => frames
-                .iter()
-                .map(|frame| {
-                    let text = |k: &str| frame.get(k).map(python_str);
-                    let mut file = text("fileName").unwrap_or_else(|| "<anonymous>".into());
-                    if let Some(line) = frame.get("lineNumber").filter(|l| python_truthy(l)) {
-                        file = format!("{file}:{}", python_str(line));
+            .or_else(|| map.get("stacktrace"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if python_truthy(&st_value) {
+            stacktrace = Some(match &st_value {
+                Value::String(trace) => trace.split('\n').map(str::to_owned).collect(),
+                // Iterating a dict gives its keys, strings.
+                Value::Object(_) => return Err(WebDriverError::no_get(&Value::from(""))),
+                Value::Array(frames) => {
+                    let mut lines = Vec::new();
+                    for frame in frames {
+                        let Value::Object(frame) = frame else {
+                            return Err(WebDriverError::no_get(frame));
+                        };
+                        let line =
+                            frame.get("lineNumber").cloned().unwrap_or_else(|| Value::from(""));
+                        let mut file =
+                            frame.get("fileName").map_or_else(|| "<anonymous>".into(), python_str);
+                        if python_truthy(&line) {
+                            file = format!("{file}:{}", python_str(&line));
+                        }
+                        let mut method = frame
+                            .get("methodName")
+                            .map_or_else(|| "<anonymous>".into(), python_str);
+                        if let Some(class) = frame.get("className") {
+                            method = format!("{}.{method}", python_str(class));
+                        }
+                        lines.push(format!("    at {method} ({file})"));
                     }
-                    let mut method = text("methodName").unwrap_or_else(|| "<anonymous>".into());
-                    if let Some(class) = text("className") {
-                        method = format!("{class}.{method}");
-                    }
-                    format!("    at {method} ({file})")
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        Self { code, message, screen: value.get("screen").is_some_and(python_truthy), stacktrace }
+                    lines
+                }
+                // A number is not iterable (`TypeError`, caught).
+                _ => Vec::new(),
+            });
+        }
     }
+    let mut alert_text = Value::Null;
+    if code == Some("UNEXPECTED_ALERT_OPEN")
+        && let Value::Object(map) = &value
+        && let Some(holder) = map.get("data").or_else(|| map.get("alert"))
+    {
+        let Value::Object(holder) = holder else {
+            return Err(WebDriverError::no_get(holder));
+        };
+        alert_text = holder.get("text").cloned().unwrap_or(Value::Null);
+    }
+    Err(WebDriverError::raise(code, &message, &screen, stacktrace.as_deref(), &alert_text))
 }
 
 impl fmt::Display for WebDriverError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "Message: {}", self.message)?;
-        if self.screen {
-            writeln!(f, "Screenshot: available via screen")?;
-        }
-        if !self.stacktrace.is_empty() {
-            write!(f, "Stacktrace:\n{}", self.stacktrace.join("\n"))?;
-        }
-        Ok(())
+        f.write_str(&self.text)
+    }
+}
+
+/// The name of a JSON value's Python type.
+fn python_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "int",
+        Value::Number(_) => "float",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
     }
 }
 
@@ -679,11 +869,109 @@ impl fmt::Display for WebDriverError {
 fn python_str(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
+        value => python_repr(value),
+    }
+}
+
+/// `repr()` of a JSON value as Python prints it.
+fn python_repr(value: &Value) -> String {
+    match value {
         Value::Null => "None".into(),
         Value::Bool(true) => "True".into(),
         Value::Bool(false) => "False".into(),
-        value => value.to_string(),
+        Value::Number(n) => match n.as_f64() {
+            Some(f) if !(n.is_i64() || n.is_u64()) => python_float(f),
+            _ => n.to_string(),
+        },
+        Value::String(text) => python_str_repr(text),
+        Value::Array(items) => {
+            format!("[{}]", items.iter().map(python_repr).collect::<Vec<_>>().join(", "))
+        }
+        Value::Object(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(k, v)| format!("{}: {}", python_str_repr(k), python_repr(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
+}
+
+/// `repr()` of a Python float.
+fn python_float(f: f64) -> String {
+    if f.is_nan() {
+        return "nan".into();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    // The shortest digits that give `f` back, and the decimal exponent.
+    let scientific = format!("{f:e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let negative = mantissa.starts_with('-');
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let sign = if negative { "-" } else { "" };
+    if (-4..16).contains(&exponent) {
+        let point = exponent + 1;
+        let text = if point <= 0 {
+            format!("0.{}{digits}", "0".repeat(usize::try_from(-point).unwrap_or(0)))
+        } else {
+            let point = usize::try_from(point).unwrap_or(0);
+            if digits.len() <= point {
+                format!("{digits}{}.0", "0".repeat(point - digits.len()))
+            } else {
+                format!("{}.{}", &digits[..point], &digits[point..])
+            }
+        };
+        return format!("{sign}{text}");
+    }
+    let mantissa =
+        if digits.len() > 1 { format!("{}.{}", &digits[..1], &digits[1..]) } else { digits };
+    let exponent_sign = if exponent < 0 { '-' } else { '+' };
+    format!("{sign}{mantissa}e{exponent_sign}{:02}", exponent.abs())
+}
+
+/// `repr()` of a Python string.
+fn python_str_repr(text: &str) -> String {
+    let quote = if text.contains('\'') && !text.contains('"') { '"' } else { '\'' };
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push(quote);
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if !python_printable(c) => {
+                let code = c as u32;
+                if code < 0x100 {
+                    out.push_str(&format!("\\x{code:02x}"));
+                } else if code < 0x1_0000 {
+                    out.push_str(&format!("\\u{code:04x}"));
+                } else {
+                    out.push_str(&format!("\\U{code:08x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// Whether `str.isprintable()` holds for `c`: not a control, format,
+/// separator (but the space), surrogate or private-use character.
+fn python_printable(c: char) -> bool {
+    let code = c as u32;
+    !(c.is_control()
+        || matches!(code, 0xa0 | 0xad | 0x1680 | 0x180e | 0x2000..=0x200f | 0x2028..=0x202f
+            | 0x205f..=0x2064 | 0x2066..=0x206f | 0x3000 | 0xfeff | 0xfff9..=0xfffb
+            | 0xe000..=0xf8ff | 0xf_0000..=0x10_ffff))
 }
 
 /// Whether Python reads the value as true.
@@ -735,7 +1023,8 @@ impl fmt::Display for Failure {
     }
 }
 
-/// A WebDriver command: its `value`, or the driver's error.
+/// A WebDriver command: its `value`, or the driver's error, as Selenium's
+/// `RemoteConnection._request` and `WebDriver.execute` give them.
 async fn send(
     client: &reqwest::Client,
     method: &str,
@@ -755,25 +1044,90 @@ async fn send(
         .send()
         .await
         .map_err(|e| Error::Transport { message: e.to_string(), retryable: false })?;
-    let status = response.status().as_u16();
+    let status = response.status();
+    let code = status.as_u16();
+    if (300..304).contains(&code) {
+        // Followed with a GET, as Selenium does.
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|l| l.to_str().ok())
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Transport {
+                message: format!("the driver redirected {url} nowhere"),
+                retryable: false,
+            })?;
+        let location = reqwest::Url::parse(url)
+            .and_then(|base| base.join(&location))
+            .map_err(|e| Error::Transport { message: e.to_string(), retryable: false })?;
+        return Box::pin(send(client, "GET", location.as_str(), None)).await;
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|c| c.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
     let bytes = response
         .bytes()
         .await
         .map_err(|e| Error::Transport { message: e.to_string(), retryable: false })?;
-    let body = String::from_utf8_lossy(&bytes);
-    if (400..=500).contains(&status) {
-        if status == 401 {
-            return Err(Failure::WebDriver(WebDriverError {
-                code: None,
-                message: "Authorization Required".into(),
-                screen: false,
-                stacktrace: Vec::new(),
-            }));
+    let data = String::from_utf8_lossy(&bytes);
+    let reply: Map<String, Value> = if code == 401 {
+        json!({"status": code, "value": "Authorization Required"})
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+    } else if code >= 400 {
+        let value = if data.is_empty() {
+            status.canonical_reason().unwrap_or_default().to_owned()
+        } else {
+            data.trim().to_owned()
+        };
+        json!({"status": code, "value": value}).as_object().cloned().unwrap_or_default()
+    } else if content_type.split(';').any(|t| t.starts_with("image/png")) {
+        json!({"status": 0, "value": data}).as_object().cloned().unwrap_or_default()
+    } else {
+        match serde_json::from_str::<Value>(data.trim()) {
+            Err(_) => {
+                let status =
+                    if (200..300).contains(&code) { Value::from(0) } else { unknown_error() };
+                json!({"status": status, "value": data.trim()})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default()
+            }
+            Ok(Value::Object(mut map)) => {
+                // "Some drivers incorrectly return a response with no
+                // 'value' field when they should return null."
+                map.entry("value").or_insert(Value::Null);
+                map
+            }
+            // `"value" not in data`, then `data["value"] = None`, then
+            // `check_response(data)`.
+            Ok(other) => {
+                let text = match &other {
+                    Value::Array(items) if items.iter().any(|i| i == "value") => {
+                        "'list' object has no attribute 'get'".to_owned()
+                    }
+                    Value::Array(_) => {
+                        "list indices must be integers or slices, not str".to_owned()
+                    }
+                    Value::String(s) if s.contains("value") => {
+                        "'str' object has no attribute 'get'".to_owned()
+                    }
+                    Value::String(_) => "'str' object does not support item assignment".to_owned(),
+                    // Python 3.14's text.
+                    other => format!(
+                        "argument of type '{}' is not a container or iterable",
+                        python_type(other)
+                    ),
+                };
+                return Err(Failure::WebDriver(WebDriverError::python(text)));
+            }
         }
-        return Err(Failure::WebDriver(WebDriverError::of_reply(&body)));
-    }
-    let reply: Value = serde_json::from_str(body.trim())
-        .map_err(|e| Error::Parse(format!("the driver's reply is not JSON: {e}")))?;
+    };
+    check_response(&reply).map_err(Failure::WebDriver)?;
     Ok(reply.get("value").cloned().unwrap_or(Value::Null))
 }
 
@@ -827,5 +1181,40 @@ impl BaseLoader for SeleniumUrlLoader {
         }
         session.quit().await;
         Ok(documents)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Selenium's own `check_response` on the same replies.
+    #[test]
+    fn errors_read_as_selenium_s() {
+        let reference: Value =
+            serde_json::from_str(include_str!("../../tests/data/selenium_check_response.json"))
+                .unwrap();
+        for case in reference["cases"].as_array().unwrap() {
+            let response = json!({"status": case["status"], "value": case["value"]});
+            let got = check_response(response.as_object().unwrap()).err().map(|e| e.to_string());
+            assert_eq!(got.as_deref(), case["python"].as_str(), "{}", case["value"]);
+        }
+    }
+
+    #[test]
+    fn python_reprs() {
+        for (value, repr) in [
+            (json!(1e20), "1e+20"),
+            (json!(1.5e-5), "1.5e-05"),
+            (json!(0.0001), "0.0001"),
+            (json!(123_456_789_012_345_678.0), "1.2345678901234568e+17"),
+            (json!(1.0), "1.0"),
+            (json!(-2.5e16), "-2.5e+16"),
+            (json!("it's"), "\"it's\""),
+            (json!("a\"b'c"), "'a\"b\\'c'"),
+            (json!("\u{7f}\u{85}\u{2028}"), "'\\x7f\\x85\\u2028'"),
+        ] {
+            assert_eq!(python_repr(&value), repr);
+        }
     }
 }

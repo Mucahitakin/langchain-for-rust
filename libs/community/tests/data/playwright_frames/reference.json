@@ -1,0 +1,161 @@
+{
+ "_about": "Python Playwright 1.65.2 (Chromium 159) on FRAMES_PAGE of browser_loaders.rs, the port written PORT: for each selector, page.content() and the inner_text of each frame's body after removing its visible matches as UnstructuredHtmlEvaluator does, or the error; then page.inner_text of selectors that enter frames. Made by running Python's Playwright.",
+ "remove": {
+  "#same >> internal:control=enter-frame >> .ad": {
+   "ok": "<!DOCTYPE html><html><head><title>F</title></head><body><p class=\"ad\">Top ad</p><p>Top keep</p><iframe id=\"same\" src=\"/child\"></iframe><iframe id=\"cross\" src=\"http://localhost:PORT/child\"></iframe><iframe id=\"hidden\" style=\"display:none\" src=\"/child\"></iframe><div id=\"notframe\">Not a frame</div><script>document.getElementById('cross').src = location.href.replace('127.0.0.1', 'localhost').replace('/frames', '/child');</script></body></html>",
+   "frames": [
+    "Child ad two\n\nChild keep",
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad oneChild ad twoChild keep",
+    "Inner ad\n\nInner keep",
+    "Inner ad\n\nInner keep"
+   ]
+  },
+  "#cross >> internal:control=enter-frame >> .ad": {
+   "ok": "<!DOCTYPE html><html><head><title>F</title></head><body><p class=\"ad\">Top ad</p><p>Top keep</p><iframe id=\"same\" src=\"/child\"></iframe><iframe id=\"cross\" src=\"http://localhost:PORT/child\"></iframe><iframe id=\"hidden\" style=\"display:none\" src=\"/child\"></iframe><div id=\"notframe\">Not a frame</div><script>document.getElementById('cross').src = location.href.replace('127.0.0.1', 'localhost').replace('/frames', '/child');</script></body></html>",
+   "frames": [
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad two\n\nChild keep",
+    "Child ad oneChild ad twoChild keep",
+    "Inner ad\n\nInner keep",
+    "Inner ad\n\nInner keep"
+   ]
+  },
+  "#cross >> internal:control=enter-frame >> #inner >> internal:control=enter-frame >> .deep": {
+   "ok": "<!DOCTYPE html><html><head><title>F</title></head><body><p class=\"ad\">Top ad</p><p>Top keep</p><iframe id=\"same\" src=\"/child\"></iframe><iframe id=\"cross\" src=\"http://localhost:PORT/child\"></iframe><iframe id=\"hidden\" style=\"display:none\" src=\"/child\"></iframe><div id=\"notframe\">Not a frame</div><script>document.getElementById('cross').src = location.href.replace('127.0.0.1', 'localhost').replace('/frames', '/child');</script></body></html>",
+   "frames": [
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad oneChild ad twoChild keep",
+    "Inner ad\n\nInner keep",
+    "Inner keep"
+   ]
+  },
+  "#same >> internal:control=enter-frame >> #inner >> internal:control=enter-frame >> p": {
+   "ok": "<!DOCTYPE html><html><head><title>F</title></head><body><p class=\"ad\">Top ad</p><p>Top keep</p><iframe id=\"same\" src=\"/child\"></iframe><iframe id=\"cross\" src=\"http://localhost:PORT/child\"></iframe><iframe id=\"hidden\" style=\"display:none\" src=\"/child\"></iframe><div id=\"notframe\">Not a frame</div><script>document.getElementById('cross').src = location.href.replace('127.0.0.1', 'localhost').replace('/frames', '/child');</script></body></html>",
+   "frames": [
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad oneChild ad twoChild keep",
+    "Inner keep",
+    "Inner ad\n\nInner keep"
+   ]
+  },
+  "iframe >> internal:control=enter-frame >> .ad": {
+   "error": "Locator.is_visible: Error: strict mode violation: locator(\"iframe\") resolved to 3 elements:\n    1) <iframe id=\"same\" src=\"/child\"></iframe> aka locator(\"#same\")\n    2) <iframe id=\"cross\" src=\"http://localhost:PORT/child\"></iframe> aka locator(\"#cross\")\n    3) <iframe id=\"hidden\" src=\"/child\"></iframe> aka locator(\"#hidden\")\n\nCall log:\n    - checking visibility of locator(\"iframe\").content_frame.locator(\".ad\").first\n"
+  },
+  "#hidden >> internal:control=enter-frame >> .ad": {
+   "ok": "<!DOCTYPE html><html><head><title>F</title></head><body><p class=\"ad\">Top ad</p><p>Top keep</p><iframe id=\"same\" src=\"/child\"></iframe><iframe id=\"cross\" src=\"http://localhost:PORT/child\"></iframe><iframe id=\"hidden\" style=\"display:none\" src=\"/child\"></iframe><div id=\"notframe\">Not a frame</div><script>document.getElementById('cross').src = location.href.replace('127.0.0.1', 'localhost').replace('/frames', '/child');</script></body></html>",
+   "frames": [
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad oneChild ad twoChild keep",
+    "Inner ad\n\nInner keep",
+    "Inner ad\n\nInner keep"
+   ]
+  },
+  "#notframe >> internal:control=enter-frame >> p": {
+   "error": "Locator.all: Error: Selector \"#notframe\" resolved to <div id=\"notframe\">Not a frame</div>, <iframe> was expected"
+  },
+  "#missing >> internal:control=enter-frame >> p": {
+   "ok": "<!DOCTYPE html><html><head><title>F</title></head><body><p class=\"ad\">Top ad</p><p>Top keep</p><iframe id=\"same\" src=\"/child\"></iframe><iframe id=\"cross\" src=\"http://localhost:PORT/child\"></iframe><iframe id=\"hidden\" style=\"display:none\" src=\"/child\"></iframe><div id=\"notframe\">Not a frame</div><script>document.getElementById('cross').src = location.href.replace('127.0.0.1', 'localhost').replace('/frames', '/child');</script></body></html>",
+   "frames": [
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad oneChild ad twoChild keep",
+    "Inner ad\n\nInner keep",
+    "Inner ad\n\nInner keep"
+   ]
+  },
+  "internal:control=any-frame >> .ad": {
+   "error": "Locator.all: frameLocator() matched elements in multiple frames."
+  },
+  "internal:control=any-frame >> #notframe": {
+   "ok": "<!DOCTYPE html><html><head><title>F</title></head><body><p class=\"ad\">Top ad</p><p>Top keep</p><iframe id=\"same\" src=\"/child\"></iframe><iframe id=\"cross\" src=\"http://localhost:PORT/child\"></iframe><iframe id=\"hidden\" style=\"display:none\" src=\"/child\"></iframe><script>document.getElementById('cross').src = location.href.replace('127.0.0.1', 'localhost').replace('/frames', '/child');</script></body></html>",
+   "frames": [
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad oneChild ad twoChild keep",
+    "Inner ad\n\nInner keep",
+    "Inner ad\n\nInner keep"
+   ]
+  },
+  "internal:control=any-frame >> .nothing": {
+   "ok": "<!DOCTYPE html><html><head><title>F</title></head><body><p class=\"ad\">Top ad</p><p>Top keep</p><iframe id=\"same\" src=\"/child\"></iframe><iframe id=\"cross\" src=\"http://localhost:PORT/child\"></iframe><iframe id=\"hidden\" style=\"display:none\" src=\"/child\"></iframe><div id=\"notframe\">Not a frame</div><script>document.getElementById('cross').src = location.href.replace('127.0.0.1', 'localhost').replace('/frames', '/child');</script></body></html>",
+   "frames": [
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad oneChild ad twoChild keep",
+    "Inner ad\n\nInner keep",
+    "Inner ad\n\nInner keep"
+   ]
+  },
+  "p >> internal:control=enter-frame >> p": {
+   "error": "Locator.all: Error: Selector \"p\" resolved to <p class=\"ad\">Top ad</p>, <iframe> was expected"
+  },
+  "iframe >> internal:control=enter-frame": {
+   "error": "Locator.all: Selector cannot end with entering frame, while parsing selector iframe >> internal:control=enter-frame"
+  },
+  "internal:has=\"iframe >> internal:control=enter-frame >> p\"": {
+   "error": "Locator.all: \"internal:has\" selector cannot be first"
+  },
+  "#same >> internal:control=enter-frame >> foo=bar": {
+   "error": "Locator.all: Unknown engine \"foo\" while parsing selector foo=bar"
+  },
+  "#missing >> internal:control=enter-frame >> foo=bar": {
+   "ok": "<!DOCTYPE html><html><head><title>F</title></head><body><p class=\"ad\">Top ad</p><p>Top keep</p><iframe id=\"same\" src=\"/child\"></iframe><iframe id=\"cross\" src=\"http://localhost:PORT/child\"></iframe><iframe id=\"hidden\" style=\"display:none\" src=\"/child\"></iframe><div id=\"notframe\">Not a frame</div><script>document.getElementById('cross').src = location.href.replace('127.0.0.1', 'localhost').replace('/frames', '/child');</script></body></html>",
+   "frames": [
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad oneChild ad twoChild keep",
+    "Inner ad\n\nInner keep",
+    "Inner ad\n\nInner keep"
+   ]
+  },
+  "internal:control=enter-frame >> p": {
+   "error": "Locator.all: Selector cannot start with entering frame, select the iframe first"
+  },
+  "aria-ref=f9e1": {
+   "error": "Locator.all: Invalid frame in aria-ref selector \"aria-ref=f9e1\""
+  },
+  "aria-ref=f0e1": {
+   "ok": "<!DOCTYPE html><html><head><title>F</title></head><body><p class=\"ad\">Top ad</p><p>Top keep</p><iframe id=\"same\" src=\"/child\"></iframe><iframe id=\"cross\" src=\"http://localhost:PORT/child\"></iframe><iframe id=\"hidden\" style=\"display:none\" src=\"/child\"></iframe><div id=\"notframe\">Not a frame</div><script>document.getElementById('cross').src = location.href.replace('127.0.0.1', 'localhost').replace('/frames', '/child');</script></body></html>",
+   "frames": [
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad one\n\nChild ad two\n\nChild keep",
+    "Child ad oneChild ad twoChild keep",
+    "Inner ad\n\nInner keep",
+    "Inner ad\n\nInner keep"
+   ]
+  },
+  "internal:control=any-frame": {
+   "error": "Locator.all: Selector cannot be empty after frameLocator(), while parsing selector internal:control=any-frame"
+  },
+  "#same >> internal:control=enter-frame >> internal:control=any-frame >> p": {
+   "error": "Locator.all: \"any-frame\" is only allowed as the first selector token, while parsing selector #same >> internal:control=enter-frame >> internal:control=any-frame >> p"
+  },
+  "body >> internal:has=\"iframe >> internal:control=enter-frame >> p\"": {
+   "error": "Locator.all: Frame locators are not allowed inside composite locators, while querying \"locator(\"body\").filter(has=locator(\"iframe\").content_frame.locator(\"p\"))\""
+  },
+  "body >> internal:has=\"internal:control=any-frame >> p\"": {
+   "error": "Locator.all: frameLocator() is not allowed inside composite locators, while querying \"locator(\"body\").filter(has=frame_locator().locator(\"p\"))\""
+  }
+ },
+ "inner_text": {
+  "iframe >> internal:control=enter-frame >> p": {
+   "ok": "Child ad one"
+  },
+  "#cross >> internal:control=enter-frame >> p": {
+   "ok": "Child ad one"
+  },
+  "#notframe >> internal:control=enter-frame >> p": {
+   "error": "Page.inner_text: Error: Selector \"#notframe\" resolved to <div id=\"notframe\">Not a frame</div>, <iframe> was expected\nCall log:\n  - waiting for locator(\"#notframe\").content_frame.locator(\"p\")\n"
+  },
+  "internal:control=any-frame >> .deep": {
+   "error": "Page.inner_text: frameLocator() matched elements in multiple frames.\nCall log:\n  - waiting for frame_locator().locator(\".deep\")\n"
+  },
+  "internal:control=any-frame >> #notframe": {
+   "ok": "Not a frame"
+  }
+ }
+}

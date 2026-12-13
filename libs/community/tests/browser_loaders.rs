@@ -552,6 +552,90 @@ mod playwright_reference {
         );
     }
 
+    // The pages Python's Playwright gave `playwright_frames/reference.json`
+    // for.
+    const FRAMES_PAGE: &str = include_str!("data/playwright_frames/frames.html");
+    const CHILD_PAGE: &str = include_str!("data/playwright_frames/child.html");
+
+    const ENTER: &str = " >> internal:control=enter-frame >> ";
+
+    /// Removes as `UnstructuredHtmlEvaluator` does, then gives
+    /// `page.content()` and the text of each frame.
+    struct RemoveInFrames(String);
+
+    #[async_trait]
+    impl PlaywrightEvaluator for RemoveInFrames {
+        async fn evaluate(
+            &self,
+            page: &Page,
+            browser: &Browser,
+            response: &PageResponse,
+        ) -> Result<String> {
+            UnstructuredHtmlEvaluator::new([self.0.clone()])
+                .evaluate(page, browser, response)
+                .await?;
+            let mut frames = Vec::new();
+            for path in [
+                format!("#same{ENTER}body"),
+                format!("#cross{ENTER}body"),
+                format!("#hidden{ENTER}body"),
+                format!("#same{ENTER}#inner{ENTER}body"),
+                format!("#cross{ENTER}#inner{ENTER}body"),
+            ] {
+                frames.push(page.inner_text(&path).await?);
+            }
+            Ok(json!({"ok": page.content().await?, "frames": frames}).to_string())
+        }
+    }
+
+    /// `page.inner_text(selector)`, owned.
+    struct InnerTextOf(String);
+
+    #[async_trait]
+    impl PlaywrightEvaluator for InnerTextOf {
+        async fn evaluate(&self, page: &Page, _: &Browser, _: &PageResponse) -> Result<String> {
+            page.inner_text(&self.0).await
+        }
+    }
+
+    #[tokio::test]
+    async fn selectors_enter_frames_as_python_s() {
+        if !browser_tests() {
+            return;
+        }
+        let server = html_server(&[("/frames", FRAMES_PAGE), ("/child", CHILD_PAGE)]).await;
+        let port = server.address().port().to_string();
+        let url = format!("{}/frames", server.uri());
+        let reference: Value =
+            serde_json::from_str(include_str!("data/playwright_frames/reference.json")).unwrap();
+        let removed = reference["remove"].as_object().unwrap();
+        assert_eq!(removed.len(), 23);
+        for (selector, expected) in removed {
+            let got = match run(&url, Arc::new(RemoveInFrames(selector.clone()))).await {
+                Ok(json) => serde_json::from_str::<Value>(&json.replace(&port, "PORT")).unwrap(),
+                Err(error) => json!({"error": error.to_string().replace(&port, "PORT")}),
+            };
+            let expected = match expected.get("error") {
+                Some(error) => {
+                    json!({"error": format!("transport error: {}", error.as_str().unwrap())})
+                }
+                None => expected.clone(),
+            };
+            assert_eq!(got, expected, "{selector}");
+        }
+        for (selector, expected) in reference["inner_text"].as_object().unwrap() {
+            let got = run(&url, Arc::new(InnerTextOf(selector.clone()))).await;
+            match expected.get("error") {
+                Some(error) => assert_eq!(
+                    got.unwrap_err().to_string(),
+                    format!("transport error: {}", error.as_str().unwrap()),
+                    "{selector}"
+                ),
+                None => assert_eq!(got.unwrap(), expected["ok"].as_str().unwrap(), "{selector}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn indexed_db_is_restored() {
         if !browser_tests() {
@@ -761,6 +845,69 @@ mod selenium {
             .unwrap_err()
             .to_string();
         assert!(error.ends_with("argument can not be null"), "{error}");
+    }
+
+    fn geckodriver() -> Option<std::path::PathBuf> {
+        std::env::var_os("LANGCHAIN_TEST_GECKODRIVER").map(Into::into)
+    }
+
+    /// Firefox through a real `geckodriver` (`LANGCHAIN_TEST_GECKODRIVER`),
+    /// which finds the installed Firefox itself.
+    #[tokio::test]
+    async fn firefox_pages_metadata_and_failures() {
+        let Some(driver) = geckodriver() else { return };
+        let server = pages().await;
+        let full = format!("{}/full", server.uri());
+        let bare = format!("{}/bare", server.uri());
+        let empty = format!("{}/empty-meta", server.uri());
+        let firefox = || {
+            SeleniumUrlLoader::new([full.clone(), "not a url".into(), bare.clone(), empty.clone()])
+                .with_browser(SeleniumBrowser::Firefox)
+                .with_executable_path(&driver)
+        };
+        let docs = firefox().load().await.unwrap();
+        assert_eq!(docs.len(), 3);
+        assert_eq!(docs[0].page_content, "Head\n\nPara one.\n\nBy script.");
+        assert_eq!(
+            docs[0].metadata,
+            json!({"source": full, "title": "Sel T", "description": "A page.", "language": "en"})
+                .as_object()
+                .unwrap()
+                .clone()
+        );
+        assert_eq!(docs[1].page_content, "Only text.");
+        assert_eq!(
+            docs[1].metadata,
+            json!({
+                "source": bare, "title": "No title found.",
+                "description": "No description found.", "language": "No language found.",
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        );
+        assert_eq!(docs[2].metadata["description"], "No description found.");
+        assert_eq!(docs[2].metadata["language"], "No language found.");
+
+        // geckodriver's own words; Selenium adds the stack trace it sends.
+        let error = firefox().with_continue_on_failure(false).load().await.unwrap_err().to_string();
+        assert!(
+            error.starts_with(
+                "transport error: Message: Expected \"url\" to be a valid URL, got not a url\n\
+                 Stacktrace:\nRemoteError@chrome://remote/content/shared/RemoteError.sys.mjs:"
+            ),
+            "{error}"
+        );
+
+        // A Firefox that is not there: geckodriver's `invalid argument`,
+        // which has no stack trace.
+        let error = firefox()
+            .with_binary_location("C:/nowhere/firefox.exe")
+            .load()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "transport error: Message: binary is not a Firefox executable\n");
     }
 
     /// The loader run with `SE_MANAGER_PATH` naming a stand-in for Selenium

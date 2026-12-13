@@ -1,2 +1,3 @@
-# Playwright's page scripts, kept byte for byte.
+# Playwright's page scripts and Selenium's getAttribute atom, kept byte for byte.
 /libs/community/src/document_loaders/browser/playwright/*.js -text
+/libs/community/src/document_loaders/selenium/getAttribute.js -text

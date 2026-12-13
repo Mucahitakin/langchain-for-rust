@@ -85,6 +85,7 @@ impl AsyncChromiumLoader {
             executable: self.executable.clone(),
             headless: self.headless,
             proxy: None,
+            args: Vec::new(),
         };
         let browser = Browser::launch(&options).await?;
         let result = self.scrape(&browser, url).await;

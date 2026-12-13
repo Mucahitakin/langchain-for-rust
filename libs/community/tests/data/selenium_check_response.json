@@ -1,0 +1,170 @@
+{
+ "_about": "Replies of WebDriver servers ({status, value} as Selenium's RemoteConnection._request gives them; the first two from geckodriver 0.37.1 with Firefox 162) and str() of what Selenium 4.55's ErrorHandler.check_response raises on them (null: nothing), made by running Selenium's own code on Python 3.14.",
+ "cases": [
+  {
+   "status": 400,
+   "value": "{\"value\":{\"error\":\"invalid argument\",\"message\":\"Expected \\\"url\\\" to be a valid URL, got not a url\",\"stacktrace\":\"RemoteError@chrome://remote/content/shared/RemoteError.sys.mjs:14:8\\nWebDriverError@chrome://remote/content/shared/webdriver/Errors.sys.mjs:169:5\\nInvalidArgumentError@chrome://remote/content/shared/webdriver/Errors.sys.mjs:371:5\\nnavigateTo@chrome://remote/content/marionette/driver.sys.mjs:2595:13\\n\"}}",
+   "python": "Message: Expected \"url\" to be a valid URL, got not a url\nStacktrace:\nRemoteError@chrome://remote/content/shared/RemoteError.sys.mjs:14:8\nWebDriverError@chrome://remote/content/shared/webdriver/Errors.sys.mjs:169:5\nInvalidArgumentError@chrome://remote/content/shared/webdriver/Errors.sys.mjs:371:5\nnavigateTo@chrome://remote/content/marionette/driver.sys.mjs:2595:13\n"
+  },
+  {
+   "status": 404,
+   "value": "{\"value\":{\"error\":\"no such element\",\"message\":\"Unable to locate element: //nothing\",\"stacktrace\":\"RemoteError@chrome://remote/content/shared/RemoteError.sys.mjs:14:8\\nWebDriverError@chrome://remote/content/shared/webdriver/Errors.sys.mjs:169:5\\nNoSuchElementError@chrome://remote/content/shared/webdriver/Errors.sys.mjs:538:5\\nfindElement@chrome://remote/content/marionette/driver.sys.mjs:1122:13\\n\"}}",
+   "python": "Message: Unable to locate element: //nothing; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception\nStacktrace:\nRemoteError@chrome://remote/content/shared/RemoteError.sys.mjs:14:8\nWebDriverError@chrome://remote/content/shared/webdriver/Errors.sys.mjs:169:5\nNoSuchElementError@chrome://remote/content/shared/webdriver/Errors.sys.mjs:538:5\nfindElement@chrome://remote/content/marionette/driver.sys.mjs:1122:13\n"
+  },
+  {
+   "status": 404,
+   "value": "{\"value\": {\"error\": \"no such element\", \"message\": \"gone\", \"stacktrace\": \"a\\nb\"}}",
+   "python": "Message: gone; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception\nStacktrace:\na\nb"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": {\"error\": \"session not created\", \"message\": \"no binary\"}}",
+   "python": "Message: no binary; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#sessionnotcreatedexception\n"
+  },
+  {
+   "status": 404,
+   "value": "{\"value\": {\"error\": \"invalid session id\", \"message\": \"x\"}}",
+   "python": "Message: x; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#invalidsessionidexception\n"
+  },
+  {
+   "status": 400,
+   "value": "{\"value\": {\"error\": \"invalid selector\", \"message\": \"bad\"}}",
+   "python": "Message: bad; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#invalidselectorexception\n"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": {\"error\": \"unexpected alert open\", \"message\": \"m\", \"data\": {\"text\": \"hi\"}}}",
+   "python": "Alert Text: hi\nMessage: m\n"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": {\"error\": \"unexpected alert open\", \"message\": \"m\", \"alert\": {\"text\": 3}}}",
+   "python": "Alert Text: 3\nMessage: m\n"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": {\"error\": \"unexpected alert open\", \"message\": \"m\"}}",
+   "python": "Alert Text: None\nMessage: m\n"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": {\"error\": \"unexpected alert open\", \"message\": \"m\", \"data\": 5}}",
+   "python": "'int' object has no attribute 'get'"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": \"just text\"}",
+   "python": "'str' object has no attribute 'get'"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": null}",
+   "python": "'NoneType' object has no attribute 'get'"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": [1, 2]}",
+   "python": "'list' object has no attribute 'get'"
+  },
+  {
+   "status": 500,
+   "value": "{\"other\": 1}",
+   "python": "'value'"
+  },
+  {
+   "status": 500,
+   "value": "{}",
+   "python": "Message: {}\n"
+  },
+  {
+   "status": 500,
+   "value": "[1, 2]",
+   "python": "Message: \n"
+  },
+  {
+   "status": 500,
+   "value": "\"quoted\"",
+   "python": "Message: quoted\n"
+  },
+  {
+   "status": 500,
+   "value": "42",
+   "python": "Message: \n"
+  },
+  {
+   "status": 500,
+   "value": "not json at all",
+   "python": "Message: not json at all\n"
+  },
+  {
+   "status": 500,
+   "value": "{\"status\": 7, \"value\": {\"message\": \"old style\"}}",
+   "python": "Message: old style; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception\n"
+  },
+  {
+   "status": 500,
+   "value": "{\"status\": 7, \"value\": \"old text\"}",
+   "python": "Message: old text; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception\n"
+  },
+  {
+   "status": 500,
+   "value": "{\"status\": 0, \"value\": null, \"message\": \"zero\"}",
+   "python": "Message: zero\n"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": {\"error\": \"unknown error\", \"message\": {\"a\": [1, 2.5, true, null, \"it's\"]}, \"screen\": \"png\", \"stackTrace\": [{\"fileName\": \"f.js\", \"lineNumber\": 3, \"methodName\": \"m\", \"className\": \"C\"}, {\"lineNumber\": 0}]}}",
+   "python": "Message: {'a': [1, 2.5, True, None, \"it's\"]}\nScreenshot: available via screen\nStacktrace:\n    at C.m (f.js:3)\n    at <anonymous> (<anonymous>)"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": {\"error\": \"unknown error\", \"message\": \"s\", \"stackTrace\": {\"k\": 1}}}",
+   "python": "'str' object has no attribute 'get'"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": {\"error\": \"unknown error\", \"message\": \"s\", \"stackTrace\": 7}}",
+   "python": "Message: s\n"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": {\"error\": \"unknown error\", \"message\": \"s\", \"stacktrace\": [1]}}",
+   "python": "'int' object has no attribute 'get'"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": {\"error\": 7, \"message\": \"int code\"}}",
+   "python": "Message: int code; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception\n"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": {\"error\": \"\", \"status\": 10, \"value\": {\"message\": \"nested\"}}}",
+   "python": "Message: nested; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#staleelementreferenceexception\n"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": {\"error\": \"\", \"value\": 0, \"message\": \"fallback\"}}",
+   "python": "Message: fallback\n"
+  },
+  {
+   "status": 500,
+   "value": "{\"value\": {\"message\": 1.5e20}}",
+   "python": "Message: None\n"
+  },
+  {
+   "status": 405,
+   "value": "{\"value\": {\"error\": \"unsupported operation\", \"message\": \"nope\"}}",
+   "python": "Message: nope\n"
+  },
+  {
+   "status": 404,
+   "value": "Not Found",
+   "python": "Message: Not Found\n"
+  },
+  {
+   "status": 404,
+   "value": "",
+   "python": "Message: \n"
+  }
+ ]
+}
