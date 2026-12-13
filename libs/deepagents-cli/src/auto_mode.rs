@@ -457,6 +457,10 @@ impl ChatModel for ClassifierModel {
         self.model().is_ok_and(|model| model.supports_native_structured_output())
     }
 
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.model().ok()?.llm_string(call, settings)
+    }
+
     async fn generate(&self, request: &ChatRequest) -> langchain::Result<AiMessage> {
         let model = self.model()?;
         // Python's `aretry_model_call` inside the batch deadline, its sleeps

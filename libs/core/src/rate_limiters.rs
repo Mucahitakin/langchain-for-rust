@@ -154,6 +154,14 @@ impl<M: ChatModel> ChatModel for RateLimited<M> {
         self.inner.structured_output_style(request)
     }
 
+    fn llm_string(
+        &self,
+        call: &crate::language_models::ChatRequest,
+        settings: &crate::language_models::ChatRequest,
+    ) -> Option<String> {
+        self.inner.llm_string(call, settings)
+    }
+
     fn supports_media(&self, media_type: &str) -> bool {
         self.inner.supports_media(media_type)
     }

@@ -78,6 +78,7 @@ pub mod chatgpt_oauth;
 pub mod codex;
 mod compat;
 mod embeddings;
+pub mod llm_string;
 mod llms;
 mod moderation;
 mod profiles;

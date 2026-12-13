@@ -9,6 +9,8 @@
 //! prompt in the model's chat template. Amazon Nova models go through the
 //! Converse API, as `beta_use_converse_api` makes them.
 
+mod llm_string;
+
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -27,6 +29,7 @@ use serde_json::{Map, Value, json};
 use crate::auth::{BedrockAuth, client, resolve_region};
 use crate::converse::ChatBedrockConverse;
 use crate::eventstream;
+use crate::llm_string::ClientFields;
 use crate::util::{encode_label, parse_model_provider, str_of};
 
 /// The client of InvokeModelWithResponseStream, whose `accept` botocore
@@ -85,6 +88,10 @@ pub struct ChatBedrock {
     signal_handler: Option<crate::llm::ServicesSignalHandler>,
     /// `provider_stop_sequence_key_name_map`, when replaced.
     stop_sequence_keys: Option<Map<String, Value>>,
+    /// Whether `provider` was given, not taken from the model id.
+    given_provider: bool,
+    /// Constructor arguments the HTTP client holds.
+    client: ClientFields,
 }
 
 impl std::fmt::Debug for ChatBedrock {
@@ -116,7 +123,14 @@ impl ChatBedrock {
         if model_id.trim().is_empty() {
             return Err(Error::Config("model_id must not be empty".into()));
         }
+        let given_region = region;
         let region = resolve_region(region, auth)?;
+        let fields = ClientFields::new(
+            auth,
+            given_region,
+            config.as_ref(),
+            &crate::runtime_endpoint(&region),
+        );
         // botocore sends `accept` as `Accept` on InvokeModel and as
         // `X-Amzn-Bedrock-Accept` on InvokeModelWithResponseStream.
         let http = client(PROVIDER, auth, &region, config.clone())?;
@@ -161,6 +175,8 @@ impl ChatBedrock {
             request_metadata: None,
             signal_handler: None,
             stop_sequence_keys: None,
+            given_provider: false,
+            client: fields,
         })
     }
 
@@ -168,6 +184,7 @@ impl ChatBedrock {
     #[must_use]
     pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
         self.provider = provider.into();
+        self.given_provider = true;
         self
     }
 
@@ -527,31 +544,9 @@ impl ChatBedrock {
                 if !request.tools.is_empty() {
                     self.check_forced_tool_use(request.tool_choice.as_ref())?;
                     if self.base_model().contains("claude-") {
-                        let tools: Vec<Value> = request
-                            .tools
-                            .iter()
-                            .map(|t| {
-                                json!({"name": t.name, "description": t.description,
-                                       "input_schema": t.parameters})
-                            })
-                            .collect();
-                        body.insert("tools".into(), Value::Array(tools));
+                        body.insert("tools".into(), Value::Array(anthropic_tools(&request.tools)));
                         if let Some(choice) = &request.tool_choice {
-                            let choice = match choice {
-                                ToolChoice::Auto => json!({"type": "auto"}),
-                                ToolChoice::Any | ToolChoice::Required => json!({"type": "any"}),
-                                ToolChoice::Tool(name) => json!({"type": "tool", "name": name}),
-                                // Python: a tool choice string other than
-                                // "any" or "auto" names a tool.
-                                ToolChoice::None => json!({"type": "tool", "name": "none"}),
-                                other => {
-                                    return Err(Error::InvalidInput(format!(
-                                        "Unrecognized 'tool_choice' type tool_choice={other:?}.\
-                                         Expected dict, str, or None."
-                                    )));
-                                }
-                            };
-                            body.insert("tool_choice".into(), choice);
+                            body.insert("tool_choice".into(), anthropic_tool_choice(choice)?);
                         }
                     } else {
                         tools_prompt = tools_system_prompt(&request.tools)?;
@@ -789,6 +784,40 @@ impl ChatBedrock {
     }
 }
 
+/// `convert_to_anthropic_tool` of each tool; an empty description becomes
+/// the name.
+fn anthropic_tools(tools: &[langchain_core::tools::ToolDefinition]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            let description =
+                if tool.description.is_empty() { &tool.name } else { &tool.description };
+            json!({
+                "name": tool.name,
+                "description": description,
+                "input_schema": tool.parameters,
+            })
+        })
+        .collect()
+}
+
+/// The `tool_choice` of `ChatBedrock.bind_tools` for Claude models.
+fn anthropic_tool_choice(choice: &ToolChoice) -> Result<Value> {
+    Ok(match choice {
+        ToolChoice::Auto => json!({"type": "auto"}),
+        ToolChoice::Any | ToolChoice::Required => json!({"type": "any"}),
+        ToolChoice::Tool(name) => json!({"type": "tool", "name": name}),
+        // Python: a tool choice string other than "any" or "auto" names a
+        // tool.
+        ToolChoice::None => json!({"type": "tool", "name": "none"}),
+        other => {
+            return Err(Error::InvalidInput(format!(
+                "Unrecognized 'tool_choice' type tool_choice={other:?}.Expected dict, str, or None."
+            )));
+        }
+    })
+}
+
 fn stop_reason(reason: &str) -> StopReason {
     match reason {
         "end_turn" | "stop" => StopReason::EndTurn,
@@ -863,6 +892,10 @@ impl ChatModel for ChatBedrock {
             ),
             ..StructuredOutputStyle::LANGCHAIN_CORE
         }
+    }
+
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.python_llm_string(call, settings)
     }
 
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {

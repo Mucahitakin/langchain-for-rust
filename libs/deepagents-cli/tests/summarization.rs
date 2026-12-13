@@ -128,3 +128,48 @@ async fn summaries_are_written_by_the_summary_model() {
     assert_eq!(requests.len(), 1);
     assert!(requests[0].messages.iter().any(|m| m.text().contains("the short summary")));
 }
+
+/// A model with a Python string.
+struct Named(&'static str);
+
+#[async_trait::async_trait]
+impl ChatModel for Named {
+    fn provider(&self) -> &str {
+        "fake"
+    }
+
+    fn model_name(&self) -> &str {
+        self.0
+    }
+
+    fn llm_string(&self, _call: &ChatRequest, _settings: &ChatRequest) -> Option<String> {
+        Some(self.0.into())
+    }
+
+    async fn generate(&self, _request: &ChatRequest) -> langchain::Result<AiMessage> {
+        Ok(AiMessage::new(self.0))
+    }
+}
+
+#[test]
+fn wrappers_give_the_llm_string_of_the_model_they_call() {
+    use deepagents_cli::cost_tracking::SummarizationModel;
+    use deepagents_cli::model_retry::RetryingModel;
+
+    let string =
+        |model: &dyn ChatModel| model.llm_string(&ChatRequest::default(), &ChatRequest::default());
+    let wrapped = RetryingModel(SummarizationModel::wrap(Arc::new(Named("a"))));
+    assert_eq!(string(&wrapped).as_deref(), Some("a"));
+    let build = |fails: bool| {
+        LazySummaryModel::with_builder(
+            "x:y",
+            Arc::new(Named("main")),
+            Arc::new(move || {
+                let model: Arc<dyn ChatModel> = Arc::new(Named("summary"));
+                if fails { Err("no".to_owned()) } else { Ok(model) }
+            }),
+        )
+    };
+    assert_eq!(string(&build(false)).as_deref(), Some("summary"));
+    assert_eq!(string(&build(true)).as_deref(), Some("main"));
+}

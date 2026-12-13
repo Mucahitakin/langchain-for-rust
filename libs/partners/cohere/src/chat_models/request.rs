@@ -19,6 +19,16 @@ pub(super) struct Options {
     pub presence_penalty: Option<f32>,
 }
 
+impl Options {
+    pub fn is_set(&self) -> bool {
+        self.seed.is_some()
+            || self.p.is_some()
+            || self.k.is_some()
+            || self.frequency_penalty.is_some()
+            || self.presence_penalty.is_some()
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct WireRequest<'a> {
     model: &'a str,

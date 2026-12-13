@@ -14,11 +14,13 @@
 //! `json.dumps([dumps(ChatGeneration)])`, Python's
 //! `_serialize_generations`; Python's entries are read back. The model
 //! string is [`CacheKey::model`] unless set with
-//! [`with_llm_string`](RedisSemanticCache::with_llm_string): Python's
-//! `llm_string` holds the Python class path and field values of the chat
-//! model and the call's keyword arguments in Python's `repr`, which models
-//! here do not build, so to share entries with a Python process pass the
-//! string Python's `model._get_llm_string()` returns.
+//! [`with_llm_string`](RedisSemanticCache::with_llm_string). With
+//! `langchain_core::Cached` that is the model's
+//! [`llm_string`](langchain_core::ChatModel::llm_string), the text of
+//! Python's `model._get_llm_string()`, so a Python process with the same
+//! model shares the entries. Models without a Python class, and
+//! configurations whose string cannot be built here, are named by provider
+//! and model instead; to share their entries, pass Python's string.
 
 use std::fmt;
 use std::sync::Arc;
@@ -77,6 +79,22 @@ fn cache_name(name: Option<&str>, prefix: Option<&str>) -> String {
         return prefix.to_owned();
     }
     name.unwrap_or(DEFAULT_SEMANTIC_CACHE_NAME).to_owned()
+}
+
+/// RedisVL's hash of an entry, without the vector and the timestamps.
+fn entry_fields(
+    prompt: String,
+    llm_string: &str,
+    reply: &AiMessage,
+) -> [(&'static str, String); 5] {
+    let llm_hash = hash_llm_string(llm_string);
+    [
+        ("entry_id", entry_id(&prompt, &llm_hash)),
+        ("prompt", prompt),
+        ("response", dumps_generations(reply)),
+        ("metadata", python_json_dumps(&json!({"llm_string": llm_string}))),
+        (LLM_STRING_HASH_FIELD, llm_hash),
+    ]
 }
 
 fn now() -> f64 {
@@ -303,8 +321,8 @@ impl RedisSemanticCache {
     }
 
     /// Uses this `llm_string` for each key instead of [`CacheKey::model`],
-    /// e.g. the one Python's `model._get_llm_string()` returns, to share
-    /// entries with Python.
+    /// for models that have no
+    /// [`llm_string`](langchain_core::ChatModel::llm_string) of their own.
     #[must_use]
     pub fn with_llm_string(mut self, llm_string: LlmString) -> Self {
         self.llm_string = Some(llm_string);
@@ -386,32 +404,24 @@ impl ChatCache for RedisSemanticCache {
     async fn update(&self, key: &CacheKey, reply: &AiMessage) -> Result<()> {
         let prompt = cache_prompt_of(key)?;
         let llm = self.llm_string(key);
-        let response = dumps_generations(reply);
         let vector = self.embeddings.embed_query(&prompt).await?;
         let bytes: Vec<u8> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
-        let llm_hash = hash_llm_string(&llm);
-        let id = entry_id(&prompt, &llm_hash);
-        let redis_key = self.key(&id);
+        let fields = entry_fields(prompt, &llm, reply);
+        let [(_, id), ..] = &fields;
+        let redis_key = self.key(id);
         let timestamp = python_json_dumps(&json!(now()));
         let mut command = redis::cmd("HSET");
         command
             .arg(&redis_key)
-            .arg("entry_id")
-            .arg(&id)
-            .arg("prompt")
-            .arg(&prompt)
-            .arg("response")
-            .arg(response)
             .arg(VECTOR_FIELD)
             .arg(bytes)
             .arg("inserted_at")
             .arg(&timestamp)
             .arg("updated_at")
-            .arg(&timestamp)
-            .arg("metadata")
-            .arg(python_json_dumps(&json!({"llm_string": llm})))
-            .arg(LLM_STRING_HASH_FIELD)
-            .arg(llm_hash);
+            .arg(&timestamp);
+        for (name, value) in &fields {
+            command.arg(name).arg(value);
+        }
         self.connection.run::<()>(&command).await?;
         if let Some(expire) = self.ttl.and_then(|ttl| expire_command(&redis_key, ttl)) {
             self.connection.run::<()>(&expire).await?;
@@ -434,7 +444,66 @@ impl ChatCache for RedisSemanticCache {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use langchain_core::caches::InMemoryCache;
+    use langchain_core::language_models::{params_llm_string, python_float};
+    use langchain_core::{Cached, ChatModel, ChatRequest, Message};
+
     use super::*;
+
+    /// A model with the `llm_string` of a Python chat model.
+    struct Python;
+
+    #[async_trait]
+    impl ChatModel for Python {
+        fn provider(&self) -> &str {
+            "fake"
+        }
+
+        fn model_name(&self) -> &str {
+            "m"
+        }
+
+        fn llm_string(&self, call: &ChatRequest, _settings: &ChatRequest) -> Option<String> {
+            let params = [("_type".to_owned(), "chat-ollama".into())].into_iter().collect();
+            let mut kwargs = serde_json::Map::new();
+            if let Some(temperature) = call.temperature {
+                kwargs.insert("temperature".into(), python_float(temperature));
+            }
+            Some(params_llm_string(params, kwargs, &call.stop))
+        }
+
+        async fn generate(&self, _request: &ChatRequest) -> Result<AiMessage> {
+            Ok(AiMessage::new("hello"))
+        }
+    }
+
+    const LLM: &str = "[('_type', 'chat-ollama'), ('stop', None), ('temperature', 0.5)]";
+    const PROMPT: &str = concat!(
+        r#"[{"lc": 1, "type": "constructor", "id": ["langchain", "schema", "messages", "#,
+        r#""HumanMessage"], "kwargs": {"content": "hi", "type": "human"}}]"#
+    );
+
+    #[test]
+    fn entries_of_a_cached_model_are_python_s() {
+        let model = Cached::new(Python, Arc::new(InMemoryCache::default()));
+        let request = ChatRequest::new(vec![Message::human("hi")]).with_temperature(0.5);
+        let key = model.key(&request);
+        let reply = AiMessage::new("hello");
+        let fields = entry_fields(cache_prompt_of(&key).unwrap(), key.model(), &reply);
+        let hash = hash_llm_string(LLM);
+        assert_eq!(
+            fields,
+            [
+                ("entry_id", entry_id(PROMPT, &hash)),
+                ("prompt", PROMPT.to_owned()),
+                ("response", dumps_generations(&reply)),
+                ("metadata", format!(r#"{{"llm_string": "{LLM}"}}"#)),
+                ("llm_string_hash", hash),
+            ]
+        );
+    }
 
     #[test]
     fn missing_index_errors_are_recognized() {

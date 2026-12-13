@@ -1,5 +1,6 @@
 //! `ChatBedrockConverse`: Bedrock models through the Converse API.
 
+mod llm_string;
 mod messages;
 mod params;
 mod prefill;
@@ -20,6 +21,7 @@ use langchain_http::{HttpClient, HttpConfig, chunk_stream};
 use serde_json::{Map, Value, json};
 
 use crate::auth::{BedrockAuth, client, resolve_region};
+use crate::llm_string::ClientFields;
 use crate::util::{encode_label, parse_model_provider};
 use crate::{PROVIDER, eventstream};
 
@@ -338,6 +340,10 @@ pub struct ChatBedrockConverse {
     control: HttpClient,
     /// The base model of an application inference profile, once looked up.
     profile_base: Arc<std::sync::OnceLock<String>>,
+    /// Constructor arguments the HTTP client holds.
+    client: ClientFields,
+    /// `default_headers`, when given.
+    default_headers: Option<Map<String, Value>>,
     /// Set once the "Streaming disabled" warning was logged.
     streaming_warned: Arc<std::sync::OnceLock<()>>,
 }
@@ -371,7 +377,14 @@ impl ChatBedrockConverse {
         if model_id.trim().is_empty() {
             return Err(Error::Config("model_id must not be empty".into()));
         }
+        let given_region = region;
         let region = resolve_region(region, auth)?;
+        let fields = ClientFields::new(
+            auth,
+            given_region,
+            config.as_ref(),
+            &crate::runtime_endpoint(&region),
+        );
         // The control plane of the region, with the same limits; a custom
         // endpoint (`endpoint_url`) serves both.
         let control_url = format!("https://bedrock.{region}.amazonaws.com");
@@ -417,6 +430,8 @@ impl ChatBedrockConverse {
             profile: None,
             control,
             profile_base: Arc::default(),
+            client: fields,
+            default_headers: None,
             streaming_warned: Arc::default(),
         })
     }
@@ -666,7 +681,14 @@ impl ChatBedrockConverse {
             };
             self.http = self.http.with_named_header(name, value)?;
         }
+        self.default_headers.get_or_insert_default().extend(headers.clone());
         Ok(self)
+    }
+
+    /// The model `ChatBedrock._as_converse` builds has these arguments.
+    pub(crate) fn with_client_fields(mut self, client: ClientFields) -> Self {
+        self.client = client;
+        self
     }
 
     /// `create_cache_point`.
@@ -1020,6 +1042,10 @@ impl ChatModel for ChatBedrockConverse {
             unforced_admonition: Some(unforced_admonition(&self.base_model())),
             ..StructuredOutputStyle::LANGCHAIN_CORE
         }
+    }
+
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.python_llm_string(call, settings)
     }
 
     fn supports_media(&self, media_type: &str) -> bool {

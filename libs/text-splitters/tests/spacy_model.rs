@@ -73,3 +73,18 @@ fn load_errors() {
     let package = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/spacy/en_test_model");
     assert!(error(package).contains("[E053] Could not read config file"));
 }
+
+/// Set `LANGCHAIN_TEST_SPACY_MODEL` to the folder of an unpacked
+/// `en_core_web_sm` 3.8.0 (the one with `config.cfg`) to run this.
+#[test]
+fn the_real_english_model_parses() {
+    let Ok(path) = std::env::var("LANGCHAIN_TEST_SPACY_MODEL") else { return };
+    let nlp = SpacyPipeline::load_excluding(&path, &["ner", "lemmatizer"]).unwrap();
+    let doc = nlp.call("Autonomous cars shift insurance liability toward manufacturers").unwrap();
+    assert_eq!(doc.tags().unwrap(), ["JJ", "NNS", "VBP", "NN", "NN", "IN", "NNS"]);
+    assert_eq!(doc.deps().unwrap(), ["amod", "nsubj", "ROOT", "compound", "dobj", "prep", "pobj"]);
+    assert_eq!(doc.heads().unwrap(), [1, 2, 2, 4, 2, 2, 5]);
+    let doc = nlp.call("Dr. Smith paid $3.50 at 5 p.m. on Jan. 3rd. He didn't like it!").unwrap();
+    let sentences: Vec<_> = doc.sents().unwrap().into_iter().map(|(text, _)| text).collect();
+    assert_eq!(sentences, ["Dr. Smith paid $3.50 at 5 p.m. on Jan. 3rd.", "He didn't like it!"]);
+}

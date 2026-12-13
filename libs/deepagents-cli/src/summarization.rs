@@ -151,6 +151,11 @@ impl ChatModel for LazySummaryModel {
         self.main.profile()
     }
 
+    /// The dedicated model's, or the main one's.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.configure().unwrap_or_else(|| Arc::clone(&self.main)).llm_string(call, settings)
+    }
+
     async fn generate(&self, request: &ChatRequest) -> langchain::Result<AiMessage> {
         let Some(model) = self.configure() else {
             return self.main.generate(request).await;
@@ -252,6 +257,10 @@ impl ChatModel for RoutedSummaryModel {
     /// The main model's: the window that matters is the main agent's.
     fn profile(&self) -> Option<ModelProfile> {
         self.main.profile()
+    }
+
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.current().llm_string(call, settings)
     }
 
     async fn generate(&self, request: &ChatRequest) -> langchain::Result<AiMessage> {

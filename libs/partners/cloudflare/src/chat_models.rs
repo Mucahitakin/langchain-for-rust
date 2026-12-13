@@ -49,7 +49,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use langchain_core::language_models::ToolChoice;
+use langchain_core::language_models::{ToolChoice, params_llm_string, python_float};
 use langchain_core::messages::{AiMessageChunk, ContentDelta, ToolCall};
 use langchain_core::{
     AiMessage, ChatModel, ChatRequest, ChunkStream, ContentBlock, Error, Message, Result,
@@ -1022,8 +1022,71 @@ fn apply_forced_tool_call(message: &mut AiMessage, tool: Option<&str>) {
     message.stop_reason = Some(StopReason::ToolUse);
 }
 
+/// The string of `ChatCloudflareWorkersAI._get_llm_string`. The class is not
+/// serializable and has no `_identifying_params`, so it names only the class
+/// and the call's arguments: models with other names share it, as in Python.
+fn python_llm_string(
+    model: &ChatCloudflareWorkersAI,
+    call: &ChatRequest,
+    settings: &ChatRequest,
+) -> Option<String> {
+    // Fields the model does not read.
+    let unsupported = |request: &ChatRequest| {
+        request.logprobs.is_some()
+            || request.top_logprobs.is_some()
+            || request.reasoning_effort.is_some()
+            || request.parallel_tool_calls.is_some()
+            || request.strict.is_some()
+            || request.json_mode
+            || !request.tool_extras.is_empty()
+    };
+    if unsupported(call)
+        || unsupported(settings)
+        || (call.tools.is_empty() && call.tool_choice.is_some())
+    {
+        return None;
+    }
+    let mut kwargs = call.provider_options.clone();
+    if let Some(max_tokens) = call.max_tokens {
+        kwargs.insert("max_tokens".into(), max_tokens.into());
+    }
+    if let Some(temperature) = call.temperature {
+        kwargs.insert("temperature".into(), python_float(temperature));
+    }
+    if let Some(schema) = &call.output_schema {
+        // Otherwise Python puts the schema in the messages, before the
+        // cache's prompt is made, and not in the arguments. With tools,
+        // Python does not bind it this way.
+        if model.behavior.json_schema_mode != JsonSchemaMode::JsonSchemaRf || !call.tools.is_empty()
+        {
+            return None;
+        }
+        let max_tokens = settings.max_tokens.or(model.max_tokens);
+        if max_tokens.is_none() && model.behavior.reasoning {
+            kwargs.entry("max_tokens").or_insert(REASONING_STRUCTURED_OUTPUT_MIN_MAX_TOKENS.into());
+        }
+        let format = json!({"type": "json_schema", "json_schema": schema.schema});
+        kwargs.insert("response_format".into(), format);
+    }
+    if !call.tools.is_empty() {
+        kwargs.insert("tools".into(), call.tools.iter().map(tool_json).collect());
+        if let Some(choice) = &call.tool_choice {
+            kwargs.insert("tool_choice".into(), tool_choice(choice));
+        }
+    }
+    let mut params = Map::new();
+    params.insert("_type".into(), "cloudflare-workers-ai-chat".into());
+    Some(params_llm_string(params, kwargs, &call.stop))
+}
+
 #[async_trait]
 impl ChatModel for ChatCloudflareWorkersAI {
+    /// Python's string names no model and no setting of it, so a cache
+    /// answers for every `ChatCloudflareWorkersAI`, as in Python.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        python_llm_string(self, call, settings)
+    }
+
     fn provider(&self) -> &str {
         PROVIDER
     }

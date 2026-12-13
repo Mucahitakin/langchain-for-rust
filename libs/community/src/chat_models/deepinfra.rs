@@ -15,8 +15,10 @@
 //!
 //! [`ChatModel::supports_native_structured_output`]: langchain_core::ChatModel::supports_native_structured_output
 
-use langchain_core::{Result, SecretString};
+use langchain_core::{ChatRequest, Result, SecretString};
+use langchain_openai::llm_string::{Binding, Choice};
 use langchain_openai::{ChatOpenAi, Compatibility, HttpConfig};
+use serde_json::{Map, Value};
 
 use crate::compat::{delegate_chat_model, no_profile, openai_chat_model};
 
@@ -55,7 +57,26 @@ openai_chat_model! {
 
 delegate_chat_model!(ChatDeepInfra);
 
+/// `ChatDeepInfra`'s `_identifying_params`.
+const FIELDS: &[&str] = &["model", "temperature", "top_p", "top_k", "n"];
+
 impl ChatDeepInfra {
+    /// `ChatDeepInfra`'s `llm_string`.
+    fn python_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        let binding =
+            Binding { choice: Choice::Unchanged, any_is_required: false, ..Binding::KEYWORDS };
+        let arguments = self.0.constructor_arguments(settings)?.rename("model_name", "model");
+        // The default is an `int`, which a given value never is.
+        let temperature = arguments.get("temperature").is_none().then(|| Value::from(1));
+        let arguments = arguments.or("n", 1).declare(FIELDS);
+        let mut params: Map<String, Value> =
+            FIELDS.iter().map(|name| ((*name).to_owned(), arguments.value(name))).collect();
+        if let Some(temperature) = temperature {
+            params.insert("temperature".into(), temperature);
+        }
+        binding.params(params, "deepinfra-chat", call, COMPAT.provider)
+    }
+
     /// Creates a model with default settings.
     pub fn new(model: impl Into<String>, api_token: &SecretString) -> Result<Self> {
         Self::with_config(model, api_token, HttpConfig::new(BASE_URL))

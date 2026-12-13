@@ -29,3 +29,37 @@ pub(crate) fn default_max_tokens(model: &str) -> u32 {
         .and_then(|tokens| u32::try_from(tokens).ok())
         .unwrap_or(FALLBACK_MAX_OUTPUT_TOKENS)
 }
+
+/// `max_output_tokens` of the Claude models in `langchain-google-vertexai`'s
+/// profile data (`data/_profiles.py`).
+const VERTEX_MAX_OUTPUT_TOKENS: [(&str, u32); 17] = [
+    ("claude-fable-5-1@default", 128_000),
+    ("claude-fable-5-2@default", 128_000),
+    ("claude-fable-5@default", 128_000),
+    ("claude-haiku-4-5@20251001", 64_000),
+    ("claude-haiku-5-5@default", 128_000),
+    ("claude-opus-4-1@20250805", 32_000),
+    ("claude-opus-4-5@20251101", 64_000),
+    ("claude-opus-4-6@default", 128_000),
+    ("claude-opus-4-7@default", 128_000),
+    ("claude-opus-4-8@default", 128_000),
+    ("claude-opus-4@20250514", 32_000),
+    ("claude-opus-5-5@default", 128_000),
+    ("claude-opus-5@default", 128_000),
+    ("claude-sonnet-4-6@default", 128_000),
+    ("claude-sonnet-4@20250514", 64_000),
+    ("claude-sonnet-5-5@default", 128_000),
+    ("claude-sonnet-5@default", 128_000),
+];
+
+/// The default `max_tokens` of `model` on Vertex AI, as
+/// `ChatAnthropicVertex`'s `set_default_max_tokens`: that of its profile,
+/// found by name or by the name before `@`, else 4096.
+pub(crate) fn vertex_default_max_tokens(model: &str) -> u32 {
+    VERTEX_MAX_OUTPUT_TOKENS
+        .iter()
+        .find(|(name, _)| {
+            *name == model || name.split_once('@').is_some_and(|(bare, _)| bare == model)
+        })
+        .map_or(FALLBACK_MAX_OUTPUT_TOKENS, |(_, tokens)| *tokens)
+}

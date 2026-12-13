@@ -925,6 +925,30 @@ openai_chat_model! {
 delegate_chat_model!(ChatWatsonx);
 
 impl ChatWatsonx {
+    /// `ChatWatsonx`'s `llm_string`, which shows nothing of the model.
+    fn python_string(
+        &self,
+        call: &langchain_core::ChatRequest,
+        settings: &langchain_core::ChatRequest,
+    ) -> Option<String> {
+        use langchain_openai::llm_string::{Binding, Strict, constructor_takes, finish_params};
+
+        if !constructor_takes(settings) {
+            return None;
+        }
+        let binding = Binding { strict: Strict::InTools, ..Binding::KEYWORDS };
+        let mut kwargs = binding.kwargs(call, PROVIDER)?;
+        if kwargs.contains_key("tools") {
+            // `bind_tools` binds strings as `tool_choice_option`.
+            match kwargs.shift_remove("tool_choice") {
+                Some(choice) if choice.is_object() => kwargs.insert("tool_choice".into(), choice),
+                choice => kwargs
+                    .insert("tool_choice_option".into(), choice.unwrap_or_else(|| "auto".into())),
+            };
+        }
+        Some(finish_params(serde_json::Map::new(), "watsonx-chat", kwargs, &call.stop))
+    }
+
     /// Creates a model at the region's `service_url`, such as
     /// `https://us-south.ml.cloud.ibm.com`.
     pub fn new(

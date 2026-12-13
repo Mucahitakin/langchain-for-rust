@@ -3,11 +3,52 @@
 use async_trait::async_trait;
 use langchain_core::language_models::ModelProfile;
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Error, Result, SecretString};
+use langchain_openai::llm_string::{Binding, Env, SchemaFormat, Strict, process_env};
 use langchain_openai::{ChatOpenAi, HttpConfig};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{API_KEY_VARIABLE, BASE_URL, COMPAT, profiles};
+
+/// `ChatOpenRouter`'s fields, without the API key and `model_kwargs`.
+const FIELDS: &[&str] = &[
+    "openrouter_api_base",
+    "app_url",
+    "app_title",
+    "app_categories",
+    "request_timeout",
+    "max_retries",
+    "model_name",
+    "temperature",
+    "max_tokens",
+    "max_completion_tokens",
+    "top_p",
+    "frequency_penalty",
+    "presence_penalty",
+    "seed",
+    "stop",
+    "n",
+    "streaming",
+    "stream_usage",
+    "reasoning",
+    "openrouter_provider",
+    "route",
+    "plugins",
+    "session_id",
+    "trace",
+    "output_version",
+];
+
+/// How `ChatOpenRouter` binds the keyword arguments of a call.
+const BINDING: Binding =
+    Binding { strict: Strict::InTools, schema: SchemaFormat::Named, ..Binding::KEYWORDS };
+
+/// [`ChatOpenRouter::http_config`]'s seconds of retries, for each of
+/// `max_retries` and without it.
+const RETRY_SECONDS: u64 = 150;
+const DEFAULT_RETRY_SECONDS: u64 = 3_600;
+/// `httpx`'s default timeout in seconds, without `timeout_ms`.
+const DEFAULT_TIMEOUT: u64 = 5;
 
 /// Which upstream providers OpenRouter may route to, sent as the `provider`
 /// body field. Empty and unset fields are left out.
@@ -71,8 +112,12 @@ impl ChatOpenRouter {
     /// LangChain passes no `retry_config` and the SDK's own default (an
     /// hour) applies.
     pub fn http_config(base_url: impl Into<String>, max_retries: u32) -> HttpConfig {
-        let budget = if max_retries == 0 { 3_600 } else { u64::from(max_retries) * 150 };
-        let five = std::time::Duration::from_secs(5);
+        let budget = if max_retries == 0 {
+            DEFAULT_RETRY_SECONDS
+        } else {
+            u64::from(max_retries) * RETRY_SECONDS
+        };
+        let five = std::time::Duration::from_secs(DEFAULT_TIMEOUT);
         HttpConfig {
             timeout: five,
             connect_timeout: five,
@@ -95,8 +140,24 @@ impl ChatOpenRouter {
         api_key: &SecretString,
         config: HttpConfig,
     ) -> Result<Self> {
-        ChatOpenAi::compatible(model, api_key, config, COMPAT)
-            .map(|model| Self(model.with_profile_lookup(profiles::lookup)))
+        let retries = match config.retry.max_elapsed.map(|limit| limit.as_secs()) {
+            None => Some(config.retry.max_retries),
+            // `max_retries` 0 and 24 both stand for this.
+            Some(DEFAULT_RETRY_SECONDS) => None,
+            Some(limit) if limit % RETRY_SECONDS == 0 => u32::try_from(limit / RETRY_SECONDS).ok(),
+            Some(_) => None,
+        };
+        let unset = [std::time::Duration::from_secs(DEFAULT_TIMEOUT), HttpConfig::new("").timeout];
+        // Python's `timeout` is in milliseconds.
+        let timeout =
+            (!unset.contains(&config.timeout)).then_some(config.timeout.as_secs_f64() * 1000.0);
+        let mut model = ChatOpenAi::compatible(model, api_key, config, COMPAT)?
+            .with_profile_lookup(profiles::lookup)
+            .with_constructor_argument("request_timeout", json!(timeout));
+        if let Some(retries) = retries {
+            model = model.with_constructor_argument("max_retries", retries.into());
+        }
+        Ok(Self(model))
     }
 
     /// Replaces the model's [profile](ChatModel::profile), LangChain's
@@ -138,6 +199,49 @@ impl ChatOpenRouter {
         self.with_body_field("reasoning", json!({"effort": effort}))
     }
 
+    /// See [`ChatOpenAi::with_constructor_argument`].
+    #[must_use]
+    pub fn with_constructor_argument(self, name: impl Into<String>, value: Value) -> Self {
+        Self(self.0.with_constructor_argument(name, value))
+    }
+
+    /// `llm_string` in the environment `env`.
+    fn string(&self, call: &ChatRequest, settings: &ChatRequest, env: Env<'_>) -> Option<String> {
+        let mut arguments = self.0.constructor_arguments(settings)?;
+        if let Some(Value::Object(headers)) = arguments.take("default_headers") {
+            // The other headers are `default_headers`, an excluded field.
+            for (header, field) in [("http-referer", "app_url"), ("x-title", "app_title")] {
+                if let Some(value) = headers.get(header) {
+                    arguments = arguments.or(field, value.clone());
+                }
+            }
+        }
+        let mut arguments = arguments
+            .base_url("openrouter_api_base", BASE_URL, &["OPENROUTER_API_BASE"], None, env)?
+            .rename("provider", "openrouter_provider")
+            .or_env("app_url", "OPENROUTER_APP_URL", env)
+            .or("app_url", "https://docs.langchain.com")
+            .or_env("app_title", "OPENROUTER_APP_TITLE", env)
+            .or("app_title", "LangChain")
+            .or_env("session_id", "OPENROUTER_SESSION_ID", env)
+            .or_env("output_version", "LC_OUTPUT_VERSION", env)
+            .or("n", 1)
+            .or("stream_usage", true)
+            .declare(FIELDS);
+        // Retries that are not `http_config`'s: no `max_retries` gives them.
+        if arguments.get("max_retries") == Some(&u32::MAX.into()) {
+            return None;
+        }
+        // An `int` field.
+        if let Some(timeout) = arguments.get("request_timeout").and_then(Value::as_f64) {
+            arguments = arguments.set("request_timeout", whole(timeout)?);
+        }
+        let model = arguments
+            .serialized(&["langchain_openrouter", "chat_models"], "ChatOpenRouter")
+            .secret("openrouter_api_key", API_KEY_VARIABLE);
+        BINDING.serialized(model, call, COMPAT.provider)
+    }
+
     /// See [`ChatOpenAi::with_body_field`], for example for `plugins`.
     pub fn with_body_field(self, name: impl Into<String>, value: Value) -> Result<Self> {
         self.0.with_body_field(name, value).map(Self)
@@ -169,6 +273,16 @@ impl ChatModel for ChatOpenRouter {
         self.0.structured_output_style(request)
     }
 
+    /// `ChatOpenRouter`'s; `None` for a schema without a title or
+    /// description, for `strict` on the one tool that must be called (whose
+    /// form depends on where it came from), for retries no `max_retries`
+    /// gives (0 and 24 give the same: name it with
+    /// [`with_constructor_argument`](Self::with_constructor_argument)), and
+    /// while the LangSmith gateway is on.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.string(call, settings, &process_env)
+    }
+
     fn supports_media(&self, media_type: &str) -> bool {
         self.0.supports_media(media_type)
     }
@@ -180,6 +294,13 @@ impl ChatModel for ChatOpenRouter {
     async fn stream(&self, request: &ChatRequest) -> Result<ChunkStream> {
         self.0.stream(request).await
     }
+}
+
+/// `number` as an integer, if it is one.
+fn whole(number: f64) -> Option<u64> {
+    let rounded = number.round();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    ((number - rounded).abs() < 1e-6 && rounded >= 0.0).then_some(rounded as u64)
 }
 
 #[cfg(test)]

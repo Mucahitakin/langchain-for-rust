@@ -24,6 +24,7 @@
 mod auth;
 mod chat;
 mod embeddings;
+mod llm_string;
 mod profiles;
 
 pub use auth::{CLOUD_PLATFORM_SCOPE, GoogleCredentials};
@@ -66,6 +67,7 @@ struct Target {
     resource: String,
     /// The credentials, for other Google APIs (GCS object metadata).
     source: Arc<GoogleCredentials>,
+    arguments: llm_string::Arguments,
 }
 
 impl Target {
@@ -76,6 +78,8 @@ impl Target {
         credentials: &GoogleCredentials,
         config: HttpConfig,
     ) -> Result<Self> {
+        let arguments =
+            llm_string::Arguments::new(&model, project, location, &endpoint(location)?, &config);
         let model = model_name(&model)?;
         let project = project_name(project)?;
         let location = location_name(location)?;
@@ -87,7 +91,7 @@ impl Target {
         );
         let resource =
             format!("/projects/{project}/locations/{location}/publishers/google/models/{model}");
-        Ok(Self { http, model, resource, source })
+        Ok(Self { http, model, resource, source, arguments })
     }
 
     /// Settings from the environment, with Application Default Credentials.

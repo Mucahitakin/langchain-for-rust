@@ -21,7 +21,7 @@ use langchain_core::{Result, SecretString};
 use langchain_openai::{ChatOpenAi, Compatibility, HttpConfig};
 use serde_json::json;
 
-use crate::compat::{delegate_chat_model, openai_chat_model};
+use crate::compat::{base_chat_openai_string, delegate_chat_model, openai_chat_model};
 
 pub(crate) const API_KEY_VARIABLE: &str = "TOGETHER_API_KEY";
 pub(crate) const BASE_URL: &str = "https://api.together.xyz/v1";
@@ -51,6 +51,15 @@ openai_chat_model! {
 delegate_chat_model!(ChatTogetherAi);
 
 impl ChatTogetherAi {
+    /// `ChatTogether`'s `llm_string`.
+    fn python_string(
+        &self,
+        call: &langchain_core::ChatRequest,
+        settings: &langchain_core::ChatRequest,
+    ) -> Option<String> {
+        base_chat_openai_string(&self.0, "together-chat", call, settings)
+    }
+
     /// Creates a model with default settings.
     pub fn new(model: impl Into<String>, api_key: &SecretString) -> Result<Self> {
         Self::with_config(model, api_key, langchain_openai::sdk_http_config(BASE_URL))

@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use langchain_core::language_models::ModelProfile;
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Result, SecretString};
+use langchain_openai::llm_string::{Binding, process_env};
 use langchain_openai::{ChatOpenAi, HttpConfig};
 use serde_json::{Value, json};
 
@@ -135,6 +136,17 @@ impl ChatModel for ChatDeepSeek {
     /// DeepSeek's API takes text only.
     fn supports_media(&self, _media_type: &str) -> bool {
         false
+    }
+
+    /// `ChatDeepSeek`'s, which is not LangChain-serializable; `None` where
+    /// [`ChatOpenAi`] gives it for the call.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        let params = self
+            .inner
+            .constructor_arguments(settings)?
+            .base_chat_openai(&[], &process_env)?
+            .base_chat_openai_params();
+        Binding::BASE_OPENAI.params(params, "chat-deepseek", call, COMPAT.provider)
     }
 
     /// `BaseChatOpenAI`'s tiktoken count, which `ChatDeepSeek` inherits.

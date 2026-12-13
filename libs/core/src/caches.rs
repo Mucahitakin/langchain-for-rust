@@ -33,10 +33,12 @@ impl CacheKey {
         Self { model: model.into(), prompt }
     }
 
-    /// Builds the key of `request` for `model`, identified by provider and
-    /// model name.
+    /// Builds the key of `request` for `model`, identified by its
+    /// [`llm_string`](ChatModel::llm_string), or by provider and model name
+    /// when it has none.
     pub fn for_model(model: &(impl ChatModel + ?Sized), request: &ChatRequest) -> Self {
-        Self::new(model_identity(model, None), request)
+        let llm_string = model.llm_string(request, &ChatRequest::default());
+        Self::new(llm_string.unwrap_or_else(|| model_identity(model, None)), request)
     }
 
     /// Model identity.
@@ -271,9 +273,18 @@ impl<M: ChatModel> Cached<M> {
         self.inner
     }
 
-    /// The key used for `request`.
+    /// The key used for `request`. Its model is the model's
+    /// [`llm_string`](ChatModel::llm_string), which is what Python's caches
+    /// store, or provider and model name when it has none or a namespace is
+    /// set.
     pub fn key(&self, request: &ChatRequest) -> CacheKey {
-        CacheKey::new(model_identity(&self.inner, self.namespace.as_deref()), request)
+        let llm_string = match self.namespace {
+            Some(_) => None,
+            None => self.inner.llm_string(request, &ChatRequest::default()),
+        };
+        let model =
+            llm_string.unwrap_or_else(|| model_identity(&self.inner, self.namespace.as_deref()));
+        CacheKey::new(model, request)
     }
 }
 
@@ -308,6 +319,14 @@ impl<M: ChatModel> ChatModel for Cached<M> {
         request: &crate::language_models::ChatRequest,
     ) -> crate::language_models::StructuredOutputStyle {
         self.inner.structured_output_style(request)
+    }
+
+    fn llm_string(
+        &self,
+        call: &crate::language_models::ChatRequest,
+        settings: &crate::language_models::ChatRequest,
+    ) -> Option<String> {
+        self.inner.llm_string(call, settings)
     }
 
     fn supports_media(&self, media_type: &str) -> bool {

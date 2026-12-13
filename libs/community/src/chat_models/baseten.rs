@@ -19,7 +19,7 @@
 use langchain_core::{Result, SecretString};
 use langchain_openai::{ChatOpenAi, Compatibility, HttpConfig};
 
-use crate::compat::{delegate_chat_model, openai_chat_model};
+use crate::compat::{base_chat_openai_string, delegate_chat_model, openai_chat_model};
 
 const API_KEY_VARIABLE: &str = "BASETEN_API_KEY";
 const BASE_URL: &str = "https://inference.baseten.co/v1";
@@ -49,6 +49,15 @@ openai_chat_model! {
 delegate_chat_model!(ChatBaseten);
 
 impl ChatBaseten {
+    /// `ChatBaseten`'s `llm_string`.
+    fn python_string(
+        &self,
+        call: &langchain_core::ChatRequest,
+        settings: &langchain_core::ChatRequest,
+    ) -> Option<String> {
+        base_chat_openai_string(&self.0, "baseten-chat", call, settings)
+    }
+
     /// Creates a model with default settings.
     pub fn new(model: impl Into<String>, api_key: &SecretString) -> Result<Self> {
         // `ChatBaseten` leaves `timeout=None` out of the client's arguments,

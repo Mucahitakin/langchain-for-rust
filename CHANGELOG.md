@@ -4,6 +4,18 @@
 
 ### Breaking
 
+- **Cache keys.** Chat models have `ChatModel::llm_string`, the text of Python's
+  `_get_llm_string()`, and `Cached` / `CacheKey::for_model` use it as the model part of a key, so
+  caches can be shared with Python without `with_llm_string`. Entries already stored by a
+  persistent cache under the old provider-and-model key are not found again. Where Python's string
+  cannot be told (some output schemas, settings without a Python argument) and for models without
+  a Python class, the old key is used; a `Cached` namespace keeps it too.
+  **As in Python, some strings do not name the model:** `ChatOllama`, `ChatPerplexity`,
+  `ChatHuggingFace`, `ChatWatsonx`, `ChatNvidia` and `ChatCloudflareWorkersAI` share entries
+  between models of the same class; give each model its own cache or namespace to keep them apart.
+  `with_constructor_argument` records what Python serializes but the settings here do not show.
+- **Claude on Vertex AI** takes its default `max_tokens` from `langchain-google-vertexai`'s
+  profile data, as `ChatAnthropicVertex` does, not from `langchain-anthropic`'s.
 - **Python's `NaN`/`Infinity` in JSON.** Values read from Python's JSON, MessagePack, pickle or
   BSON (`loads`, `parse_partial_json`, tool arguments, cache entries, checkpoints, FAISS
   docstores, BigQuery and Neo4j floats, the CLI's MCP and skill JSON, HTTP replies) keep `NaN`,
@@ -144,6 +156,8 @@
 - `UNSTRUCTURED_LANGUAGE_CHECKS=true` needs a list of English words that is not shipped here: name
   the file with `UNSTRUCTURED_ENGLISH_WORDS_FILE` or `set_english_words_file`. Without one,
   classifying text with the checks on is an error. Python ships its own list.
+- Fixed: `en_core_web_sm` did not load, as `${section:key}` references in its `config.cfg` were not
+  understood.
 - `PostgresStore` refuses a search filter with a NUL character, as PostgreSQL does for Python;
   it used to compare such filters in Rust.
 - E-mail attachments go through a port of `partition()`: csv, xlsx, md, xml, json, eml, msg, docx

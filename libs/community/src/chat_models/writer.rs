@@ -17,8 +17,10 @@
 //!
 //! [`ChatModel::supports_native_structured_output`]: langchain_core::ChatModel::supports_native_structured_output
 
-use langchain_core::{Result, SecretString};
+use langchain_core::{ChatRequest, Result, SecretString};
+use langchain_openai::llm_string::Binding;
 use langchain_openai::{ChatOpenAi, Compatibility, HttpConfig};
+use serde_json::{Map, Value};
 
 use crate::compat::{delegate_chat_model, no_profile, openai_chat_model};
 
@@ -67,7 +69,32 @@ openai_chat_model! {
 
 delegate_chat_model!(ChatWriter);
 
+/// `ChatWriter`'s fields that can be set here; others are `model_kwargs`.
+const FIELDS: &[&str] = &[
+    "model_name",
+    "temperature",
+    "n",
+    "max_tokens",
+    "stop",
+    "logprobs",
+    "max_retries",
+    "request_timeout",
+    "default_headers",
+];
+
 impl ChatWriter {
+    /// `ChatWriter`'s `llm_string`.
+    fn python_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        let arguments =
+            self.0.constructor_arguments(settings)?.or("temperature", 0.7).declare(FIELDS);
+        let mut params: Map<String, Value> = ["model_name", "temperature"]
+            .into_iter()
+            .map(|name| (name.to_owned(), arguments.value(name)))
+            .collect();
+        params.extend(arguments.model_kwargs());
+        Binding::KEYWORDS.params(params, "writer-chat", call, PROVIDER)
+    }
+
     /// Creates a model with default settings.
     pub fn new(model: impl Into<String>, api_key: &SecretString) -> Result<Self> {
         Self::with_config(model, api_key, HttpConfig::new(BASE_URL))

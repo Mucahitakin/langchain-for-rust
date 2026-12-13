@@ -517,6 +517,14 @@ impl ChatModel for RetryingModel {
         self.0.structured_output_style(request)
     }
 
+    fn llm_string(
+        &self,
+        call: &langchain::language_models::ChatRequest,
+        settings: &langchain::language_models::ChatRequest,
+    ) -> Option<String> {
+        self.0.llm_string(call, settings)
+    }
+
     fn supports_media(&self, media_type: &str) -> bool {
         self.0.supports_media(media_type)
     }

@@ -24,7 +24,8 @@
 //! [`ChatModel::supports_native_structured_output`]: langchain_core::ChatModel::supports_native_structured_output
 
 use langchain_core::language_models::{ModelProfile, ModelProfileRegistry};
-use langchain_core::{Error, Result, SecretString};
+use langchain_core::{ChatRequest, Error, Result, SecretString};
+use langchain_openai::llm_string::{Binding, SchemaFormat, constructor_takes};
 use langchain_openai::{ChatOpenAi, Compatibility, HttpConfig};
 
 use crate::compat::{delegate_chat_model, openai_chat_model};
@@ -94,6 +95,17 @@ fn profile_of(model: &str) -> Option<ModelProfile> {
 }
 
 impl ChatHuggingFace {
+    /// `ChatHuggingFace`'s `llm_string`, which shows nothing of the model.
+    fn python_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        // `bind_tools` refuses a `tool_choice` among several tools.
+        let refused = call.tool_choice.is_some() && call.tools.len() > 1;
+        if refused || !constructor_takes(settings) {
+            return None;
+        }
+        let binding = Binding { schema: SchemaFormat::JsonObject, ..Binding::KEYWORDS };
+        binding.params(serde_json::Map::new(), "huggingface-chat-wrapper", call, PROVIDER)
+    }
+
     /// Creates a model with default settings.
     pub fn new(model: impl Into<String>, token: &SecretString) -> Result<Self> {
         Self::with_config(model, token, HttpConfig::new(BASE_URL))

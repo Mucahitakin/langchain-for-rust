@@ -75,6 +75,16 @@ fn inline_images(media_type: &str) -> bool {
 }
 
 impl ChatMoonshot {
+    /// None: which names `MoonshotChat` serializes its key and address under
+    /// depends on how they were given.
+    fn python_string(
+        &self,
+        _call: &langchain_core::ChatRequest,
+        _settings: &langchain_core::ChatRequest,
+    ) -> Option<String> {
+        None
+    }
+
     /// Creates a model for the international API.
     pub fn new(model: impl Into<String>, api_key: &SecretString) -> Result<Self> {
         Self::in_region(model, api_key, MoonshotRegion::International)

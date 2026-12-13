@@ -26,6 +26,7 @@
 use async_trait::async_trait;
 use langchain_core::language_models::{ModelProfile, ModelProfileRegistry};
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Error, Result, SecretString};
+use langchain_openai::llm_string::{Binding, Choice, SchemaFormat, Strict, constructor_takes};
 use langchain_openai::{ChatOpenAi, Compatibility, HttpConfig};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -282,6 +283,21 @@ impl ChatModel for ChatPerplexity {
 
     fn supports_media(&self, media_type: &str) -> bool {
         self.0.supports_media(media_type)
+    }
+
+    /// `ChatPerplexity`'s, which shows nothing of the model; `None` for a
+    /// schema without a title or description.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        if !constructor_takes(settings) {
+            return None;
+        }
+        let binding = Binding {
+            choice: Choice::ToolNames,
+            strict: Strict::InTools,
+            schema: SchemaFormat::Unnamed,
+            ..Binding::KEYWORDS
+        };
+        binding.params(serde_json::Map::new(), "perplexitychat", call, PROVIDER)
     }
 
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {

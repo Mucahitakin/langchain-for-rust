@@ -1,14 +1,42 @@
 //! Chat completions.
 
 use async_trait::async_trait;
-use langchain_core::language_models::ModelProfile;
+use langchain_core::language_models::{ModelProfile, python_float};
 use std::borrow::Cow;
 
+use langchain_core::utils::{RetryOn, RetryPolicy};
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Error, Result, SecretString};
+use langchain_openai::llm_string::{Binding, Choice, Env, process_env};
 use langchain_openai::{ChatOpenAi, HttpConfig};
 use serde_json::{Value, json};
 
 use crate::{API_KEY_VARIABLE, BASE_URL, COMPAT, profiles};
+
+/// `ChatMistralAI`'s fields, without the API key and `model_kwargs`.
+const FIELDS: &[&str] = &[
+    "endpoint",
+    "max_retries",
+    "timeout",
+    "max_concurrent_requests",
+    "model",
+    "temperature",
+    "max_tokens",
+    "stop",
+    "top_p",
+    "random_seed",
+    "safe_mode",
+    "reasoning_effort",
+    "streaming",
+    "output_version",
+];
+
+/// How `ChatMistralAI` binds the keyword arguments of a call.
+const BINDING: Binding =
+    Binding { choice: Choice::ToolNames, any_is_required: false, ..Binding::KEYWORDS };
+
+/// `ChatMistralAI`'s `max_retries`, the attempts, and `timeout` in seconds.
+const MAX_RETRIES: u32 = 5;
+const TIMEOUT: u64 = 120;
 
 /// A Mistral AI chat model, for example `mistral-large-latest`.
 ///
@@ -36,12 +64,12 @@ impl ChatMistralAi {
     /// transport failures and timeouts, never an error status.
     pub fn http_config(base_url: impl Into<String>) -> HttpConfig {
         // `httpx.Client(timeout=120)`: every phase.
-        let timeout = std::time::Duration::from_secs(120);
+        let timeout = std::time::Duration::from_secs(TIMEOUT);
         HttpConfig {
             timeout,
             connect_timeout: timeout,
             stream_idle_timeout: timeout,
-            retry: langchain_core::utils::RetryPolicy::langchain_transport(5),
+            retry: RetryPolicy::langchain_transport(MAX_RETRIES),
             ..HttpConfig::new(base_url)
         }
     }
@@ -57,8 +85,24 @@ impl ChatMistralAi {
         api_key: &SecretString,
         config: HttpConfig,
     ) -> Result<Self> {
+        let retry = config.retry;
+        let retries = match retry.retry_on {
+            // `langchain_transport`, whose argument is the attempts.
+            RetryOn::Transport => retry.max_retries.saturating_add(1),
+            _ if retry.max_retries == RetryPolicy::default().max_retries => MAX_RETRIES,
+            _ => retry.max_retries,
+        };
+        let mut timeout = json!(config.timeout.as_secs());
+        if config.timeout == HttpConfig::new("").timeout {
+            timeout = TIMEOUT.into();
+        } else if config.timeout.subsec_nanos() != 0 {
+            // Python's is an `int`.
+            timeout = Value::Null;
+        }
         let inner = ChatOpenAi::compatible(model, api_key, config, COMPAT)?
             .with_profile_lookup(profiles::lookup)
+            .with_constructor_argument("max_retries", retries.into())
+            .with_constructor_argument("timeout", timeout)
             .with_body_field("top_p", json!(1))?;
         Ok(Self { inner, temperature: 0.7, stop: Vec::new() })
     }
@@ -150,6 +194,39 @@ impl ChatMistralAi {
         self
     }
 
+    /// See [`ChatOpenAi::with_constructor_argument`].
+    #[must_use]
+    pub fn with_constructor_argument(mut self, name: impl Into<String>, value: Value) -> Self {
+        self.inner = self.inner.with_constructor_argument(name, value);
+        self
+    }
+
+    /// `llm_string` in the environment `env`.
+    fn string(&self, call: &ChatRequest, settings: &ChatRequest, env: Env<'_>) -> Option<String> {
+        let mut arguments = self.inner.constructor_arguments(&self.complete(settings))?;
+        arguments.take("request_timeout");
+        arguments.take("default_headers");
+        arguments.get("timeout")?;
+        // The default is an `int`, which a given value never is.
+        let mut top_p = arguments.take("top_p").unwrap_or_else(|| 1.into());
+        if let Some(given) = top_p.as_f64().filter(|_| top_p.is_f64()) {
+            #[allow(clippy::cast_possible_truncation)]
+            let stored = given as f32;
+            top_p = python_float(stored);
+        }
+        let model = arguments
+            .base_url("endpoint", BASE_URL, &["MISTRAL_BASE_URL"], Some(BASE_URL), env)?
+            .rename("model_name", "model")
+            .rename("safe_prompt", "safe_mode")
+            .or_env("output_version", "LC_OUTPUT_VERSION", env)
+            .or("max_concurrent_requests", 64)
+            .declare(FIELDS)
+            .set("top_p", top_p)
+            .serialized(&["langchain", "chat_models", "mistralai"], "ChatMistralAI")
+            .secret("mistral_api_key", API_KEY_VARIABLE);
+        BINDING.serialized(model, call, COMPAT.provider)
+    }
+
     /// The request with the model's temperature and stop sequences where it
     /// has none.
     fn complete<'a>(&self, request: &'a ChatRequest) -> Cow<'a, ChatRequest> {
@@ -193,6 +270,13 @@ impl ChatModel for ChatMistralAi {
         request: &ChatRequest,
     ) -> langchain_core::language_models::StructuredOutputStyle {
         self.inner.structured_output_style(request)
+    }
+
+    /// `ChatMistralAI`'s; `None` for an output schema (whose Python form
+    /// depends on how the schema was written), a `timeout` that is not in
+    /// whole seconds, and while the LangSmith gateway is on.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.string(call, settings, &process_env)
     }
 
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {

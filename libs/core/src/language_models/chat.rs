@@ -58,6 +58,21 @@ pub trait ChatModel: Send + Sync {
         matches!(media_type, "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/*")
     }
 
+    /// The string that stands for this model and a call's settings in a cache,
+    /// what `_get_llm_string(stop, **kwargs)` of its LangChain Python class
+    /// returns. `call` holds the call's own settings, Python's keyword
+    /// arguments. `settings` holds defaults added around the model (see
+    /// [`WithDefaults`](super::WithDefaults)), Python's constructor
+    /// arguments; they win over the model's own. Messages are ignored.
+    ///
+    /// `None`, the default, when the model has no Python class or the string
+    /// cannot be built; caches then use provider and model name. Models that
+    /// wrap another pass it on.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        let _ = (call, settings);
+        None
+    }
+
     /// Produces a complete reply.
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage>;
 

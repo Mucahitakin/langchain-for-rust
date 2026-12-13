@@ -18,6 +18,7 @@ use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Error, Resu
 use langchain_http::{HttpClient, HttpConfig, chunk_stream, decode_sse};
 use serde_json::{Map, Value};
 
+use crate::llm_string::{Arguments, Binding, EXPLICIT_RETRIES, Env, process_env};
 use crate::profiles::{ProfileLookup, chat_completions_profile};
 use crate::{API_KEY_VARIABLE, BASE_URL, Compatibility, client};
 use request::{ProviderOptions, RESERVED_FIELDS, WireRequest};
@@ -62,6 +63,35 @@ pub struct ChatOpenAi {
     tiktoken_model_name: Option<String>,
     /// LangChain's `custom_get_token_ids`.
     custom_get_token_ids: Option<TokenIdsFn>,
+    /// The client settings, for `llm_string`; `None` on a client made by the
+    /// caller.
+    connection: Option<Connection>,
+    /// Headers set with `with_header`.
+    headers: Map<String, Value>,
+    /// Arguments recorded with `with_constructor_argument`.
+    arguments: Map<String, Value>,
+    /// Whether this is LangChain's `ChatOpenAI`, not a compatible server.
+    is_chat_openai: bool,
+}
+
+/// What `llm_string` writes of an [`HttpConfig`].
+#[derive(Clone)]
+struct Connection {
+    base_url: String,
+    /// `None` without a timeout, or with one nobody chose.
+    timeout: Option<std::time::Duration>,
+    max_retries: u32,
+}
+
+impl Connection {
+    fn of(config: &HttpConfig) -> Self {
+        let defaults = [HttpConfig::new("").timeout, crate::sdk_http_config("").timeout];
+        Self {
+            base_url: config.base_url.clone(),
+            timeout: Some(config.timeout).filter(|t| !defaults.contains(t)),
+            max_retries: config.retry.max_retries,
+        }
+    }
 }
 
 /// A tokenizer replacing tiktoken in [`ChatOpenAi::get_token_ids`],
@@ -101,7 +131,9 @@ impl ChatOpenAi {
         api_key: &SecretString,
         config: HttpConfig,
     ) -> Result<Self> {
-        Self::compatible(model, api_key, config, CHAT_OPENAI)
+        let mut model = Self::compatible(model, api_key, config, CHAT_OPENAI)?;
+        model.is_chat_openai = true;
+        Ok(model)
     }
 
     /// Creates a model for a compatible server that differs as `compat` says.
@@ -112,8 +144,11 @@ impl ChatOpenAi {
         config: HttpConfig,
         compat: Compatibility,
     ) -> Result<Self> {
+        let connection = Connection::of(&config);
         let http = client(compat.provider, api_key, config)?;
-        Ok(Self::from_parts(http, model.into(), compat, PATH.to_owned()))
+        let mut model = Self::from_parts(http, model.into(), compat, PATH.to_owned());
+        model.connection = Some(connection);
+        Ok(model)
     }
 
     /// Creates a model on a client the caller set up, for servers whose
@@ -157,7 +192,123 @@ impl ChatOpenAi {
             },
             tiktoken_model_name: None,
             custom_get_token_ids: None,
+            connection: None,
+            headers: Map::new(),
+            arguments: Map::new(),
+            is_chat_openai: false,
         }
+    }
+
+    /// Remembers the settings of the client for `llm_string`.
+    pub(crate) fn with_connection(mut self, config: &HttpConfig) -> Self {
+        self.connection = Some(Connection::of(config));
+        self
+    }
+
+    /// Records a constructor argument of the LangChain Python class, under
+    /// its field name, for [`llm_string`](ChatModel::llm_string) only: it
+    /// changes no request. Use it for what Python serializes but cannot be
+    /// told from the settings here, such as `max_retries` given as its
+    /// default, `stop` given as `[]`, or `openai_api_base` given as OpenAI's
+    /// own address. It wins over the model's other
+    /// settings.
+    #[must_use]
+    pub fn with_constructor_argument(mut self, name: impl Into<String>, value: Value) -> Self {
+        let name = name.into();
+        let name = if name == "max_retries" { EXPLICIT_RETRIES.to_owned() } else { name };
+        self.arguments.insert(name, value);
+        self
+    }
+
+    /// The constructor arguments of the model's LangChain Python class, for
+    /// the `llm_string` of integrations built on this model (see
+    /// [`crate::llm_string`]): `base_url`, `request_timeout` (in seconds),
+    /// `max_retries` and `default_headers` of the client, the body fields,
+    /// and `settings` (see [`ChatModel::llm_string`]). `None` for a client
+    /// made by the caller, or for settings no constructor takes.
+    pub fn constructor_arguments(&self, settings: &ChatRequest) -> Option<Arguments> {
+        let connection = self.connection.as_ref()?;
+        if !crate::llm_string::constructor_takes(settings) {
+            return None;
+        }
+        let mut out = Map::new();
+        out.insert("model_name".into(), self.model.clone().into());
+        out.insert("base_url".into(), connection.base_url.clone().into());
+        if let Some(timeout) = connection.timeout {
+            out.insert("request_timeout".into(), timeout.as_secs_f64().into());
+        }
+        out.insert("max_retries".into(), connection.max_retries.into());
+        if !self.headers.is_empty() {
+            out.insert("default_headers".into(), self.headers.clone().into());
+        }
+        out.extend(self.extra.iter().map(|(name, value)| (name.clone(), value.clone())));
+        let flags = [
+            ("use_responses_api", self.use_responses_api),
+            ("use_previous_response_id", self.use_previous_response_id.then_some(true)),
+            ("include_response_headers", self.include_response_headers.then_some(true)),
+        ];
+        out.extend(flags.into_iter().filter_map(|(name, v)| Some((name.to_owned(), v?.into()))));
+        if let Some(version) = &self.output_version {
+            out.insert("output_version".into(), version.clone().into());
+        }
+        if let Some(name) = &self.tiktoken_model_name {
+            out.insert("tiktoken_model_name".into(), name.clone().into());
+        }
+        out.extend(self.arguments.iter().map(|(name, value)| (name.clone(), value.clone())));
+        if let Some(Value::Object(options)) = settings.provider_options.get(self.compat.provider) {
+            let own = [crate::DEFER_LOADING, crate::SERVER_TOOLS, LEAVE_STRICT_UNSET];
+            if options.keys().any(|name| own.contains(&name.as_str())) {
+                return None;
+            }
+            out.extend(options.iter().map(|(name, value)| (name.clone(), value.clone())));
+        }
+        let set = [
+            (
+                "temperature",
+                settings.temperature.map(langchain_core::language_models::python_float),
+            ),
+            ("max_tokens", settings.max_tokens.map(Value::from)),
+            ("stop", (!settings.stop.is_empty()).then(|| Value::from(settings.stop.clone()))),
+            ("parallel_tool_calls", settings.parallel_tool_calls.map(Value::from)),
+            ("logprobs", settings.logprobs.map(Value::from)),
+            ("top_logprobs", settings.top_logprobs.map(Value::from)),
+            ("reasoning_effort", settings.reasoning_effort.clone().map(Value::from)),
+        ];
+        out.extend(set.into_iter().filter_map(|(name, v)| Some((name.to_owned(), v?))));
+        Some(Arguments::new(out))
+    }
+
+    /// `ChatOpenAI`'s `llm_string` in the environment `env`.
+    pub(crate) fn chat_openai_string(
+        &self,
+        call: &ChatRequest,
+        settings: &ChatRequest,
+        env: Env<'_>,
+    ) -> Option<String> {
+        let own_paths = self.path == PATH
+            && self.stream_path.is_none()
+            && self.responses_path == responses::path_for(PATH);
+        if !self.is_chat_openai || !own_paths {
+            return None;
+        }
+        let mut arguments = self
+            .constructor_arguments(settings)?
+            .organization_from_headers()
+            .organization_from_env(env)
+            .base_url("openai_api_base", BASE_URL, &["OPENAI_API_BASE"], None, env)?
+            .or_env("openai_proxy", "OPENAI_PROXY", env)
+            .base_chat_openai(&[], env)?;
+        if ["stream_usage", "openai_proxy", "openai_api_base"]
+            .iter()
+            .all(|name| arguments.get(name).is_none())
+            && env("OPENAI_BASE_URL").is_none()
+        {
+            arguments = arguments.set("stream_usage", true);
+        }
+        let model = arguments
+            .serialized(&["langchain", "chat_models", "openai"], "ChatOpenAI")
+            .secret("openai_api_key", API_KEY_VARIABLE);
+        Binding::BASE_OPENAI.serialized(model, call, self.compat.provider)
     }
 
     /// LangChain's `include_response_headers`: the HTTP headers of the reply
@@ -579,6 +730,7 @@ impl ChatOpenAi {
             return Err(Error::Config(format!("`{name}` is not a valid lowercase header name")));
         }
         self.http = self.http.with_header(name, value)?;
+        self.headers.insert(name.to_owned(), value.into());
         Ok(self)
     }
 
@@ -681,6 +833,13 @@ impl ChatModel for ChatOpenAi {
             style.json_schema = Some(StructuredOutputMethod::FunctionCalling);
         }
         style
+    }
+
+    /// `ChatOpenAI`'s; `None` for a model of another server, for output
+    /// schemas (whose Python form depends on how the schema was written),
+    /// and while the LangSmith gateway is on.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.chat_openai_string(call, settings, &process_env)
     }
 
     /// As [`Compatibility::media_types`] says.

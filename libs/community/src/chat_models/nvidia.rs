@@ -275,6 +275,23 @@ impl ChatNvidia {
         Ok(Self(model.0, Some(enabled)))
     }
 
+    /// `ChatNVIDIA`'s `llm_string`, which shows nothing of the model but the
+    /// bound thinking mode.
+    fn python_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        use langchain_openai::llm_string::{Binding, constructor_takes, finish_params};
+
+        if !constructor_takes(settings) {
+            return None;
+        }
+        let binding = Binding { choice_must_exist: true, choice_always: true, ..Binding::KEYWORDS };
+        let mut kwargs = binding.kwargs(call, PROVIDER)?;
+        if let Some(enabled) = self.1 {
+            kwargs.insert("thinking_mode".into(), enabled.into());
+        }
+        let llm_type = "chat-nvidia-ai-playground";
+        Some(finish_params(serde_json::Map::new(), llm_type, kwargs, &call.stop))
+    }
+
     /// The table's prefix, default `max_tokens`, and NVCF asset references.
     fn prepare<'a>(&self, request: &'a ChatRequest) -> Result<Cow<'a, ChatRequest>> {
         if model_info(self.0.model_name()).is_some_and(|i| i.model_type.contains("vlm")) {

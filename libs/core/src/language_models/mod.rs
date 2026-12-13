@@ -4,6 +4,7 @@ mod chat;
 mod defaults;
 mod fake;
 mod fake_chat;
+mod llm_string;
 mod llms;
 mod profile;
 mod request;
@@ -20,6 +21,7 @@ pub use fake_chat::{
     FakeListChatModel, FakeMessagesListChatModel, FakeResponseChatModel, GenericFakeChatModel,
     ParrotFakeChatModel,
 };
+pub use llm_string::{SerializedModel, params_llm_string, python_float};
 pub use llms::{BaseLlm, Generation, GenerationStream, Llm, LlmResult, LlmRunnable};
 pub use profile::{
     CacheDetails, CacheMechanism, CachePolicy, ModelProfile, ModelProfileRegistry, ProfileCache,

@@ -11,7 +11,7 @@ use langchain_google_genai::gemini::{
 use langchain_http::{HttpClient, HttpConfig, chunk_stream, decode_sse};
 use serde_json::{Map, Value};
 
-use crate::{GoogleCredentials, PROVIDER, Target, endpoint, profiles};
+use crate::{GoogleCredentials, PROVIDER, Target, endpoint, llm_string, profiles};
 
 /// The Cloud Storage JSON API.
 pub const STORAGE_URL: &str = "https://storage.googleapis.com/storage/v1";
@@ -62,6 +62,9 @@ pub struct ChatVertexAi {
     thinking_budget: Option<i64>,
     include_thoughts: Option<bool>,
     settings: GeminiSettings,
+    /// `generation_config` given to the model, which is never sent.
+    generation_config: Option<Map<String, Value>>,
+    arguments: llm_string::Arguments,
 }
 
 impl ChatVertexAi {
@@ -111,6 +114,8 @@ impl ChatVertexAi {
             thinking_budget: None,
             include_thoughts: None,
             settings: GeminiSettings::default(),
+            generation_config: None,
+            arguments: target.arguments,
         })
     }
 
@@ -188,7 +193,8 @@ impl ChatVertexAi {
         settings.validate()?;
         // LangChain's `_build_model_kwargs` moves an unknown constructor
         // argument to `model_kwargs`, which it never sends for this one.
-        if settings.generation_config.take().is_some() {
+        self.generation_config = settings.generation_config.take();
+        if self.generation_config.is_some() {
             tracing::warn!(
                 "WARNING! generation_config is not default parameter.\n                \
                  generation_config was transferred to model_kwargs.\n                Please \
@@ -284,6 +290,19 @@ impl ChatModel for ChatVertexAi {
         self.profile.clone().or_else(|| profiles::lookup(&self.model))
     }
 
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        let given = self.settings.for_request(settings, PROVIDER).ok()?;
+        self.settings.for_request(call, PROVIDER).ok()?;
+        let model = self.arguments.serialized(
+            &given,
+            settings,
+            self.generation_config.as_ref(),
+            self.thinking_budget,
+            self.include_thoughts,
+        )?;
+        Some(model.llm_string(llm_string::bound_kwargs(call)?, &call.stop))
+    }
+
     fn supports_native_structured_output(&self) -> bool {
         true
     }
@@ -296,6 +315,7 @@ impl ChatModel for ChatVertexAi {
             tool_choice: StructuredToolChoice::Named,
             json_mode: Some(StructuredOutputMethod::JsonSchema),
             json_schema: Some(StructuredOutputMethod::FunctionCalling),
+            dict_schema_as_given: true,
             ..StructuredOutputStyle::LANGCHAIN_CORE
         }
     }

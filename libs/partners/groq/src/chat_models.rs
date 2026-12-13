@@ -3,10 +3,35 @@
 use async_trait::async_trait;
 use langchain_core::language_models::ModelProfile;
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Result, SecretString};
+use langchain_openai::llm_string::{Binding, Env, SchemaFormat, Strict, process_env};
 use langchain_openai::{ChatOpenAi, HttpConfig};
 use serde_json::Value;
 
 use crate::{API_KEY_VARIABLE, BASE_URL, COMPAT, profiles};
+
+/// `ChatGroq`'s fields, without the API key and `model_kwargs`.
+const FIELDS: &[&str] = &[
+    "model_name",
+    "temperature",
+    "stop",
+    "reasoning_format",
+    "reasoning_effort",
+    "groq_api_base",
+    "groq_proxy",
+    "request_timeout",
+    "max_retries",
+    "streaming",
+    "n",
+    "max_tokens",
+    "service_tier",
+    "default_headers",
+    "default_query",
+    "output_version",
+];
+
+/// How `ChatGroq` binds the keyword arguments of a call.
+const BINDING: Binding =
+    Binding { strict: Strict::Dropped, schema: SchemaFormat::Named, ..Binding::KEYWORDS };
 
 /// How reasoning models other than GPT-OSS return their reasoning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +111,34 @@ impl ChatGroq {
         self.with_body_field("reasoning_effort", effort.into())
     }
 
+    /// See [`ChatOpenAi::with_constructor_argument`].
+    #[must_use]
+    pub fn with_constructor_argument(self, name: impl Into<String>, value: Value) -> Self {
+        Self(self.0.with_constructor_argument(name, value))
+    }
+
+    /// `llm_string` in the environment `env`.
+    fn string(&self, call: &ChatRequest, settings: &ChatRequest, env: Env<'_>) -> Option<String> {
+        let mut arguments = self
+            .0
+            .constructor_arguments(settings)?
+            .base_url("groq_api_base", BASE_URL, &["GROQ_API_BASE"], None, env)?
+            .or_env("groq_proxy", "GROQ_PROXY", env)
+            .or_env("output_version", "LC_OUTPUT_VERSION", env)
+            .or("temperature", 0.7)
+            .or("n", 1)
+            .or("service_tier", "on_demand")
+            .declare(FIELDS);
+        // `validate_environment`
+        if arguments.get("temperature").and_then(Value::as_f64) == Some(0.0) {
+            arguments = arguments.set("temperature", 1e-8);
+        }
+        let model = arguments
+            .serialized(&["langchain_groq", "chat_models"], "ChatGroq")
+            .secret("groq_api_key", API_KEY_VARIABLE);
+        BINDING.serialized(model, call, COMPAT.provider)
+    }
+
     /// See [`ChatOpenAi::with_body_field`].
     pub fn with_body_field(self, name: impl Into<String>, value: Value) -> Result<Self> {
         self.0.with_body_field(name, value).map(Self)
@@ -119,6 +172,14 @@ impl ChatModel for ChatGroq {
         let mut style = self.0.structured_output_style(request);
         style.strict_true_ignored = !STRICT_STRUCTURED_OUTPUT_MODELS.contains(&self.0.model_name());
         style
+    }
+
+    /// `ChatGroq`'s; `None` for a schema without a title or description, for
+    /// an explicit `strict` on the one tool that must be called (Python drops
+    /// it, unless it belongs to the schema), and while the LangSmith gateway
+    /// is on.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.string(call, settings, &process_env)
     }
 
     fn supports_media(&self, media_type: &str) -> bool {

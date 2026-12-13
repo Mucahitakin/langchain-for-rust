@@ -123,6 +123,10 @@ impl<M: ChatModel + ?Sized> ChatModel for WithDefaults<M> {
         self.inner.structured_output_style(&self.request(request))
     }
 
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.inner.llm_string(call, &settings.clone().with_defaults(&self.defaults))
+    }
+
     fn supports_media(&self, media_type: &str) -> bool {
         self.inner.supports_media(media_type)
     }

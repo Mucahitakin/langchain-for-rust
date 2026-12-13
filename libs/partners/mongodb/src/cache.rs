@@ -10,14 +10,13 @@
 //! Python's entries (and legacy `Generation` dicts) are read back.
 //!
 //! The model string is [`CacheKey::model`] unless set with
-//! `with_llm_string`. Python's `llm_string` is
-//! `json.dumps(model.to_json(), sort_keys=True) + "---" +
-//! str(sorted({**kwargs, "stop": stop}.items()))`: the Python class path of
-//! the chat model, the values of its fields (Python's names, secrets as
-//! references) and the call's keyword arguments in Python's `repr` (tools
-//! as the provider formats them). Models here do not build that text, so
-//! to share entries with a Python process, pass the string Python's
-//! `model._get_llm_string()` returns.
+//! `with_llm_string`. With `langchain_core::Cached` that is the model's
+//! [`llm_string`](langchain_core::ChatModel::llm_string), the text of
+//! Python's `model._get_llm_string()`, so a Python process with the same
+//! model shares the entries. Models without a Python class, and
+//! configurations whose string cannot be built here, are named by provider
+//! and model instead; to share their entries, pass Python's string with
+//! `with_llm_string`.
 
 use std::fmt;
 use std::sync::Arc;
@@ -130,8 +129,8 @@ impl MongoDBCache {
     }
 
     /// Uses this `llm_string` for each key instead of [`CacheKey::model`],
-    /// e.g. the one Python's `model._get_llm_string()` returns, to share
-    /// entries with Python.
+    /// for models that have no
+    /// [`llm_string`](langchain_core::ChatModel::llm_string) of their own.
     #[must_use]
     pub fn with_llm_string(mut self, llm_string: LlmString) -> Self {
         self.llm_string = Some(llm_string);
@@ -253,8 +252,8 @@ impl MongoDBAtlasSemanticCache {
     }
 
     /// Uses this `llm_string` for each key instead of [`CacheKey::model`],
-    /// e.g. the one Python's `model._get_llm_string()` returns, to share
-    /// entries with Python.
+    /// for models that have no
+    /// [`llm_string`](langchain_core::ChatModel::llm_string) of their own.
     #[must_use]
     pub fn with_llm_string(mut self, llm_string: LlmString) -> Self {
         self.llm_string = Some(llm_string);
@@ -344,6 +343,19 @@ impl MongoDBAtlasSemanticCache {
         pipeline
     }
 
+    /// The document of an entry.
+    async fn record(&self, key: &CacheKey, reply: &AiMessage) -> Result<BsonDocument> {
+        let prompt = cache_prompt_of(key)?;
+        let vector = self.embeddings.embed_query(&prompt).await?;
+        let vector: Vec<Bson> = vector.iter().map(|x| Bson::Double(f64::from(*x))).collect();
+        Ok(doc! {
+            Self::TEXT_KEY: prompt,
+            Self::EMBEDDING_KEY: vector,
+            Self::LLM: llm_string(self.llm_string.as_ref(), key),
+            Self::RETURN_VAL: dumps_generations(reply),
+        })
+    }
+
     /// Deletes the entries that match `filter`, Python's `clear(**kwargs)`.
     ///
     /// # Errors
@@ -368,15 +380,7 @@ impl ChatCache for MongoDBAtlasSemanticCache {
     }
 
     async fn update(&self, key: &CacheKey, reply: &AiMessage) -> Result<()> {
-        let prompt = cache_prompt_of(key)?;
-        let vector = self.embeddings.embed_query(&prompt).await?;
-        let vector: Vec<Bson> = vector.iter().map(|x| Bson::Double(f64::from(*x))).collect();
-        let record = doc! {
-            Self::TEXT_KEY: prompt,
-            Self::EMBEDDING_KEY: vector,
-            Self::LLM: llm_string(self.llm_string.as_ref(), key),
-            Self::RETURN_VAL: dumps_generations(reply),
-        };
+        let record = self.record(key, reply).await?;
         self.collection.insert_one(record).await.map_err(|e| self.error(e))?;
         let Some(timeout) = self.wait_until_ready.filter(|w| !w.is_zero()) else { return Ok(()) };
         // Python's `_wait_until(is_indexed, ...)`.
@@ -395,5 +399,75 @@ impl ChatCache for MongoDBAtlasSemanticCache {
 
     async fn clear(&self) -> Result<()> {
         self.clear_matching(BsonDocument::new()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use langchain_core::language_models::{params_llm_string, python_float};
+    use langchain_core::testing::HashEmbeddings;
+    use langchain_core::{Cached, ChatModel, ChatRequest, Message};
+
+    use super::*;
+
+    /// A model with the `llm_string` of a Python chat model.
+    struct Python;
+
+    #[async_trait]
+    impl ChatModel for Python {
+        fn provider(&self) -> &str {
+            "fake"
+        }
+
+        fn model_name(&self) -> &str {
+            "m"
+        }
+
+        fn llm_string(&self, call: &ChatRequest, _settings: &ChatRequest) -> Option<String> {
+            let params = [("_type".to_owned(), "chat-ollama".into())].into_iter().collect();
+            let mut kwargs = serde_json::Map::new();
+            if let Some(temperature) = call.temperature {
+                kwargs.insert("temperature".into(), python_float(temperature));
+            }
+            Some(params_llm_string(params, kwargs, &call.stop))
+        }
+
+        async fn generate(&self, _request: &ChatRequest) -> Result<AiMessage> {
+            Ok(AiMessage::new("hello"))
+        }
+    }
+
+    const LLM: &str = "[('_type', 'chat-ollama'), ('stop', None), ('temperature', 0.5)]";
+    const PROMPT: &str = concat!(
+        r#"[{"lc": 1, "type": "constructor", "id": ["langchain", "schema", "messages", "#,
+        r#""HumanMessage"], "kwargs": {"content": "hi", "type": "human"}}]"#
+    );
+
+    #[tokio::test]
+    async fn entries_of_a_cached_model_are_python_s() {
+        // Connects only when used.
+        let client = Client::with_uri_str("mongodb://127.0.0.1:1").await.unwrap();
+        let collection = client.database("d").collection("c");
+        let exact =
+            MongoDBCache { collection: collection.clone(), llm_string: None, secrets: Vec::new() };
+        let model = Cached::new(Python, Arc::new(exact.clone()));
+        let request = ChatRequest::new(vec![Message::human("hi")]).with_temperature(0.5);
+        let key = model.key(&request);
+        assert_eq!(exact.keys(&key).unwrap(), doc! {"prompt": PROMPT, "llm": LLM});
+
+        let semantic = MongoDBAtlasSemanticCache::new(collection, Arc::new(HashEmbeddings::new(2)));
+        let reply = AiMessage::new("hello");
+        let mut record = semantic.record(&key, &reply).await.unwrap();
+        assert!(record.remove("embedding").is_some());
+        assert_eq!(
+            record,
+            doc! {"text": PROMPT, "llm_string": LLM, "return_val": dumps_generations(&reply)}
+        );
+
+        // The override still wins.
+        let exact = exact.with_llm_string(Arc::new(|_| "mine".into()));
+        assert_eq!(exact.keys(&key).unwrap(), doc! {"prompt": PROMPT, "llm": "mine"});
     }
 }

@@ -1,6 +1,7 @@
 //! Chat API.
 
 mod literal;
+mod llm_string;
 mod request;
 mod response;
 
@@ -217,6 +218,12 @@ impl ChatModel for ChatOllama {
         PROVIDER
     }
 
+    /// Python's string names no model and no setting of it, so a cache
+    /// answers for every `ChatOllama`, as in Python.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        llm_string::python_llm_string(call, settings)
+    }
+
     /// `ChatOllama.with_structured_output`: JSON schema by default (the
     /// `format` field), function calling with the schema's tool named (which
     /// Ollama does not force), JSON mode as `format="json"`; `strict` dropped.
@@ -226,6 +233,7 @@ impl ChatModel for ChatOllama {
             tool_choice: StructuredToolChoice::Named,
             json_mode: Some(StructuredOutputMethod::JsonMode),
             json_schema: Some(StructuredOutputMethod::JsonSchema),
+            dict_schema_as_given: true,
             ..StructuredOutputStyle::LANGCHAIN_CORE
         }
     }

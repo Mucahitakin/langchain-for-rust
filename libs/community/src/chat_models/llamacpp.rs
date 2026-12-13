@@ -69,6 +69,16 @@ openai_chat_model! {
 delegate_chat_model!(ChatLlamaCpp);
 
 impl ChatLlamaCpp {
+    /// None: LangChain's `ChatLlamaCpp` loads a model file in its own
+    /// process and has no server to name.
+    fn python_string(
+        &self,
+        _call: &langchain_core::ChatRequest,
+        _settings: &langchain_core::ChatRequest,
+    ) -> Option<String> {
+        None
+    }
+
     /// Creates a model for a server at [`DEFAULT_BASE_URL`] without a key.
     pub fn new(model: impl Into<String>) -> Result<Self> {
         Self::with_config(model, None, HttpConfig::new(DEFAULT_BASE_URL))

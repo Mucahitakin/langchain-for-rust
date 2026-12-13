@@ -289,6 +289,16 @@ fn query(api_version: Option<&str>) -> Result<String> {
 }
 
 impl AzureAiOpenAiApiChatModel {
+    /// None: `AzureAIOpenAIApiChatModel` serializes its `credential`, the
+    /// key itself or an object without a stable form.
+    fn python_string(
+        &self,
+        _call: &langchain_core::ChatRequest,
+        _settings: &langchain_core::ChatRequest,
+    ) -> Option<String> {
+        None
+    }
+
     /// The deployment `model` (else `AZURE_OPENAI_DEPLOYMENT_NAME`) at
     /// `endpoint` (see [`resolve_endpoint`]) with an API key.
     pub fn new(

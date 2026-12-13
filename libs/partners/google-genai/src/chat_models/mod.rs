@@ -1,5 +1,6 @@
 //! `generateContent`.
 
+mod llm_string;
 pub(crate) mod request;
 pub(crate) mod response;
 pub(crate) mod settings;
@@ -65,6 +66,15 @@ fn serving_model(model: &str) -> &str {
         .map_or(model, |(_, served)| *served)
 }
 
+/// LangChain's `_is_gemini_3_or_later`: the name has `gemini-` and a major
+/// version of 3 or more.
+fn is_gemini_3_or_later(model: &str) -> bool {
+    normalize_model_name(model).split("gemini-").skip(1).any(|rest| {
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        rest[..digits].trim_start_matches('0').parse::<u64>().map_or(digits > 19, |n| n >= 3)
+    })
+}
+
 /// LangChain's `_uses_fixed_sampling_and_disallows_prefill`: the normalized
 /// name, without a `-NNN` version suffix, is in
 /// [`FIXED_SAMPLING_AND_NO_PREFILL_MODELS`].
@@ -127,6 +137,9 @@ pub struct ChatGoogleGenerativeAi {
     profile: Option<ModelProfile>,
     thinking: Thinking,
     settings: GeminiSettings,
+    /// `generation_config` given to the model, which is never sent.
+    generation_config: Option<Map<String, Value>>,
+    client: llm_string::ClientFields,
 }
 
 impl ChatGoogleGenerativeAi {
@@ -146,12 +159,15 @@ impl ChatGoogleGenerativeAi {
         api_key: &SecretString,
         config: HttpConfig,
     ) -> Result<Self> {
+        let model = model.into();
         Ok(Self {
+            client: llm_string::ClientFields::new(&model, &config),
             http: client(api_key, config)?,
             model: model_name(model)?,
             profile: None,
             thinking: Thinking::default(),
             settings: GeminiSettings::default(),
+            generation_config: None,
         })
     }
 
@@ -203,7 +219,8 @@ impl ChatGoogleGenerativeAi {
         settings.validate()?;
         // LangChain's `_build_model_kwargs` moves an unknown constructor
         // argument to `model_kwargs`, which it never sends for this one.
-        if settings.generation_config.take().is_some() {
+        self.generation_config = settings.generation_config.take();
+        if self.generation_config.is_some() {
             tracing::warn!(
                 "WARNING! generation_config is not default parameter.\n                \
                  generation_config was transferred to model_kwargs.\n                Please \
@@ -326,6 +343,10 @@ impl ChatModel for ChatGoogleGenerativeAi {
         self.profile.clone().or_else(|| profiles::lookup(&self.model))
     }
 
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.python_llm_string(call, settings)
+    }
+
     fn supports_native_structured_output(&self) -> bool {
         true
     }
@@ -345,6 +366,7 @@ impl ChatModel for ChatGoogleGenerativeAi {
             },
             json_mode: Some(StructuredOutputMethod::JsonSchema),
             json_schema: Some(StructuredOutputMethod::JsonSchema),
+            dict_schema_as_given: true,
             ..StructuredOutputStyle::LANGCHAIN_CORE
         }
     }
@@ -411,6 +433,10 @@ mod tests {
         assert_eq!(normalize_model_name("EU.Gemini-2.5-Flash"), "gemini-2.5-flash");
         assert_eq!(normalize_model_name("x.gemini-2.5-flash"), "x.gemini-2.5-flash");
         assert_eq!(normalize_model_name("projects/p/models/gemini-3.6-flash"), "gemini-3.6-flash");
+        assert!(is_gemini_3_or_later("models/gemini-3.5-flash"));
+        assert!(is_gemini_3_or_later(serving_model("gemini-2.5-pro")));
+        assert!(!is_gemini_3_or_later("gemini-2.5-flash-lite"));
+        assert!(!is_gemini_3_or_later("gemini-flash-latest"));
         assert!(uses_fixed_sampling_and_disallows_prefill("gemini-3.6-flash-001"));
         assert!(uses_fixed_sampling_and_disallows_prefill("us.gemini-4-neon"));
         assert!(!uses_fixed_sampling_and_disallows_prefill("gemini-3.5-flash"));

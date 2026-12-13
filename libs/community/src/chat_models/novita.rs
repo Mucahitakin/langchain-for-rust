@@ -50,6 +50,15 @@ openai_chat_model! {
 delegate_chat_model!(ChatNovitaAi);
 
 impl ChatNovitaAi {
+    /// None: LangChain Python has no Novita class.
+    fn python_string(
+        &self,
+        _call: &langchain_core::ChatRequest,
+        _settings: &langchain_core::ChatRequest,
+    ) -> Option<String> {
+        None
+    }
+
     /// Creates a model with default settings.
     pub fn new(model: impl Into<String>, api_key: &SecretString) -> Result<Self> {
         Self::with_config(model, api_key, HttpConfig::new(BASE_URL))

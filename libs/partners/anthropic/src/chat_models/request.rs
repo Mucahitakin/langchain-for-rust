@@ -7,6 +7,7 @@ use langchain_core::language_models::{
 };
 use langchain_core::messages::{DataContent, PlainTextContent, ServerToolCall, ServerToolStatus};
 use langchain_core::tools::ToolDefinition;
+use langchain_core::utils::OutputSchema;
 use langchain_core::utils::python::{repr_str, repr_str_list, truthy};
 use langchain_core::{ContentBlock, Error, Message, Result};
 use serde::Serialize;
@@ -76,7 +77,7 @@ pub enum ThinkingDisplay {
 
 impl Thinking {
     /// The `thinking` request field.
-    fn to_value(self) -> Value {
+    pub(super) fn to_value(self) -> Value {
         match self {
             Self::Enabled { budget_tokens } => {
                 json!({"type": "enabled", "budget_tokens": budget_tokens})
@@ -199,12 +200,6 @@ pub(super) struct WireRequest<'a> {
 }
 
 #[derive(Serialize)]
-struct Format {
-    r#type: &'static str,
-    schema: Value,
-}
-
-#[derive(Serialize)]
 #[serde(untagged)]
 enum System<'a> {
     Text(Cow<'a, str>),
@@ -246,7 +241,7 @@ struct WireTool<'a> {
 
 /// Keys of a tool's extras sent with its definition, as LangChain's
 /// `convert_to_anthropic_tool` does.
-const TOOL_EXTRAS: &[&str] = &[
+pub(super) const TOOL_EXTRAS: &[&str] = &[
     "allowed_callers",
     "cache_control",
     "defer_loading",
@@ -256,7 +251,7 @@ const TOOL_EXTRAS: &[&str] = &[
 
 /// Key of a tool's extras that holds a complete tool definition, sent instead
 /// of the tool's own one, as in LangChain.
-const PROVIDER_TOOL_DEFINITION: &str = "provider_tool_definition";
+pub(super) const PROVIDER_TOOL_DEFINITION: &str = "provider_tool_definition";
 
 /// Provider options this crate understands; see the crate documentation.
 struct ProviderOptions<'a> {
@@ -451,7 +446,8 @@ impl<'a> WireRequest<'a> {
             }
             (system, _) => system,
         };
-        let (client_tools, server_tools) = drop_root_composition_tools(request, options, &extra)?;
+        let (client_tools, server_tools) =
+            drop_root_composition_tools(request, options, extra.server_tools)?;
         // Deferred tools are not in the prompt, so the breakpoint goes on the
         // last tool that is.
         let last_tool =
@@ -503,13 +499,7 @@ impl<'a> WireRequest<'a> {
             .cache_control
             .cloned()
             .or_else(|| options.prompt_caching.then(|| json!({"type": "ephemeral"})));
-        // LangChain's `_convert_to_anthropic_output_config_format`.
-        let format = request
-            .output_schema
-            .as_ref()
-            .map(|s| transform_schema(&s.schema))
-            .transpose()?
-            .map(|schema| Format { r#type: "json_schema", schema });
+        let format = request.output_schema.as_ref().map(output_format).transpose()?;
         // LangChain's precedence: the call's `output_config` over the effort
         // over the model's `output_config`; the format last.
         let mut output_config = options.output_config.clone().unwrap_or_default();
@@ -523,10 +513,7 @@ impl<'a> WireRequest<'a> {
             output_config.extend(call.clone());
         }
         if let Some(format) = format {
-            output_config.insert(
-                "format".into(),
-                serde_json::to_value(format).map_err(|e| Error::Parse(e.to_string()))?,
-            );
+            output_config.insert("format".into(), format);
         }
         let container = container(request, options, &extra);
         if container.as_ref().and_then(|c| c.get("skills")).is_some_and(truthy)
@@ -576,6 +563,16 @@ impl<'a> WireRequest<'a> {
             parallel_tool_calls: request.parallel_tool_calls.filter(|_| options.vertex),
         })
     }
+}
+
+/// LangChain's `_convert_to_anthropic_output_config_format`.
+pub(super) fn output_format(schema: &OutputSchema) -> Result<Value> {
+    Ok(json!({"type": "json_schema", "schema": transform_schema(&schema.schema)?}))
+}
+
+/// The server tools of a request's provider options.
+pub(super) fn server_tools(request: &ChatRequest) -> Result<&[Value]> {
+    Ok(ProviderOptions::of(request)?.server_tools)
 }
 
 /// Beta features tools of these types need, LangChain's `_TOOL_TYPE_TO_BETA`.
@@ -735,10 +732,10 @@ fn has_root_composition(input_schema: Option<&Value>) -> bool {
 /// `ChatAnthropic.bind_tools` makes after it: dropping every tool, or a tool
 /// that `tool_choice` forces (or any tool with `tool_choice="any"`), is an
 /// error, unless thinking discards the forced choice anyway.
-fn drop_root_composition_tools<'a>(
+pub(super) fn drop_root_composition_tools<'a>(
     request: &'a ChatRequest,
     options: &Options,
-    extra: &ProviderOptions<'a>,
+    server_tools: &'a [Value],
 ) -> Result<(Vec<&'a ToolDefinition>, Vec<&'a Value>)> {
     let mut dropped: Vec<String> = Vec::new();
     let client: Vec<&ToolDefinition> = request
@@ -760,8 +757,7 @@ fn drop_root_composition_tools<'a>(
             !drop
         })
         .collect();
-    let server: Vec<&Value> = extra
-        .server_tools
+    let server: Vec<&Value> = server_tools
         .iter()
         .filter(|tool| {
             let drop = has_root_composition(tool.get("input_schema"));
@@ -771,7 +767,7 @@ fn drop_root_composition_tools<'a>(
             !drop
         })
         .collect();
-    let total = request.tools.len() + extra.server_tools.len();
+    let total = request.tools.len() + server_tools.len();
     if total == client.len() + server.len() {
         return Ok((client, server));
     }
@@ -915,7 +911,7 @@ fn sampling(
 /// dropped when thinking is on (the API rejects it), and
 /// `parallel_tool_calls` becomes `disable_parallel_tool_use`, on an `auto`
 /// choice when there is none.
-fn wire_tool_choice(request: &ChatRequest, options: &Options) -> Option<Value> {
+pub(super) fn wire_tool_choice(request: &ChatRequest, options: &Options) -> Option<Value> {
     let mut choice = request.tool_choice.as_ref().and_then(tool_choice);
     let forced = choice
         .as_ref()

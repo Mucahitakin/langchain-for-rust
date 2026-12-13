@@ -1,7 +1,7 @@
 //! Reading a pipeline's `config.cfg` (the `confection`/thinc config format):
 //! `[dotted.section]` headers, `key = value` lines whose values are JSON
 //! (bare words are strings), indented continuation lines, `#`/`;` comment
-//! lines and `${section.key}` references. A value that is a single
+//! lines and `${section.key}` or `${section:key}` references. A value that is a single
 //! reference takes the referenced value; references inside a longer value
 //! are substituted as text.
 
@@ -77,7 +77,8 @@ fn ensure_section<'a>(root: &'a mut Value, section: &str) -> Result<&'a mut Map<
 
 fn lookup(reference: &str, raw: &[(String, String, String)], depth: usize) -> Result<Value> {
     let (section, key) = reference
-        .rsplit_once('.')
+        .split_once(':')
+        .or_else(|| reference.rsplit_once('.'))
         .ok_or_else(|| config_error(format!("config: bad reference ${{{reference}}}")))?;
     let value = raw
         .iter()
@@ -113,4 +114,21 @@ fn resolve(value: &str, raw: &[(String, String, String)], depth: usize) -> Resul
     }
     text.push_str(rest);
     Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn references_take_both_notations() {
+        let config =
+            "[a.b]\nwidth = 96\n[c]\nx = ${a.b:width}\ny = ${a.b.width}\nz = w${a.b:width}";
+        assert_eq!(parse(config).unwrap()["c"], json!({"x": 96, "y": 96, "z": "w96"}));
+        assert!(parse("[c]\nx = ${a:b}").is_err());
+    }
 }

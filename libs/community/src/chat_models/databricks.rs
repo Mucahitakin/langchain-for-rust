@@ -29,6 +29,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use langchain_core::language_models::{
     StructuredOutputMethod, StructuredOutputStyle, StructuredToolChoice, ToolChoice,
+    params_llm_string,
 };
 use langchain_core::messages::{
     AiMessageChunk, ContentDelta, InputTokenDetails, OutputTokenDetails, ReasoningContent,
@@ -281,8 +282,13 @@ impl ChatDatabricks {
         if request.json_mode {
             kwargs.insert("response_format".into(), json!({"type": "json_object"}));
         } else if let Some(schema) = &request.output_schema {
-            // `convert_to_openai_function(schema, strict=True)`.
+            // `convert_to_openai_function(schema, strict=True)`, whose
+            // parameters have no title or description.
             let mut parameters = schema.schema.clone();
+            if let Value::Object(parameters) = &mut parameters {
+                parameters.shift_remove("title");
+                parameters.shift_remove("description");
+            }
             langchain_core::language_models::set_additional_properties_false(&mut parameters);
             let mut format = Map::new();
             format.insert("name".into(), schema.name.clone().into());
@@ -291,14 +297,60 @@ impl ChatDatabricks {
             }) {
                 format.insert("description".into(), description.into());
             }
-            format.insert("schema".into(), parameters);
             format.insert("strict".into(), true.into());
+            format.insert("schema".into(), parameters);
             kwargs.insert(
                 "response_format".into(),
                 json!({"type": "json_schema", "json_schema": format}),
             );
         }
         Ok((kwargs, custom_inputs, stream_usage))
+    }
+
+    /// `_get_llm_string`. The class is not serializable; its `stop` is lost
+    /// to the call's, also when the call has none.
+    fn python_llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        // Fields `ChatDatabricks` has no argument for.
+        let unsupported = |request: &ChatRequest| {
+            request.logprobs.is_some()
+                || request.top_logprobs.is_some()
+                || request.reasoning_effort.is_some()
+                || request.parallel_tool_calls.is_some()
+                || request.strict.is_some()
+                || !request.tool_extras.is_empty()
+        };
+        let given = |request: &ChatRequest| {
+            request.provider_options.get(PROVIDER).filter(|options| !options.is_null()).cloned()
+        };
+        if unsupported(call)
+            || unsupported(settings)
+            || given(settings).is_some()
+            || (call.tools.is_empty() && call.tool_choice.is_some())
+            // Python binds an agent's schema another way.
+            || (!call.tools.is_empty() && call.output_schema.is_some())
+        {
+            return None;
+        }
+        let (mut kwargs, _, _) = self.kwargs(call).ok()?;
+        if let Some(Value::Object(options)) = given(call) {
+            for key in ["custom_inputs", "stream_usage"] {
+                if let Some(value) = options.get(key) {
+                    kwargs.insert(key.into(), value.clone());
+                }
+            }
+        }
+        let mut params = Map::new();
+        params.insert("model".into(), self.endpoint.as_str().into());
+        if let Some(temperature) = self.temperature.or(settings.temperature) {
+            params.insert("temperature".into(), f32_value(temperature));
+        }
+        params.insert("n".into(), self.n.into());
+        if let Some(max_tokens) = self.max_tokens.or(settings.max_tokens) {
+            params.insert("max_tokens".into(), max_tokens.into());
+        }
+        params.insert("extra_params".into(), Value::Object(self.extra_params.clone()));
+        params.insert("_type".into(), "chat-databricks".into());
+        Some(params_llm_string(params, kwargs, &call.stop))
     }
 
     /// `_prepare_inputs`.
@@ -1004,6 +1056,10 @@ impl ChatModel for ChatDatabricks {
 
     fn model_name(&self) -> &str {
         &self.endpoint
+    }
+
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.python_llm_string(call, settings)
     }
 
     fn structured_output_style(&self, _request: &ChatRequest) -> StructuredOutputStyle {

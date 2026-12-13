@@ -1,5 +1,6 @@
 //! Chat API v2.
 
+mod llm_string;
 mod request;
 mod response;
 mod stream;
@@ -99,6 +100,10 @@ impl ChatModel for ChatCohere {
         &self.model
     }
 
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.python_llm_string(call, settings)
+    }
+
     fn supports_native_structured_output(&self) -> bool {
         true
     }
@@ -112,6 +117,7 @@ impl ChatModel for ChatCohere {
             tool_choice: StructuredToolChoice::Auto,
             json_mode: Some(StructuredOutputMethod::JsonMode),
             json_schema: Some(StructuredOutputMethod::JsonSchema),
+            dict_schema_as_given: true,
             ..StructuredOutputStyle::LANGCHAIN_CORE
         }
     }

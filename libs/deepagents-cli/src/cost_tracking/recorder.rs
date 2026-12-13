@@ -380,6 +380,10 @@ impl ChatModel for RecordingChatModel {
         self.inner.structured_output_style(request)
     }
 
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.inner.llm_string(call, settings)
+    }
+
     fn supports_media(&self, media_type: &str) -> bool {
         self.inner.supports_media(media_type)
     }
@@ -436,6 +440,10 @@ impl ChatModel for SummarizationModel {
 
     fn structured_output_style(&self, request: &ChatRequest) -> StructuredOutputStyle {
         self.inner.structured_output_style(request)
+    }
+
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.inner.llm_string(call, settings)
     }
 
     fn supports_media(&self, media_type: &str) -> bool {

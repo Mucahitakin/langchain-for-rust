@@ -14,7 +14,9 @@
 //! `reasoning_content`, and `with_structured_output` is `BaseChatModel`'s
 //! (function calling).
 
-use langchain_core::{Result, SecretString};
+use langchain_core::language_models::ToolChoice;
+use langchain_core::{ChatRequest, Result, SecretString};
+use langchain_openai::llm_string::Binding;
 use langchain_openai::{ChatOpenAi, Compatibility, HttpConfig};
 
 use crate::compat::{delegate_chat_model, openai_chat_model};
@@ -41,7 +43,43 @@ openai_chat_model! {
 
 delegate_chat_model!(ChatLiteLLM);
 
+/// `ChatLiteLLM`'s `_identifying_params`.
+const FIELDS: &[&str] = &[
+    "model",
+    "temperature",
+    "top_p",
+    "top_k",
+    "n",
+    "num_ctx",
+    "use_responses_api",
+    "use_previous_response_id",
+    "max_tokens",
+];
+
 impl ChatLiteLLM {
+    /// `ChatLiteLLM`'s `llm_string`. `None` for a Claude model that must call
+    /// a tool: `litellm`'s model table may turn that into `auto`.
+    fn python_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        let forced = matches!(
+            call.tool_choice,
+            Some(ToolChoice::Any | ToolChoice::Required | ToolChoice::Tool(_))
+        );
+        let model = langchain_core::ChatModel::model_name(&self.0);
+        if forced && model.to_lowercase().contains("claude") {
+            return None;
+        }
+        let binding = Binding { choice_must_exist: true, choice_always: true, ..Binding::KEYWORDS };
+        let arguments = self
+            .0
+            .constructor_arguments(settings)?
+            .rename("model_name", "model")
+            .or("use_previous_response_id", false)
+            .declare(FIELDS);
+        let params =
+            FIELDS.iter().map(|name| ((*name).to_owned(), arguments.value(name))).collect();
+        binding.params(params, "litellm-chat", call, COMPAT.provider)
+    }
+
     /// Creates a model on the proxy at `LITELLM_API_BASE`, or at
     /// `http://localhost:4000`.
     pub fn new(model: impl Into<String>, api_key: &SecretString) -> Result<Self> {

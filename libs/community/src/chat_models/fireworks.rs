@@ -30,6 +30,7 @@ use std::future::Future;
 use async_trait::async_trait;
 use langchain_core::language_models::{ModelProfile, ModelProfileRegistry};
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Result, SecretString};
+use langchain_openai::llm_string::{Arguments, Binding, Choice, SchemaFormat, Strict, process_env};
 use langchain_openai::{ChatOpenAi, Compatibility, HttpConfig};
 
 use crate::compat::openai_chat_model;
@@ -57,6 +58,32 @@ pub(crate) const COMPAT: Compatibility = Compatibility {
     // Its LangChain integration sends no refusal content parts.
     refusal_parts: false,
     ..Compatibility::openai()
+};
+
+/// `ChatFireworks`' fields, without the API key and `model_kwargs`.
+const FIELDS: &[&str] = &[
+    "model_name",
+    "temperature",
+    "stop",
+    "fireworks_api_base",
+    "request_timeout",
+    "streaming",
+    "stream_usage",
+    "n",
+    "max_tokens",
+    "max_retries",
+    "service_tier",
+    "reasoning_effort",
+    "output_version",
+];
+
+/// How `ChatFireworks` binds the keyword arguments of a call.
+const BINDING: Binding = Binding {
+    choice: Choice::Keywords(&["auto", "any", "none"]),
+    any_is_required: false,
+    strict: Strict::InTools,
+    schema: SchemaFormat::JsonObject,
+    ..Binding::KEYWORDS
 };
 
 openai_chat_model! {
@@ -137,6 +164,33 @@ impl ChatModel for ChatFireworks {
 
     fn supports_media(&self, media_type: &str) -> bool {
         self.0.supports_media(media_type)
+    }
+
+    /// `ChatFireworks`'; `None` with default headers (which Python's has
+    /// not), for a schema without a title or description, for `strict` on the
+    /// one tool that must be called (whose form depends on where it came
+    /// from), and while the LangSmith gateway is on.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        let arguments: Arguments = self.0.constructor_arguments(settings)?;
+        if arguments.get("default_headers").is_some() {
+            return None;
+        }
+        let mut arguments = arguments
+            .base_url("fireworks_api_base", BASE_URL, &["FIREWORKS_API_BASE"], None, &process_env)?
+            .or_env("output_version", "LC_OUTPUT_VERSION", &process_env)
+            .or("stream_usage", true)
+            .or("n", 1);
+        // `_set_default_max_tokens`
+        if arguments.get("max_tokens").is_none()
+            && let Some(tokens) = self.0.profile().and_then(|p| p.max_output_tokens)
+        {
+            arguments = arguments.set("max_tokens", tokens);
+        }
+        let model = arguments
+            .declare(FIELDS)
+            .serialized(&["langchain", "chat_models", "fireworks"], "ChatFireworks")
+            .secret("fireworks_api_key", API_KEY_VARIABLE);
+        BINDING.serialized(model, call, COMPAT.provider)
     }
 
     async fn generate(&self, request: &ChatRequest) -> Result<AiMessage> {

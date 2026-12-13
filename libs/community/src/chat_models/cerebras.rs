@@ -19,6 +19,7 @@
 use std::borrow::Cow;
 
 use langchain_core::{AiMessage, ChatRequest, ContentBlock, Result, SecretString};
+use langchain_openai::llm_string::{Binding, process_env};
 use langchain_openai::{ChatOpenAi, Compatibility, HttpConfig};
 use serde_json::{Value, json};
 
@@ -110,6 +111,24 @@ impl ChatCerebras {
     /// `reasoning_effort`: `low`, `medium` or `high`.
     pub fn with_reasoning_effort(self, effort: &str) -> Result<Self> {
         self.with_body_field("reasoning_effort", effort.into())
+    }
+
+    /// `ChatCerebras`' `llm_string`.
+    fn python_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        let mut arguments = self
+            .0
+            .constructor_arguments(settings)?
+            .base_chat_openai(&["disable_reasoning"], &process_env)?;
+        if let Some(disable) = arguments.take("disable_reasoning") {
+            let mut body = match arguments.take("extra_body") {
+                Some(Value::Object(body)) => body,
+                _ => serde_json::Map::new(),
+            };
+            body.insert("disable_reasoning".into(), disable);
+            arguments = arguments.set("extra_body", body);
+        }
+        let params = arguments.base_chat_openai_params();
+        Binding::BASE_OPENAI.params(params, "cerebras-chat", call, COMPAT.provider)
     }
 
     fn prepare<'a>(&self, request: &'a ChatRequest) -> Result<Cow<'a, ChatRequest>> {

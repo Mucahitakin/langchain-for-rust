@@ -13,14 +13,17 @@
 //! `Authorization: Bearer`; this crate does not fetch or refresh tokens, so
 //! build a new model when the token expires.
 
+use std::borrow::Cow;
+
 use async_trait::async_trait;
-use langchain_core::language_models::ModelProfile;
+use langchain_core::language_models::{LEAVE_STRICT_UNSET, ModelProfile};
 use langchain_core::{
     AiMessage, ChatModel, ChatRequest, ChunkStream, Embeddings, Error, Result, SecretString,
 };
 use langchain_http::{HttpClient, HttpConfig};
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::llm_string::{Binding, Env, one_forced_tool, process_env};
 use crate::{ChatOpenAi, Compatibility, OpenAiEmbeddings, chat_models, embeddings, profiles};
 
 /// Provider name of the Azure models.
@@ -30,6 +33,19 @@ const API_KEY_VARIABLE: &str = "AZURE_OPENAI_API_KEY";
 const ENDPOINT_VARIABLE: &str = "AZURE_OPENAI_ENDPOINT";
 const INSTANCE_VARIABLE: &str = "AZURE_OPENAI_API_INSTANCE_NAME";
 const API_VERSION_VARIABLE: &str = "AZURE_OPENAI_API_VERSION";
+/// `AzureChatOpenAI`'s fields beyond `BaseChatOpenAI`'s, without the keys.
+const FIELDS: &[&str] = &[
+    "azure_endpoint",
+    "deployment_name",
+    "openai_api_version",
+    "model_version",
+    "openai_api_type",
+    "validate_base_url",
+];
+/// The model's two ways to authenticate, as fields of `AzureChatOpenAI`.
+const API_KEY_FIELD: &str = "openai_api_key";
+const TOKEN_VARIABLE: &str = "AZURE_OPENAI_AD_TOKEN";
+const TOKEN_FIELD: &str = "azure_ad_token";
 
 const COMPAT: Compatibility = Compatibility {
     provider: AZURE_PROVIDER,
@@ -91,6 +107,14 @@ fn endpoint_from_env() -> Result<String> {
         _ => Err(Error::Config(format!(
             "environment variable {ENDPOINT_VARIABLE} (or {INSTANCE_VARIABLE}) is not set"
         ))),
+    }
+}
+
+/// The field of `AzureChatOpenAI` that holds `credential`.
+fn credential_field(credential: &AzureCredential) -> &'static str {
+    match credential {
+        AzureCredential::ApiKey(_) => API_KEY_FIELD,
+        AzureCredential::BearerToken(_) => TOKEN_FIELD,
     }
 }
 
@@ -251,9 +275,19 @@ impl AzureChatOpenAi {
             )?),
             AzureApi::V1 => None,
         };
-        let (http, path) = azure_client(&deployment, &api, credential, config, chat_models::PATH)?;
-        let mut model = ChatOpenAi::from_parts(http, deployment, COMPAT, path)
-            .with_profile_lookup(profiles::azure_profile);
+        let (http, path) =
+            azure_client(&deployment, &api, credential, config.clone(), chat_models::PATH)?;
+        let mut model = ChatOpenAi::from_parts(http, deployment.clone(), COMPAT, path)
+            .with_profile_lookup(profiles::azure_profile)
+            .with_constructor_argument(credential_field(credential), true.into());
+        // `AzureChatOpenAI` has no v1 API, so no string.
+        if let AzureApi::Versioned(version) = api {
+            model = model
+                .with_connection(&config)
+                .with_constructor_argument("azure_endpoint", config.base_url.into())
+                .with_constructor_argument("deployment_name", deployment.into())
+                .with_constructor_argument("openai_api_version", version.into());
+        }
         if let Some((http, path)) = responses {
             model = model.with_responses_client(http, path);
         }
@@ -290,14 +324,88 @@ impl AzureChatOpenAi {
             base_url,
             api_version,
             credential,
-            config,
+            config.clone(),
             "/responses",
             false,
         )?;
         let model = ChatOpenAi::from_parts(http, model, COMPAT, path)
             .with_profile_lookup(profiles::azure_profile)
+            .with_connection(&config)
+            .with_constructor_argument(credential_field(credential), true.into())
+            .with_constructor_argument("openai_api_base", base_url.into())
+            .with_constructor_argument("openai_api_version", api_version.into())
             .with_responses_client(responses, responses_path);
         Ok(Self(model))
+    }
+
+    /// See [`ChatOpenAi::with_constructor_argument`].
+    #[must_use]
+    pub fn with_constructor_argument(self, name: impl Into<String>, value: Value) -> Self {
+        Self(self.0.with_constructor_argument(name, value))
+    }
+
+    /// `AzureChatOpenAI`'s `llm_string` in the environment `env`.
+    pub(crate) fn string(
+        &self,
+        call: &ChatRequest,
+        settings: &ChatRequest,
+        env: Env<'_>,
+    ) -> Option<String> {
+        let mut arguments = self.0.constructor_arguments(settings)?;
+        arguments.take("base_url");
+        if arguments.get("deployment_name").is_some() {
+            arguments.take("model_name");
+        }
+        let secret = |given: Option<Value>, variables: &[&str]| {
+            given.is_some() || variables.iter().any(|name| env(name).is_some())
+        };
+        let key = secret(arguments.take(API_KEY_FIELD), &[API_KEY_VARIABLE, "OPENAI_API_KEY"]);
+        let token = secret(arguments.take(TOKEN_FIELD), &[TOKEN_VARIABLE]);
+        arguments = arguments
+            .organization_from_headers()
+            .organization_from_env(env)
+            .or_env("openai_proxy", "OPENAI_PROXY", env)
+            .or_env("azure_endpoint", ENDPOINT_VARIABLE, env)
+            .or_env("openai_api_type", "OPENAI_API_TYPE", env)
+            .or("openai_api_type", "azure")
+            .or("validate_base_url", true)
+            .base_chat_openai(FIELDS, env)?;
+        // `disabled_params`, which `with_structured_output` applies.
+        let disabled = arguments.get("model_name").is_none_or(|name| name != "gpt-4o");
+        if arguments.get("disabled_params").is_some() {
+            return None;
+        }
+        if disabled {
+            arguments = arguments.set("disabled_params", json!({"parallel_tool_calls": null}));
+        }
+        if ["stream_usage", "openai_proxy", "openai_api_base"]
+            .iter()
+            .all(|name| arguments.get(name).is_none())
+        {
+            arguments = arguments.set("stream_usage", true);
+        }
+        let mut model =
+            arguments.serialized(&["langchain", "chat_models", "azure_openai"], "AzureChatOpenAI");
+        if key {
+            model = model.secret(API_KEY_FIELD, API_KEY_VARIABLE);
+        }
+        if token {
+            model = model.secret(TOKEN_FIELD, TOKEN_VARIABLE);
+        }
+        let mut call = Cow::Borrowed(call);
+        if disabled && call.parallel_tool_calls == Some(false) && one_forced_tool(&call) {
+            // Only `with_structured_output` leaves the argument out; without
+            // its mark, the tool may have been bound by hand.
+            let structured = call
+                .provider_options
+                .get(AZURE_PROVIDER)
+                .is_some_and(|options| options.get(LEAVE_STRICT_UNSET).is_some());
+            if !structured {
+                return None;
+            }
+            call.to_mut().parallel_tool_calls = None;
+        }
+        Binding::BASE_OPENAI.serialized(model, &call, AZURE_PROVIDER)
     }
 
     /// See [`ChatOpenAi::with_tiktoken_model_name`]; without it, token
@@ -372,6 +480,12 @@ impl ChatModel for AzureChatOpenAi {
 
     fn supports_media(&self, media_type: &str) -> bool {
         self.0.supports_media(media_type)
+    }
+
+    /// `AzureChatOpenAI`'s; `None` with [`AzureApi::V1`], which it does not
+    /// have, and where [`ChatOpenAi`] gives `None`.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.string(call, settings, &process_env)
     }
 
     /// `BaseChatOpenAI`'s tiktoken count, with the deployment name as the model name unless `tiktoken_model_name` is set (LangChain's `model_name` is `None` there, which tiktoken refuses).

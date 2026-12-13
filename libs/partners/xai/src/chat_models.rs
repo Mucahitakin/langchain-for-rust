@@ -1,8 +1,9 @@
 //! Chat completions.
 
 use async_trait::async_trait;
-use langchain_core::language_models::ModelProfile;
+use langchain_core::language_models::{LEAVE_STRICT_UNSET, ModelProfile};
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Result, SecretString};
+use langchain_openai::llm_string::{Binding, Env, one_forced_tool, process_env};
 use langchain_openai::{ChatOpenAi, HttpConfig};
 use serde_json::Value;
 
@@ -47,6 +48,12 @@ impl ChatXai {
         self.with_body_field("reasoning_effort", effort.into())
     }
 
+    /// See [`ChatOpenAi::with_constructor_argument`].
+    #[must_use]
+    pub fn with_constructor_argument(self, name: impl Into<String>, value: Value) -> Self {
+        Self(self.0.with_constructor_argument(name, value))
+    }
+
     /// See [`ChatOpenAi::with_body_field`].
     pub fn with_body_field(self, name: impl Into<String>, value: Value) -> Result<Self> {
         self.0.with_body_field(name, value).map(Self)
@@ -82,6 +89,13 @@ impl ChatModel for ChatXai {
         self.0.supports_media(media_type)
     }
 
+    /// `ChatXAI`'s; `None` where [`ChatOpenAi`] gives it, and for the request
+    /// of function calling with `strict=True`, which Python marks and which
+    /// here looks like a tool bound by hand.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.string(call, settings, &process_env)
+    }
+
     /// `BaseChatOpenAI`'s tiktoken count, which `ChatXAI` inherits.
     async fn get_num_tokens_from_messages(
         &self,
@@ -107,6 +121,39 @@ impl ChatModel for ChatXai {
 }
 
 impl ChatXai {
+    /// `llm_string` in the environment `env`.
+    fn string(&self, call: &ChatRequest, settings: &ChatRequest, env: Env<'_>) -> Option<String> {
+        let marked = call
+            .provider_options
+            .get(COMPAT.provider)
+            .is_some_and(|options| options.get(LEAVE_STRICT_UNSET).is_some());
+        if !marked
+            && call.strict.is_none()
+            && call.parallel_tool_calls == Some(false)
+            && one_forced_tool(call)
+        {
+            return None;
+        }
+        let arguments = self
+            .0
+            .constructor_arguments(settings)?
+            .organization_from_headers()
+            .base_url(
+                "xai_api_base",
+                BASE_URL,
+                &["XAI_API_BASE"],
+                Some("https://api.x.ai/v1/"),
+                env,
+            )?
+            .or_env("openai_proxy", "OPENAI_PROXY", env)
+            .or("stream_usage", true)
+            .base_chat_openai(&["xai_api_base", "search_parameters"], env)?;
+        let model = arguments
+            .serialized(&["langchain_xai", "chat_models"], "ChatXAI")
+            .secret("xai_api_key", API_KEY_VARIABLE);
+        Binding::BASE_OPENAI.serialized(model, call, COMPAT.provider)
+    }
+
     /// The request without `stop` when the model rejects it, as LangChain's
     /// `ChatXAI` drops it: the model's own profile data (not one set with
     /// [`with_profile`](Self::with_profile)) decides by `reasoning_output`;

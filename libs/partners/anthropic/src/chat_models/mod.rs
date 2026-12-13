@@ -1,5 +1,6 @@
 //! Messages API.
 
+mod llm_string;
 mod request;
 mod response;
 mod stream;
@@ -19,6 +20,7 @@ use serde_json::{Map, Value};
 
 use crate::vertex::VertexRetry;
 use crate::{API_KEY_VARIABLE, BASE_URL, PROVIDER, profiles};
+use llm_string::ClientFields;
 pub use request::{Effort, Thinking, ThinkingDisplay};
 use request::{Options, ProfileTraits, WireRequest};
 use response::WireResponse;
@@ -44,6 +46,10 @@ pub struct ChatAnthropic {
     options: Options,
     /// Beta features sent in the `anthropic-beta` header.
     betas: Vec<String>,
+    /// Those of `betas` the caller gave, LangChain's `betas` field.
+    own_betas: Vec<String>,
+    /// Constructor arguments the HTTP client holds; `None` on Vertex AI.
+    client: Option<ClientFields>,
     /// The profile set with `with_profile`.
     profile: Option<ModelProfile>,
     /// On Vertex AI, as `ChatAnthropicVertex`.
@@ -80,13 +86,23 @@ impl ChatAnthropic {
         api_key: &SecretString,
         config: HttpConfig,
     ) -> Result<Self> {
+        let client = ClientFields::new(&config, !api_key.expose().is_empty());
         let http = HttpClient::new(PROVIDER, config)?
             .with_header("anthropic-version", API_VERSION)?
             .with_secret("x-api-key", "", api_key)?;
         let model = model.into();
         let options =
             Options { max_tokens: profiles::default_max_tokens(&model), ..Options::default() };
-        Ok(Self { http, model, options, betas: Vec::new(), profile: None, vertex: None })
+        Ok(Self {
+            http,
+            model,
+            options,
+            betas: Vec::new(),
+            own_betas: Vec::new(),
+            client: Some(client),
+            profile: None,
+            vertex: None,
+        })
     }
 
     /// A Claude model on Google Cloud Vertex AI that behaves as
@@ -103,12 +119,21 @@ impl ChatAnthropic {
     pub fn vertex(model: impl Into<String>, http: HttpClient, models: impl Into<String>) -> Self {
         let model = model.into();
         let options = Options {
-            max_tokens: profiles::default_max_tokens(&model),
+            max_tokens: profiles::vertex_default_max_tokens(&model),
             vertex: true,
             ..Options::default()
         };
         let vertex = Vertex { models: models.into(), retry: VertexRetry::default() };
-        Self { http, model, options, betas: Vec::new(), profile: None, vertex: Some(vertex) }
+        Self {
+            http,
+            model,
+            options,
+            betas: Vec::new(),
+            own_betas: Vec::new(),
+            client: None,
+            profile: None,
+            vertex: Some(vertex),
+        }
     }
 
     /// Sets the retries of a model on Vertex AI, `ChatAnthropicVertex`'s
@@ -188,7 +213,7 @@ impl ChatAnthropic {
         if self.vertex.is_none()
             && matches!(thinking, Thinking::Adaptive { display: Some(ThinkingDisplay::Updates) })
         {
-            self = self.with_beta(THINKING_UPDATES_BETA)?;
+            self = self.add_beta(THINKING_UPDATES_BETA)?;
         }
         self.options.thinking = Some(thinking);
         Ok(self)
@@ -232,7 +257,7 @@ impl ChatAnthropic {
     /// to [`ChatModel::generate`] only: a streamed reply could otherwise contain
     /// tool calls from the model that declined. Not every model supports it.
     pub fn with_refusal_fallback(mut self) -> Result<Self> {
-        self = self.with_beta(FALLBACK_BETA)?;
+        self = self.add_beta(FALLBACK_BETA)?;
         self.options.refusal_fallback = true;
         Ok(self)
     }
@@ -373,6 +398,14 @@ impl ChatAnthropic {
     /// comma-separated, in the `anthropic-beta` header. For example
     /// `files-api-2025-04-14` for image and file blocks given by file id.
     pub fn with_beta(mut self, beta: &str) -> Result<Self> {
+        if !self.own_betas.iter().any(|b| b == beta) {
+            self.own_betas.push(beta.to_owned());
+        }
+        self.add_beta(beta)
+    }
+
+    /// Sends a beta feature.
+    fn add_beta(mut self, beta: &str) -> Result<Self> {
         if !self.betas.iter().any(|b| b == beta) {
             self.betas.push(beta.to_owned());
         }
@@ -426,6 +459,12 @@ impl ChatModel for ChatAnthropic {
             json_schema: Some(StructuredOutputMethod::JsonSchema),
             ..StructuredOutputStyle::LANGCHAIN_CORE
         }
+    }
+
+    /// `_get_llm_string` of `ChatAnthropic`, or of `ChatAnthropicVertex`
+    /// on Vertex AI.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.python_llm_string(call, settings)
     }
 
     /// Common images, and PDF and plain-text documents, which are sent as

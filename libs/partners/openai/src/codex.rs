@@ -10,12 +10,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use langchain_core::language_models::{ModelProfile, StructuredOutputStyle, collect_stream};
+use langchain_core::language_models::{
+    LEAVE_STRICT_UNSET, ModelProfile, StructuredOutputStyle, collect_stream,
+};
 use langchain_core::{AiMessage, ChatModel, ChatRequest, ChunkStream, Error, Message, Result};
 use langchain_http::{HttpClient, HttpConfig, RequestSigner, SignableRequest};
 use serde_json::{Value, json};
 
 use crate::chatgpt_oauth::{ChatGptTokenProvider, FileChatGptTokenProvider};
+use crate::llm_string::{Binding, finish_params, process_env};
 use crate::{ChatOpenAi, Compatibility};
 
 /// The Codex backend.
@@ -309,8 +312,9 @@ fn build(
     if let Some(session_id) = session_id.filter(|s| !s.is_empty()) {
         http = http.with_named_header(SESSION_ID_HEADER, session_id)?;
     }
-    let mut model =
-        ChatOpenAi::from_client(http, model, Compatibility::openai()).with_responses_api(true);
+    let mut model = ChatOpenAi::from_client(http, model, Compatibility::openai())
+        .with_responses_api(true)
+        .with_connection(config);
     for (name, value) in fields {
         model = model.with_body_field(name.clone(), value.clone())?;
     }
@@ -344,6 +348,25 @@ impl ChatModel for ChatOpenAiCodex {
 
     fn structured_output_style(&self, request: &ChatRequest) -> StructuredOutputStyle {
         self.inner.structured_output_style(request)
+    }
+
+    /// `_ChatOpenAICodex`'s, which is not LangChain-serializable; `None`
+    /// where [`ChatOpenAi`] gives it for the call.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        let params = self
+            .inner
+            .constructor_arguments(settings)?
+            .set("store", false)
+            .set("streaming", true)
+            .base_chat_openai(&[], &process_env)?
+            .base_chat_openai_params();
+        let mut kwargs = Binding::BASE_OPENAI.kwargs(call, self.inner.provider())?;
+        // `with_structured_output` leaves its mark under this model's name.
+        let options = call.provider_options.get(self.provider());
+        if let Some(unset) = options.and_then(|o| o.get(LEAVE_STRICT_UNSET)) {
+            kwargs.insert(LEAVE_STRICT_UNSET.into(), unset.clone());
+        }
+        Some(finish_params(params, "openai-codex-chat", kwargs, &call.stop))
     }
 
     fn supports_media(&self, media_type: &str) -> bool {

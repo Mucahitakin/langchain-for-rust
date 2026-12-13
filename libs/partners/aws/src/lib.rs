@@ -33,6 +33,7 @@ pub mod credentials;
 mod embeddings;
 pub mod eventstream;
 pub mod llm;
+mod llm_string;
 pub mod profiles;
 pub(crate) mod util;
 

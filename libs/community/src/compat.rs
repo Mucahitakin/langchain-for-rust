@@ -42,6 +42,16 @@ macro_rules! openai_chat_model {
                 self.0.with_header(name, value).map(Self)
             }
 
+            /// See [`ChatOpenAi::with_constructor_argument`](langchain_openai::ChatOpenAi::with_constructor_argument).
+            #[must_use]
+            pub fn with_constructor_argument(
+                self,
+                name: impl Into<String>,
+                value: serde_json::Value,
+            ) -> Self {
+                Self(self.0.with_constructor_argument(name, value))
+            }
+
             /// Replaces the model's
             /// [profile](langchain_core::ChatModel::profile), LangChain's
             /// `profile=` argument.
@@ -55,7 +65,8 @@ macro_rules! openai_chat_model {
 
 /// Implements `ChatModel` for a wrapper made by [`openai_chat_model`] by
 /// delegating to the inner model. `media = f` replaces the inner
-/// `supports_media` with `f(media_type)`.
+/// `supports_media` with `f(media_type)`. The integration has a method
+/// `python_string(&self, call, settings)` for `llm_string`.
 #[cfg(any(
     feature = "baseten",
     feature = "cerebras",
@@ -109,6 +120,14 @@ macro_rules! delegate_chat_model {
                 langchain_core::ChatModel::supports_media(&self.0, media_type)
             }
 
+            fn llm_string(
+                &self,
+                call: &langchain_core::ChatRequest,
+                settings: &langchain_core::ChatRequest,
+            ) -> Option<String> {
+                self.python_string(call, settings)
+            }
+
             async fn generate(
                 &self,
                 request: &langchain_core::ChatRequest,
@@ -159,6 +178,14 @@ macro_rules! delegate_chat_model {
             fn supports_media(&self, media_type: &str) -> bool {
                 let media = $media;
                 media(&self.0, media_type)
+            }
+
+            fn llm_string(
+                &self,
+                call: &langchain_core::ChatRequest,
+                settings: &langchain_core::ChatRequest,
+            ) -> Option<String> {
+                self.python_string(call, settings)
             }
 
             async fn generate(
@@ -248,6 +275,25 @@ pub(crate) fn no_profile(_model: &str) -> Option<langchain_core::language_models
     feature = "writer"
 ))]
 pub(crate) use delegate_chat_model;
+
+/// The `llm_string` of a class built on `BaseChatOpenAI` that is not
+/// LangChain-serializable, with its `_llm_type`.
+#[cfg(any(feature = "baseten", feature = "together"))]
+pub(crate) fn base_chat_openai_string(
+    model: &langchain_openai::ChatOpenAi,
+    llm_type: &str,
+    call: &langchain_core::ChatRequest,
+    settings: &langchain_core::ChatRequest,
+) -> Option<String> {
+    use langchain_openai::llm_string::{Binding, process_env};
+
+    let params = model
+        .constructor_arguments(settings)?
+        .base_chat_openai(&[], &process_env)?
+        .base_chat_openai_params();
+    let provider = langchain_core::ChatModel::provider(model);
+    Binding::BASE_OPENAI.params(params, llm_type, call, provider)
+}
 
 /// `with_structured_output` of `ChatFireworks` and `ChatHuggingFace`
 /// (`BaseChatModel`s): function calling by default with the schema's tool

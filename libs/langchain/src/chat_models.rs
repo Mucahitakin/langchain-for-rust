@@ -779,6 +779,13 @@ impl ChatModel for ConfigurableModel {
             .unwrap_or_default()
     }
 
+    /// The string of the model the request chooses.
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        let mut configurable = settings.configurable.clone();
+        configurable.extend(call.configurable.clone());
+        self.resolve(&configurable).ok()?.llm_string(call, settings)
+    }
+
     fn supports_media(&self, media_type: &str) -> bool {
         self.default_model().is_some_and(|model| model.supports_media(media_type))
     }
@@ -2953,6 +2960,10 @@ impl ChatModel for Shared {
 
     fn structured_output_style(&self, request: &ChatRequest) -> StructuredOutputStyle {
         self.0.structured_output_style(request)
+    }
+
+    fn llm_string(&self, call: &ChatRequest, settings: &ChatRequest) -> Option<String> {
+        self.0.llm_string(call, settings)
     }
 
     fn supports_media(&self, media_type: &str) -> bool {

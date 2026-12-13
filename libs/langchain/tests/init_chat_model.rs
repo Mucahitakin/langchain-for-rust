@@ -301,3 +301,31 @@ async fn azure_base_url_is_used_as_the_sdk_does() {
         error.to_string().contains("then `base_url` (or alias `openai_api_base`) should not be")
     );
 }
+
+#[cfg(feature = "anthropic")]
+#[test]
+fn the_llm_string_is_the_chosen_model_s() {
+    let request = |configurable: Value| {
+        let Value::Object(configurable) = configurable else { unreachable!() };
+        hello().with_configurable(configurable)
+    };
+    let model = InitChatModel::configurable()
+        .api_key(SecretString::new("k"))
+        .configurable_fields(ConfigurableFields::Any)
+        .build()
+        .unwrap();
+    let none = ChatRequest::default();
+    assert_eq!(model.llm_string(&hello(), &none), None);
+    let chosen = request(json!({"model": "anthropic:claude-haiku-4-5", "temperature": 0.5}));
+    let string = model.llm_string(&chosen, &none).unwrap();
+    assert!(string.contains(r#""model": "claude-haiku-4-5""#), "{string}");
+    assert!(string.contains(r#""temperature": 0.5"#), "{string}");
+    let fixed = InitChatModel::new("anthropic:claude-haiku-4-5")
+        .api_key(SecretString::new("k"))
+        .kwarg("temperature", 0.5.into())
+        .build()
+        .unwrap();
+    assert_eq!(fixed.llm_string(&hello(), &none), Some(string.clone()));
+    // Configured values given as defaults count too.
+    assert_eq!(model.llm_string(&hello(), &chosen), Some(string));
+}

@@ -113,8 +113,9 @@ Etiketler: **YOK** = hiç yok, **KISMI** = var ama Python'dan farklı davranıyo
     `UNSTRUCTURED_ENGLISH_WORDS_FILE` veya `set_english_words_file` ile verilir, yoksa hata döner.
   - spaCy: İngilizce CNN modelleri (`en_core_web_sm` ve benzerleri) `SpacyTextSplitter` ve
     Unstructured sınıflandırıcısında çalışır; beam search, floret vektörleri, transformer modelleri ve
-    diğer diller hata verir. `f32` son basamakları Python'dan farklı olabilir. **Doğrulama:** yalnız
-    yapay bir modelle, kaynaktan yazılmış bir numpy karşılığına göre denendi; gerçek modelle denenmedi.
+    diğer diller hata verir. `f32` son basamakları Python'dan farklı olabilir. **Doğrulama:** yapay bir
+    modelle numpy karşılığına göre, gerçek `en_core_web_sm` 3.8.0 ile de örnek cümlelerde denendi
+    (etiketler, bağımlılıklar, cümle sınırları, kurulum); spaCy'nin kendisiyle yan yana çalıştırılmadı.
   - `KonlpyTextSplitter` (`konlpy` özelliği) kullanıcının kurulu KoNLPy'sini ve JVM'ini kullanır.
     **Doğrulama:** JVM'i başlatan bölüm hiç çalıştırılmadı (bu ortamda Java ve KoNLPy yok).
   - Docling yerel kütüphane yerine docling-serve HTTP API'si ile çalışır.
@@ -124,9 +125,12 @@ Etiketler: **YOK** = hiç yok, **KISMI** = var ama Python'dan farklı davranıyo
   - JSON `NaN`/`Infinity` tutamadığından bu değerler bellekte `{"$python_float": "NaN"}` nesnesidir;
     Python biçimli okuyucu ve yazıcılar, `f64` alanları ve checkpoint'ler gerçek değeri korur.
     Nesneyi doğrudan inceleyen kullanıcı kodu sayı yerine bu nesneyi görür.
-  - Önbellek `llm_string`'i Python'la paylaşmak için `with_llm_string` gerekir. **Açık iş:** Python
-    metni modelin alanlarından (`Serializable.to_json`) üretir, yani sağlayıcı başına üretilebilir;
-    henüz yapılmadı.
+  - Önbellek `llm_string`'i artık her sağlayıcıda Python'un `_get_llm_string()` metnidir
+    (`ChatModel::llm_string`). Python metninin buradaki ayarlardan bilinemediği yerlerde `None` döner
+    ve eski sağlayıcı+model anahtarı kullanılır: bazı çıktı şemaları, Cohere araçları, açıklaması
+    olmayan araçlar (OpenAI tabanlılar), LangSmith ağ geçidi, `AzureAiOpenAiApiChatModel`,
+    `ChatMoonshot`, `ChatLlamaCpp`, `ChatNovitaAi`, `ChatCohere`'in fazladan ayarları, çekirdekteki sahte test modelleri. Bunlarda
+    paylaşım için `with_llm_string` gerekir.
   - Pinecone `get_by_ids` Python'da olmayan bir ektir (langchain-pinecone'da hâlâ yok; başka
     hiçbir yol onu çağırmaz).
   - PGVector v2 metadata'sı asyncpg değerleridir; JSON'da karşılığı olmayanlar metindir (tarih ve

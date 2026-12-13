@@ -215,13 +215,13 @@ fn openai_tool(tool: &langchain_core::tools::ToolDefinition, strict: Option<bool
     function.insert("name".into(), tool.name.clone().into());
     function.insert("description".into(), tool.description.clone().into());
     let mut parameters = tool.parameters.clone();
-    if let Some(strict) = strict {
-        function.insert("strict".into(), strict.into());
-        if strict {
-            close_strict(&mut parameters);
-        }
+    if strict == Some(true) {
+        close_strict(&mut parameters);
     }
     function.insert("parameters".into(), parameters);
+    if let Some(strict) = strict {
+        function.insert("strict".into(), strict.into());
+    }
     json!({"type": "function", "function": function})
 }
 
@@ -336,7 +336,7 @@ impl ChatBedrockConverse {
 
     /// The keyword arguments of a call: the provider options, then what
     /// the request sets, as `bind`, `bind_tools` and `invoke` give them.
-    fn kwargs(&self, request: &ChatRequest) -> Result<Map<String, Value>> {
+    pub(super) fn kwargs(&self, request: &ChatRequest) -> Result<Map<String, Value>> {
         let mut kwargs = match request.provider_options.get(PROVIDER) {
             Some(Value::Object(options)) => options.clone(),
             Some(Value::Null) | None => Map::new(),
