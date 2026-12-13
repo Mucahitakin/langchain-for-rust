@@ -1,0 +1,16 @@
+[package]
+name = "langchain-soup"
+description = "Beautiful Soup's html.parser tree (Python's html.parser and bs4 4.15), for the loaders and transformers that call BeautifulSoup."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

@@ -3395,6 +3395,7 @@ dependencies = [
  "langchain-google-vertexai",
  "langchain-http",
  "langchain-openai",
+ "langchain-soup",
  "langchain-text-splitters",
  "lopdf",
  "mail-parser",
@@ -3866,6 +3867,13 @@ dependencies = [
  "tokio",
  "tracing",
  "wiremock",
+]
+
+[[package]]
+name = "langchain-soup"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

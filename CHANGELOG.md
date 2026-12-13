@@ -181,6 +181,18 @@
   read with Selenium's own `getAttribute` atom. Python's quirks are kept: `remove_selectors` skips
   matches that move up after a removal, `AsyncChromiumLoader` returns `Error: ...` as the page, and `BrowserbaseLoader`'s
   `proxy` fails.
+- `langchain-soup` (new crate): Beautiful Soup 4.15's tree, `str(soup)`, `get_text`, `find_all`
+  and `decompose` over Python 3.14's `html.parser`, ported rule by rule (character references,
+  the HTML5 entity table, multi-valued attributes, charset rewriting, string containers). It
+  matches Beautiful Soup on 1243 documents (`libs/soup/tests/data/soup_reference.json`).
+- `AsyncHtmlLoader` (`async-html` feature of `langchain-community`): the raw page of each URL,
+  at most `requests_per_second` at once, with Python's header template, three tries with 2 and
+  3 second waits, `preserve_order`, `ignore_load_errors`, `trust_env`, and the `title`,
+  `description` and `language` metadata Beautiful Soup finds. Python's quirks are kept: pages
+  are read whatever their status and a page that does not decode is empty.
+- Document transformers in `langchain-community`: `BeautifulSoupTransformer`
+  (`beautiful-soup`) and `LongContextReorder` (`long-context-reorder`); `langchain`'s
+  `document_transformers` module gives them the `DocumentTransformer` trait.
 
 ### Changed
 

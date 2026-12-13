@@ -141,6 +141,15 @@ Etiketler: **YOK** = hiç yok, **KISMI** = var ama Python'dan farklı davranıyo
     Apache-2.0). **Doğrulama:** chromedriver 158 + Chrome 158 ve geckodriver 0.37.1 + Firefox 162
     ile gerçek sayfa, metadata ve hata metinleri denendi; 33 sürücü yanıtında hata metni
     Selenium 4.55'in kendi koduyla aynı (`tests/data/selenium_check_response.json`).
+  - `AsyncHtmlLoader` aiohttp yerine reqwest kullanır: başlık şablonunda `User-Agent` yoksa
+    aiohttp kendi ajanını ekler, burada hiçbiri gönderilmez; bağlantı hatasının metni aiohttp'nin
+    `Cannot connect to host …` kalıbındadır ama köşeli parantezdeki işletim sistemi mesajı
+    reqwest'indir. `.xml` ile biten adreslerde Python lxml ile okur ve bozuk XML'i onarmaya
+    çalışır; burada okuma ilk hatada durur. `lxml` ve `html5lib` ayrıştırıcıları yoktur (yalnız
+    `html.parser`); Python'un `fake_useragent` ile rastgele ajan eklemesi yapılmaz.
+    **Doğrulama:** meta veriler ve `BeautifulSoupTransformer` çıktısı, langchain_community'nin
+    kendi kodunun Beautiful Soup 4.15 ile ürettiğiyle karşılaştırılır
+    (`libs/community/tests/data/beautiful_soup_reference.json`).
   - Cloudflare Browser Run'ın Worker bağlaması (`env.BROWSER`) yalnız Worker içinde vardır; REST
     API kullanılır.
   - Yerel embedding'ler yalnız ONNX ile çalışır (torch yok).

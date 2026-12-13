@@ -11,6 +11,9 @@ publish.workspace = true
 default = []
 all = [
     "airtable",
+    "async-html",
+    "beautiful-soup",
+    "long-context-reorder",
     "alloydb",
     "arxiv",
     "assemblyai",
@@ -439,6 +442,25 @@ browserbase = [
     "dep:rustls-platform-verifier",
     "dep:tokio-rustls",
 ]
+# Document loader: the raw HTML of pages with BeautifulSoup metadata
+# (`AsyncHtmlLoader`).
+async-html = [
+    "dep:async-trait",
+    "dep:encoding_rs",
+    "dep:futures",
+    "dep:langchain-core",
+    "dep:langchain-soup",
+    "dep:quick-xml",
+    "dep:reqwest",
+    "dep:serde_json",
+    "dep:tokio",
+    "dep:tracing",
+]
+# Document transformer: text of chosen tags, with Beautiful Soup's tree
+# (`BeautifulSoupTransformer`).
+beautiful-soup = ["dep:langchain-core", "dep:langchain-soup"]
+# Document transformer: the "lost in the middle" order (`LongContextReorder`).
+long-context-reorder = ["dep:langchain-core"]
 # Document loader: pages rendered by Browserless (`BrowserlessLoader`).
 browserless = ["document-loaders", "dep:reqwest", "dep:url"]
 # Document loader: pages loaded by Chrome or Firefox under WebDriver and
@@ -572,6 +594,7 @@ langchain-http = { workspace = true, optional = true }
 langchain-google-vertexai = { workspace = true, optional = true }
 langchain-openai = { workspace = true, optional = true }
 langchain-text-splitters = { workspace = true, features = ["spacy-install"], optional = true }
+langchain-soup = { workspace = true, optional = true }
 # Excel workbooks of the Unstructured Excel loader.
 calamine = { version = "0.40", optional = true, default-features = false, features = ["chrono"] }
 # Local ONNX embeddings; ONNX Runtime is loaded dynamically at run time.

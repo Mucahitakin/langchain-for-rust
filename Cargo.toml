@@ -4,6 +4,7 @@ members = [
     "libs/core",
     "libs/http",
     "libs/text-splitters",
+    "libs/soup",
     "libs/community",
     "libs/document-loaders",
     "libs/partners/*",
@@ -30,6 +31,7 @@ publish = false
 [workspace.dependencies]
 langchain-core = { path = "libs/core" }
 langchain-text-splitters = { path = "libs/text-splitters" }
+langchain-soup = { path = "libs/soup" }
 langchain-document-loaders = { path = "libs/document-loaders" }
 langchain-http = { path = "libs/http" }
 langchain-openai = { path = "libs/partners/openai" }

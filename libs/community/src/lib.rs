@@ -161,6 +161,7 @@ pub mod chat_message_histories;
 pub mod chat_models;
 pub mod document_compressors;
 pub mod document_loaders;
+pub mod document_transformers;
 pub mod embeddings;
 pub mod indexes;
 #[cfg(any(feature = "databricks", feature = "azure-ai"))]

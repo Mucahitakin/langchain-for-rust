@@ -26,6 +26,8 @@
 
 pub mod agents;
 pub mod chat_models;
+#[cfg(feature = "community")]
+pub mod document_transformers;
 pub mod embeddings;
 pub mod output_parsers;
 pub mod query_constructor;

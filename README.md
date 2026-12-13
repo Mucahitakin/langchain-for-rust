@@ -17,6 +17,7 @@ libs/
 │       ├── testing/           sahte model ve embedding
 │       └── utils/             gizli anahtar, retry, JSON Schema
 ├── text-splitters/   langchain-text-splitters
+├── soup/             langchain-soup: Beautiful Soup 4.15 + Python 3.14 html.parser'ın birebir karşılığı
 ├── document-loaders/ langchain-document-loaders: metin, Markdown, CSV, JSON, HTML, PDF, dizin
 ├── http/             langchain-http: sağlayıcıların ortak HTTP katmanı
 ├── checkpoint/         langgraph-checkpoint: kayıt ve uzun süreli hafıza (anlamsal arama, TTL)
@@ -554,7 +555,8 @@ Shell'in Docker modu. Model sağlayıcıları ve bulut servisleri sahte sunucuyl
   Feature Store, Cosmos DB NoSQL, FAISS.
 - **Topluluk:** LiteLLM, Azure AI Foundry, NVIDIA, Databricks, Cerebras; yerel embedding'ler;
   Unstructured, Google Drive, Excel, e-posta yükleyicileri; tarayıcı yükleyicileri (Playwright,
-  Chromium, Browserbase, Browserless, Selenium); semantik önbellekler; SQL ve Requests
+  Chromium, Browserbase, Browserless, Selenium), `AsyncHtmlLoader`; belge dönüştürücüleri
+  (`BeautifulSoupTransformer`, `LongContextReorder`); semantik önbellekler; SQL ve Requests
   toolkit'leri. Kalan farklar `docs/python-parity-gaps.md` içinde.
 
 ## Henüz yok
@@ -563,4 +565,7 @@ Shell'in Docker modu. Model sağlayıcıları ve bulut servisleri sahte sunucuyl
 - **Metin bölme:** spaCy'de yalnız İngilizce CNN modelleri çalışır (transformer modelleri ve diğer
   diller yok). `KonlpyTextSplitter` (`konlpy` özelliği) kurulu Java ve KoNLPy ister; bu ortamda
   gerçek bir JVM ile henüz denenmedi.
+- **Topluluk entegrasyonları:** `langchain_community`'nin yüzlerce entegrasyonunun (belge
+  yükleyicileri, araçlar, vektör depoları, retriever'lar, sohbet geçmişleri) bir kısmı var; eksikler
+  partiler hâlinde ekleniyor. `WebBaseLoader` LangChain JS'i izler, Python'unkini değil.
 - Sunucu, Studio ve LangSmith gibi platform ürünleri kapsam dışıdır.

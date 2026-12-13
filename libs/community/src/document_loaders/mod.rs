@@ -35,6 +35,8 @@ mod xml;
 pub mod airtable;
 #[cfg(feature = "assemblyai")]
 pub mod assemblyai;
+#[cfg(feature = "async-html")]
+pub mod async_html;
 #[cfg(any(feature = "confluence", feature = "jira"))]
 mod atlassian;
 #[cfg(feature = "azure-blob")]
@@ -119,6 +121,8 @@ pub use assemblyai::{
     AudioSource, AudioSubtitleLoader, AudioTranscriptLoader, AudioTranscriptParagraphsLoader,
     AudioTranscriptSentencesLoader, SubtitleFormat,
 };
+#[cfg(feature = "async-html")]
+pub use async_html::AsyncHtmlLoader;
 #[cfg(any(feature = "confluence", feature = "jira"))]
 pub use atlassian::AtlassianAuth;
 #[cfg(feature = "azure-blob")]
