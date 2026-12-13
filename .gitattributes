@@ -1,0 +1,2 @@
+# Playwright's page scripts, kept byte for byte.
+/libs/community/src/document_loaders/browser/playwright/*.js -text

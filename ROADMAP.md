@@ -47,8 +47,9 @@ Her fazdan önce ilgili sembollerin referans sayfaları ayrıca okunur.
 
 ## Faz 4: Belge yükleyiciler ve araçlar (tamamlandı, 5 Aralık 2026)
 
-Atlananlar: Azure Shared Key imzası (SAS ve bearer token var), robots.txt, Jira Data Center,
-tarayıcı gerektiren yükleyiciler (Playwright, Puppeteer).
+Atlananlar: Azure Shared Key imzası (SAS ve bearer token var), robots.txt, Jira Data Center.
+Tarayıcı gerektiren yükleyiciler (Playwright, Chromium, Browserbase, Browserless, Selenium) sonradan
+eklendi (13 Aralık 2026).
 
 - Yükleyiciler: DOCX, PPTX, EPUB, SRT, Notion/Obsidian dışa aktarımları, sitemap, özyinelemeli URL,
   GitHub, S3, GCS, Azure Blob, YouTube altyazısı, Confluence, Jira, Notion API, Airtable, Firecrawl,

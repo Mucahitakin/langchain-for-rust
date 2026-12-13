@@ -119,6 +119,23 @@ Etiketler: **YOK** = hiç yok, **KISMI** = var ama Python'dan farklı davranıyo
   - `KonlpyTextSplitter` (`konlpy` özelliği) kullanıcının kurulu KoNLPy'sini ve JVM'ini kullanır.
     **Doğrulama:** JVM'i başlatan bölüm hiç çalıştırılmadı (bu ortamda Java ve KoNLPy yok).
   - Docling yerel kütüphane yerine docling-serve HTTP API'si ile çalışır.
+  - Tarayıcı yükleyicileri (`PlaywrightUrlLoader`, `AsyncChromiumLoader`, `BrowserbaseLoader`)
+    Playwright sunucusu yerine Chromium'u doğrudan Chrome DevTools Protocol ile sürer. Seçiciler,
+    görünürlük ve `storage_state` (çerez, `localStorage`, IndexedDB, OPFS) Playwright 1.65.2'nin
+    sayfaya enjekte ettiği kendi betikleriyle çalışır (`browser/playwright/`, Apache-2.0); yalnız
+    iframe'e giren seçiciler (`internal:control=enter-frame`, `frame_locator`) desteklenmez.
+    Varsayılan tarayıcı Playwright'ın kurduğu en yeni Chromium'dur (Python kendi sürümüne bağlı
+    revizyonu ister), yoksa kurulu Chrome/Edge.
+    **Doğrulama:** aynı yerel sayfalar Python Playwright 1.65.2 (Chromium 159) ile yan yana açıldı;
+    12 seçiciyle silme sonrası `page.content()`, `inner_text`, çerez/`localStorage`/IndexedDB,
+    yanıt durumu ve başlıkları, seçici ve gezinme hata metinleri aynı
+    (`tests/data/playwright_reference.json`).
+  - `SeleniumUrlLoader`, Selenium 4.55 gibi sürücüyü `SE_CHROMEDRIVER`/`SE_GECKODRIVER`,
+    `executable_path`, sonra Selenium Manager ile bulur (sürücüyü gerekirse o indirir;
+    `SE_MANAGER_PATH` ya da `PATH`'teki `selenium-manager`). Selenium Manager yoksa `PATH`'teki ya
+    da önbellekteki sürücü kullanılır. **Doğrulama:** chromedriver 158 ve Chrome 158 ile gerçek
+    sayfa, metadata ve hata metinleri (`Message: ...\nStacktrace:`) denendi; Firefox/geckodriver
+    denenmedi.
   - Cloudflare Browser Run'ın Worker bağlaması (`env.BROWSER`) yalnız Worker içinde vardır; REST
     API kullanılır.
   - Yerel embedding'ler yalnız ONNX ile çalışır (torch yok).

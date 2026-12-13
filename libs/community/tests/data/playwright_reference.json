@@ -1,0 +1,90 @@
+{
+ "_about": "Python Playwright 1.65.2 (Chromium 159) on the page SELECTORS_PAGE of browser_loaders.rs: page.content() after removing the visible matches of each selector as UnstructuredHtmlEvaluator does, and the error texts. Made by running Python's Playwright.",
+ "remove": {
+  ".ad": "<!DOCTYPE html><html><head><title>S</title></head><body><div class=\"box\"><p>Keep me</p><button>Buy now</button></div><p class=\"ad\">Sponsored two</p><section id=\"s\"><span data-testid=\"promo\">Promo</span><span>Stay</span></section><nav role=\"navigation\"><a href=\"#\">Nav link</a></nav><div id=\"host\"></div><svg><text>Vector</text></svg><script>const r = document.getElementById('host').attachShadow({mode:'open'});r.innerHTML = '<p class=\"ad\">Shadow ad</p><p>Shadow keep</p>';</script></body></html>",
+  "text=Buy now": "<!DOCTYPE html><html><head><title>S</title></head><body><div class=\"box\"><p>Keep me</p></div><p class=\"ad\">Sponsored one</p><p class=\"ad\">Sponsored two</p><section id=\"s\"><span data-testid=\"promo\">Promo</span><span>Stay</span></section><nav role=\"navigation\"><a href=\"#\">Nav link</a></nav><div id=\"host\"></div><svg><text>Vector</text></svg><script>const r = document.getElementById('host').attachShadow({mode:'open'});r.innerHTML = '<p class=\"ad\">Shadow ad</p><p>Shadow keep</p>';</script></body></html>",
+  "button >> text=Buy": "<!DOCTYPE html><html><head><title>S</title></head><body><div class=\"box\"><p>Keep me</p></div><p class=\"ad\">Sponsored one</p><p class=\"ad\">Sponsored two</p><section id=\"s\"><span data-testid=\"promo\">Promo</span><span>Stay</span></section><nav role=\"navigation\"><a href=\"#\">Nav link</a></nav><div id=\"host\"></div><svg><text>Vector</text></svg><script>const r = document.getElementById('host').attachShadow({mode:'open'});r.innerHTML = '<p class=\"ad\">Shadow ad</p><p>Shadow keep</p>';</script></body></html>",
+  "p:has-text('Sponsored')": "<!DOCTYPE html><html><head><title>S</title></head><body><div class=\"box\"><p>Keep me</p><button>Buy now</button></div><p class=\"ad\">Sponsored two</p><section id=\"s\"><span data-testid=\"promo\">Promo</span><span>Stay</span></section><nav role=\"navigation\"><a href=\"#\">Nav link</a></nav><div id=\"host\"></div><svg><text>Vector</text></svg><script>const r = document.getElementById('host').attachShadow({mode:'open'});r.innerHTML = '<p class=\"ad\">Shadow ad</p><p>Shadow keep</p>';</script></body></html>",
+  "role=navigation": "<!DOCTYPE html><html><head><title>S</title></head><body><div class=\"box\"><p>Keep me</p><button>Buy now</button></div><p class=\"ad\">Sponsored one</p><p class=\"ad\">Sponsored two</p><section id=\"s\"><span data-testid=\"promo\">Promo</span><span>Stay</span></section><div id=\"host\"></div><svg><text>Vector</text></svg><script>const r = document.getElementById('host').attachShadow({mode:'open'});r.innerHTML = '<p class=\"ad\">Shadow ad</p><p>Shadow keep</p>';</script></body></html>",
+  "data-testid=promo": "<!DOCTYPE html><html><head><title>S</title></head><body><div class=\"box\"><p>Keep me</p><button>Buy now</button></div><p class=\"ad\">Sponsored one</p><p class=\"ad\">Sponsored two</p><section id=\"s\"><span>Stay</span></section><nav role=\"navigation\"><a href=\"#\">Nav link</a></nav><div id=\"host\"></div><svg><text>Vector</text></svg><script>const r = document.getElementById('host').attachShadow({mode:'open'});r.innerHTML = '<p class=\"ad\">Shadow ad</p><p>Shadow keep</p>';</script></body></html>",
+  "#s >> span >> nth=1": "<!DOCTYPE html><html><head><title>S</title></head><body><div class=\"box\"><p>Keep me</p><button>Buy now</button></div><p class=\"ad\">Sponsored one</p><p class=\"ad\">Sponsored two</p><section id=\"s\"><span data-testid=\"promo\">Promo</span></section><nav role=\"navigation\"><a href=\"#\">Nav link</a></nav><div id=\"host\"></div><svg><text>Vector</text></svg><script>const r = document.getElementById('host').attachShadow({mode:'open'});r.innerHTML = '<p class=\"ad\">Shadow ad</p><p>Shadow keep</p>';</script></body></html>",
+  "xpath=//section/span[1]": "<!DOCTYPE html><html><head><title>S</title></head><body><div class=\"box\"><p>Keep me</p><button>Buy now</button></div><p class=\"ad\">Sponsored one</p><p class=\"ad\">Sponsored two</p><section id=\"s\"><span>Stay</span></section><nav role=\"navigation\"><a href=\"#\">Nav link</a></nav><div id=\"host\"></div><svg><text>Vector</text></svg><script>const r = document.getElementById('host').attachShadow({mode:'open'});r.innerHTML = '<p class=\"ad\">Shadow ad</p><p>Shadow keep</p>';</script></body></html>",
+  "internal:text=\"Keep\"i": "<!DOCTYPE html><html><head><title>S</title></head><body><div class=\"box\"><button>Buy now</button></div><p class=\"ad\">Sponsored one</p><p class=\"ad\">Sponsored two</p><section id=\"s\"><span data-testid=\"promo\">Promo</span><span>Stay</span></section><nav role=\"navigation\"><a href=\"#\">Nav link</a></nav><div id=\"host\"></div><svg><text>Vector</text></svg><script>const r = document.getElementById('host').attachShadow({mode:'open'});r.innerHTML = '<p class=\"ad\">Shadow ad</p><p>Shadow keep</p>';</script></body></html>",
+  "div.box:has(button)": "<!DOCTYPE html><html><head><title>S</title></head><body><p class=\"ad\">Sponsored one</p><p class=\"ad\">Sponsored two</p><section id=\"s\"><span data-testid=\"promo\">Promo</span><span>Stay</span></section><nav role=\"navigation\"><a href=\"#\">Nav link</a></nav><div id=\"host\"></div><svg><text>Vector</text></svg><script>const r = document.getElementById('host').attachShadow({mode:'open'});r.innerHTML = '<p class=\"ad\">Shadow ad</p><p>Shadow keep</p>';</script></body></html>",
+  "p >> visible=true": "<!DOCTYPE html><html><head><title>S</title></head><body><div class=\"box\"><button>Buy now</button></div><p class=\"ad\">Sponsored one</p><section id=\"s\"><span data-testid=\"promo\">Promo</span><span>Stay</span></section><nav role=\"navigation\"><a href=\"#\">Nav link</a></nav><div id=\"host\"></div><svg><text>Vector</text></svg><script>const r = document.getElementById('host').attachShadow({mode:'open'});r.innerHTML = '<p class=\"ad\">Shadow ad</p><p>Shadow keep</p>';</script></body></html>",
+  "svg": "<!DOCTYPE html><html><head><title>S</title></head><body><div class=\"box\"><p>Keep me</p><button>Buy now</button></div><p class=\"ad\">Sponsored one</p><p class=\"ad\">Sponsored two</p><section id=\"s\"><span data-testid=\"promo\">Promo</span><span>Stay</span></section><nav role=\"navigation\"><a href=\"#\">Nav link</a></nav><div id=\"host\"></div><script>const r = document.getElementById('host').attachShadow({mode:'open'});r.innerHTML = '<p class=\"ad\">Shadow ad</p><p>Shadow keep</p>';</script></body></html>"
+ },
+ "errors": {
+  "all div[": "Locator.all: Unexpected token \"\" while parsing css selector \"div[\". Did you mean to CSS.escape it?",
+  "visible div[": "Locator.is_visible: Unexpected token \"\" while parsing css selector \"div[\". Did you mean to CSS.escape it?\nCall log:\n    - checking visibility of div[ >> nth=0\n",
+  "all foo=bar": "Locator.all: Unknown engine \"foo\" while parsing selector foo=bar",
+  "visible foo=bar": "Locator.is_visible: Unknown engine \"foo\" while parsing selector foo=bar >> nth=0\nCall log:\n    - checking visibility of locator(\"foo=bar\").first\n",
+  "all text=": "ok",
+  "visible text=": true,
+  "all >> p": "Locator.all: Unexpected token \"\" while parsing css selector \"\". Did you mean to CSS.escape it?",
+  "visible >> p": "Locator.is_visible: Unexpected token \"\" while parsing css selector \"\". Did you mean to CSS.escape it?\nCall log:\n    - checking visibility of >> p >> nth=0\n",
+  "all nth=x": "ok",
+  "visible nth=x": false,
+  "inner_text .none": "Page.inner_text: Timeout 500ms exceeded.\nCall log:\n  - waiting for locator(\".none\")\n",
+  "inner_text p": "Keep me",
+  "inner_text svg": "Page.inner_text: Error: Node is not an HTMLElement\nCall log:\n  - waiting for locator(\"svg\")\n",
+  "inner_text body": "Keep me\n\nBuy now\n\nSponsored one\n\nSponsored two\n\nPromoStay\nNav link\nVector",
+  "evaluate .none": "Locator.evaluate: Timeout 500ms exceeded.\nCall log:\n  - waiting for locator(\".none\")\n"
+ },
+ "indexed_db": [
+  {
+   "name": "db1",
+   "version": 3,
+   "stores": [
+    {
+     "name": "store",
+     "autoIncrement": false,
+     "keyPath": "id",
+     "records": [
+      {
+       "valueEncoded": {
+        "o": [
+         {
+          "k": "id",
+          "v": 1
+         },
+         {
+          "k": "name",
+          "v": "a"
+         },
+         {
+          "k": "when",
+          "v": {
+           "d": "1970-01-01T00:00:00.000Z"
+          }
+         }
+        ],
+        "id": 1
+       }
+      },
+      {
+       "value": {
+        "id": 2,
+        "name": "b",
+        "list": [
+         1,
+         2
+        ]
+       }
+      }
+     ],
+     "indexes": [
+      {
+       "name": "byName",
+       "keyPath": "name",
+       "multiEntry": false,
+       "unique": false
+      }
+     ]
+    }
+   ]
+  }
+ ],
+ "idb_read": "v3 [{\"id\":1,\"name\":\"a\",\"when\":\"1970-01-01T00:00:00.000Z\"},{\"id\":2,\"name\":\"b\",\"list\":[1,2]}]",
+ "bad_origin": "Browser.new_context: Error setting storage state:\nProtocol error (Page.navigate): Cannot navigate to invalid URL\nCall log:\n  - navigating to \"not a url\", waiting until \"load\"\n"
+}

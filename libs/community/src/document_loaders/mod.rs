@@ -39,6 +39,14 @@ pub mod assemblyai;
 mod atlassian;
 #[cfg(feature = "azure-blob")]
 pub mod azure_blob;
+#[cfg(feature = "browser-cdp")]
+pub mod browser;
+#[cfg(feature = "browserbase")]
+pub mod browserbase;
+#[cfg(feature = "browserless")]
+pub mod browserless;
+#[cfg(feature = "chromium")]
+pub mod chromium;
 #[cfg(feature = "confluence")]
 pub mod confluence;
 #[cfg(feature = "docling")]
@@ -73,10 +81,14 @@ pub mod openai_whisper;
 pub mod outlook_message;
 #[cfg(feature = "outlook-message")]
 mod outlook_rtf;
+#[cfg(feature = "playwright")]
+pub mod playwright;
 #[cfg(feature = "recursive-url")]
 pub mod recursive_url;
 #[cfg(feature = "s3")]
 pub mod s3;
+#[cfg(feature = "selenium")]
+pub mod selenium;
 #[cfg(feature = "sitemap")]
 pub mod sitemap;
 #[cfg(feature = "unstructured")]
@@ -113,6 +125,14 @@ pub use atlassian::AtlassianAuth;
 pub use azure_blob::{
     AzureBlobAuth, AzureBlobContainer, AzureBlobStorageContainerLoader, AzureBlobStorageFileLoader,
 };
+#[cfg(feature = "browser-cdp")]
+pub use browser::{Browser, BrowserProxy, Page, PageResponse};
+#[cfg(feature = "browserbase")]
+pub use browserbase::BrowserbaseLoader;
+#[cfg(feature = "browserless")]
+pub use browserless::BrowserlessLoader;
+#[cfg(feature = "chromium")]
+pub use chromium::AsyncChromiumLoader;
 #[cfg(feature = "confluence")]
 pub use confluence::ConfluencePagesLoader;
 #[cfg(feature = "docling")]
@@ -139,10 +159,14 @@ pub use notion_api::{NotionApiLoader, NotionTarget};
 pub use openai_whisper::OpenAIWhisperAudio;
 #[cfg(feature = "outlook-message")]
 pub use outlook_message::OutlookMessageLoader;
+#[cfg(feature = "playwright")]
+pub use playwright::{PlaywrightEvaluator, PlaywrightUrlLoader, UnstructuredHtmlEvaluator};
 #[cfg(feature = "recursive-url")]
 pub use recursive_url::RecursiveUrlLoader;
 #[cfg(feature = "s3")]
 pub use s3::{S3Addressing, S3Bucket, S3DirectoryLoader, S3Loader};
+#[cfg(feature = "selenium")]
+pub use selenium::{SeleniumBrowser, SeleniumUrlLoader};
 #[cfg(feature = "sitemap")]
 pub use sitemap::SitemapLoader;
 #[cfg(feature = "unstructured")]

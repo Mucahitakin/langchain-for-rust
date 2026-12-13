@@ -553,7 +553,8 @@ Shell'in Docker modu. Model sağlayıcıları ve bulut servisleri sahte sunucuyl
 - **Vektör depoları:** hibrit arama, `PGVector` ve v2 `PGVectorStore`, AlloyDB, BigQuery, Vertex
   Feature Store, Cosmos DB NoSQL, FAISS.
 - **Topluluk:** LiteLLM, Azure AI Foundry, NVIDIA, Databricks, Cerebras; yerel embedding'ler;
-  Unstructured, Google Drive, Excel, e-posta yükleyicileri; semantik önbellekler; SQL ve Requests
+  Unstructured, Google Drive, Excel, e-posta yükleyicileri; tarayıcı yükleyicileri (Playwright,
+  Chromium, Browserbase, Browserless, Selenium); semantik önbellekler; SQL ve Requests
   toolkit'leri. Kalan farklar `docs/python-parity-gaps.md` içinde.
 
 ## Henüz yok
@@ -562,8 +563,6 @@ Shell'in Docker modu. Model sağlayıcıları ve bulut servisleri sahte sunucuyl
 - **Metin bölme:** spaCy'de yalnız İngilizce CNN modelleri çalışır (transformer modelleri ve diğer
   diller yok). `KonlpyTextSplitter` (`konlpy` özelliği) kurulu Java ve KoNLPy ister; bu ortamda
   gerçek bir JVM ile henüz denenmedi.
-- **langchain-community:** tarayıcı gerektiren yükleyiciler eklenmeyecek. Cloudflare Browser Run'ın
-  Python Worker bağlaması (`env.BROWSER`) yalnız Worker içinde vardır; REST API kullanılır.
-- **deepagents:** Arka plan alt agent'ları aynı süreçte çalışır; Agent Server üzerinden uzak
-  çalıştırma yoktur.
+- **langchain-community:** Playwright yükleyicilerinde iframe'e giren seçiciler
+  (`internal:control=enter-frame`) desteklenmez. `SeleniumUrlLoader` Firefox ile denenmedi.
 - Sunucu, Studio ve LangSmith gibi platform ürünleri kapsam dışıdır.
